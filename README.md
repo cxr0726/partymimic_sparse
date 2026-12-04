@@ -206,14 +206,15 @@ Use `bash scripts/setup_server.sh --offline` to recheck a server with `uv` and i
 Evaluate a trained checkpoint against that library with `bash scripts/eval_g1_sparse5.sh path/to/checkpoint.pt`.
 
 For a **flat-ground G1 base**, run the G1 terrain checker on the BONES-SEED portion of the mix, then train on the
-filtered directory. Run both commands from the repository root.
+filtered directory. This recipe uses the same reset sampler and training arguments as the original 10,745-clip run,
+with the filtered motion directory and a fresh log directory. Run both commands from the repository root.
 
 ```bash
 MUJOCO_GL=disable .venv/bin/python tools/data/build_g1_flat.py --scope bones \
   --src data/motions/g1_mix_lean --out data/motions/g1_mix_flat_bones
 
 CUDA_VISIBLE_DEVICES=0 MUJOCO_GL=disable PYTHON=.venv/bin/python \
-bash scripts/train.sh logs/g1_sparse5_flat_bones_pd20_lag02_std1_200k_s0 \
+bash scripts/train.sh logs/g1_sparse5_flat_bones_legacyreset_pd20_lag02_std1_200k_s0 \
   --robot g1mj --motion_dir data/motions/g1_mix_flat_bones \
   --interface sparse5 --ref_enc mlp --seed 0 --num_envs 4096 \
   --iterations 200000 --ckpt_every 10000 --ckpt_at 12000 \
@@ -229,9 +230,8 @@ On the 10,745-clip library, the BONES screen excludes 290 clips with inferred su
 check. It keeps 10,338 clips, including all 745 from the other sources. To screen every source, use `--scope all`
 and `--out data/motions/g1_mix_flat_all` (10,247 clips), then use that motion directory and a distinct log directory.
 The output holds relative links to the source NPZ files and a `flat_manifest.json` with the screening decisions.
-Keep the source library alongside it. Start a fresh run when selecting a different set of clips because full training
-checkpoints store reset statistics by bin index. For collection, each sampled reset bin must contain a frame with a
-valid next frame. The last transition of every clip remains available.
+Keep the source library alongside it. Start a fresh run for this comparison so the model and reset statistics are
+initialized with the same procedure on the selected library.
 
 The selection of the BONES-SEED subset can be rerun (`feat` needs BONES-SEED's `metadata/seed_metadata_v004.parquet`,
 `select` a GPU) and gives the same list:
