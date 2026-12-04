@@ -163,6 +163,10 @@ Every clip is public:
 **G1 library.** `tools/data/build_library.sh g1` builds it from the sources (23.5 GB BONES-SEED download; accept
 its terms on Hugging Face and log in with `hf auth login` or set `HF_TOKEN`):
 
+If BONES-SEED is already downloaded, place it at `g1.tar.gz` or `data/raw/bones/g1.tar.gz`; the builder reuses it.
+Set `WORKERS=4` to run motion conversion and KungfuAthlete QA in four processes.
+The combined library uses relative symlinks, so it remains usable when the repository and its data move together.
+
 1. LAFAN1: the 40 csv clips of `download_data.sh` to motion npz (`tools/data/prep_motions.py --format lafan`).
 2. BONES-SEED: the 10,000 clips of [`manifests/bones_seed_div10k.txt`](manifests/bones_seed_div10k.txt), 120 Hz csv
    to 50 Hz npz. The list was selected by `tools/data/bones_subset.py` (below).
@@ -174,6 +178,30 @@ its terms on Hugging Face and log in with `hf auth login` or set `HF_TOKEN`):
    frames into 14 clips (`tools/data/xtreme.py`), each once in the library (`xtreme_XX__c1`).
 5. All clips, with the 56 kneeling and crawling clips of `assets/motions/kneel_crawl/g1`, are linked into
    `data/motions/g1_mix` (10,745 clips); the Extreme set is `data/testsets/extreme_g1`.
+
+Validate every generated clip, source manifest and train/test video separation after building:
+
+```bash
+uv run python tools/data/validate_g1_library.py --out data/g1_library_validation.json
+```
+
+Export an existing G1 mix as independent, compressed NPZ clips. The exporter preserves the exact 50 Hz references
+read by training and evaluation.
+
+```bash
+uv run python tools/data/export_g1_lean.py --src data/motions/g1_mix --out data/motions/g1_mix_lean
+```
+
+For training on a separate host, copy `data/motions/g1_mix_lean/` to the same path under the server checkout. The
+export contains its own NPZ files, so it can be copied as one directory. Install the locked environment and run
+the G1 sparse5 entry point from the checkout:
+
+```bash
+uv sync --frozen
+bash scripts/train_g1_sparse5.sh
+```
+
+Evaluate a trained checkpoint against that library with `bash scripts/eval_g1_sparse5.sh path/to/checkpoint.pt`.
 
 The selection of the BONES-SEED subset can be rerun (`feat` needs BONES-SEED's `metadata/seed_metadata_v004.parquet`,
 `select` a GPU) and gives the same list:

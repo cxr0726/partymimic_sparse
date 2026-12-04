@@ -14,7 +14,9 @@
 #                                           after bones_full: its 65,374 originals G1 -> RP1 by R2R, the mirrors mirrored
 #                                           on RP1 -> data/motions/rp1_bones_full
 # Needs tools/download_data.sh first. BONES-SEED is gated on Hugging Face: accept its terms, then `hf auth login` or
-# set HF_TOKEN. Disk: the 23.5 GB BONES archive (delete it after the bones step), 13 GB of G1 npz; RP1: 5 GB of csv,
+# set HF_TOKEN. An existing archive at data/raw/bones/g1.tar.gz or g1.tar.gz is reused.
+# WORKERS=<processes> overrides the motion conversion and Kungfu QA process counts.
+# Disk: the 23.5 GB BONES archive (delete it after the bones step), 13 GB of G1 npz; RP1: 5 GB of csv,
 # 1 GB of npz.
 # R2R takes ~8 s per clip per process: P=<processes> GPUS="0 1" runs P processes over those GPUs.
 set -euo pipefail
@@ -36,14 +38,26 @@ retarget() {  # <G1 CSV dir with shard_*> <out> <source fps>
 
 lafan() {
   log "LAFAN1"
-  $PY $T/prep_motions.py --format lafan --src data/lafan1_g1 --out $M/g1/lafan
+  $PY $T/prep_motions.py --format lafan --src data/lafan1_g1 --workers "${WORKERS:-1}" --out $M/g1/lafan
+}
+
+ensure_bones_archive() {
+  mkdir -p $RAW/bones
+  if [ ! -e $RAW/bones/g1.tar.gz ] && [ ! -L $RAW/bones/g1.tar.gz ] && [ -f g1.tar.gz ]; then
+    ln -s ../../../g1.tar.gz $RAW/bones/g1.tar.gz
+  fi
+  if [ -f $RAW/bones/g1.tar.gz ]; then
+    log "Reusing $RAW/bones/g1.tar.gz"
+  else
+    "${HFD[@]}" bones-studio/seed g1.tar.gz --local-dir $RAW/bones
+  fi
 }
 
 bones() {
   log "BONES-SEED (download 23.5 GB, extract the 10,000 clips of manifests/bones_seed_div10k.txt)"
-  "${HFD[@]}" bones-studio/seed g1.tar.gz --local-dir $RAW/bones
+  ensure_bones_archive
   tar -xzf $RAW/bones/g1.tar.gz -C $RAW/bones -T manifests/bones_seed_div10k.txt
-  $PY $T/prep_motions.py --format bones --src $RAW/bones --list manifests/bones_seed_div10k.txt --out $M/g1/bones
+  $PY $T/prep_motions.py --format bones --src $RAW/bones --list manifests/bones_seed_div10k.txt --workers "${WORKERS:-1}" --out $M/g1/bones
 }
 
 kungfu() {
@@ -51,9 +65,9 @@ kungfu() {
   "${HFD[@]}" LuluCao/KungfuAthleteBot --local-dir $RAW/kungfu \
     --include "kungfu_athlete_for_g1_29dof/datasets/org_smooth/*.npz" --include "Action File Title.csv"
   local K=$RAW/kungfu/kungfu_athlete_for_g1_29dof/datasets/org_smooth
-  $PY $T/kungfu.py qa $K "$RAW/kungfu/Action File Title.csv" $RAW/kungfu/qa.json
+  $PY $T/kungfu.py qa $K "$RAW/kungfu/Action File Title.csv" $RAW/kungfu/qa.json --workers "${WORKERS:-12}"
   $PY $T/kungfu.py write $RAW/kungfu/qa.json manifests/kungfu_split.json $RAW/kungfu/clean
-  $PY $T/prep_motions.py --src $RAW/kungfu/clean/train_q50 --fps-in 50 --out $M/g1/kungfu
+  $PY $T/prep_motions.py --src $RAW/kungfu/clean/train_q50 --fps-in 50 --workers "${WORKERS:-1}" --out $M/g1/kungfu
   mkdir -p $TS && rm -rf $TS/extreme_g1 && mv $RAW/kungfu/clean/test_any4hdmi $TS/extreme_g1
   log "Extreme: $(wc -l < $TS/extreme_g1/motion-list.txt) clips"
 }
@@ -70,9 +84,9 @@ xtreme() {
 mix() {
   rm -rf $M/g1_mix && mkdir -p $M/g1_mix
   for d in lafan bones kungfu xtreme; do
-    if [ -d $M/g1/$d ]; then ln -s "$PWD/$M/g1/$d"/*.npz $M/g1_mix/; fi
+    if [ -d $M/g1/$d ]; then ln -sr "$PWD/$M/g1/$d"/*.npz $M/g1_mix/; fi
   done
-  ln -s "$PWD"/assets/motions/kneel_crawl/g1/*.npz $M/g1_mix/
+  ln -sr "$PWD"/assets/motions/kneel_crawl/g1/*.npz $M/g1_mix/
   log "G1 library $M/g1_mix: $(ls $M/g1_mix | wc -l) clips"
 }
 
@@ -80,7 +94,7 @@ g1() { lafan; bones; kungfu; xtreme; mix; }
 
 bones_full() {
   log "BONES-SEED full (download 23.5 GB, the 130,026 clips of manifests/bones_seed_full_f.txt, lean npz)"
-  [ -f $RAW/bones/g1.tar.gz ] || "${HFD[@]}" bones-studio/seed g1.tar.gz --local-dir $RAW/bones
+  ensure_bones_archive
   tar -xzf $RAW/bones/g1.tar.gz -C $RAW/bones -T manifests/bones_seed_full_f.txt
   $PY $T/prep_motions.py --format bones --src $RAW/bones --list manifests/bones_seed_full_f.txt --lean \
     --workers "${WORKERS:-16}" --out $M/g1_bones_full

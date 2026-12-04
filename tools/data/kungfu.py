@@ -48,7 +48,10 @@ _M = None
 def model() -> mujoco.MjModel:
     global _M
     if _M is None:
-        from mjlab.asset_zoo.robots.unitree_g1.g1_constants import G1_XML
+        if __package__:
+            from .prep_motions import G1_XML
+        else:
+            from prep_motions import G1_XML
         _M = mujoco.MjModel.from_xml_path(str(G1_XML))
     return _M
 

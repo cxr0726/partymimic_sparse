@@ -4,9 +4,10 @@
 # LAFAN1 (Ubisoft La Forge) is CC BY-NC-ND 4.0; the Unitree G1 description is BSD-3-Clause.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+PY=${PYTHON:-uv run python}
 HF=https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset
 API=https://huggingface.co/api/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/main
-fetch() { curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$@" || { echo "download failed: ${*: -1}" >&2; exit 1; }; }
+fetch() { curl -fsSL --connect-timeout 30 --speed-time 60 --speed-limit 1024 --retry 5 --retry-delay 3 --retry-all-errors "$@" || { echo "download failed: ${*: -1}" >&2; exit 1; }; }
 list() {
   local out
   out=$(fetch "$API/$1" | python3 -c "import json,sys; [print(x['path']) for x in json.load(sys.stdin)]") &&
@@ -21,7 +22,7 @@ for f in $MESHES; do fetch -o "data/g1_description/meshes/$(basename "$f")" "$HF
 n=$(ls data/lafan1_g1 | wc -l)
 echo "motions: $n clips"
 [ "$n" -eq 40 ] || { echo "expected 40 LAFAN1 clips, got $n" >&2; exit 1; }
-uv run python tools/urdf_to_mjcf.py
+$PY tools/urdf_to_mjcf.py
 
 RP1=19081d6f9fd5b613a304a7749f5886b30eb7a022  # github.com/Roboparty/rp1_description
 mkdir -p data/rp1_28dof_mjlab/meshes

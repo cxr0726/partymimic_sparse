@@ -14,13 +14,23 @@ import argparse
 import glob
 import json
 import os
+from importlib.util import find_spec
+from pathlib import Path
 
 from multiprocessing import Pool
 
 import mujoco
 import numpy as np
-from mjlab.asset_zoo.robots.unitree_g1.g1_constants import G1_XML
 from scipy.spatial.transform import Rotation
+
+# Read the same MJCF as mjlab's G1_XML without initializing its GPU/runtime imports.
+# Resolving the top-level package also supports editable mjlab installations.
+_mjlab_spec = find_spec("mjlab")
+if _mjlab_spec is None or _mjlab_spec.origin is None:
+    raise ModuleNotFoundError("Install mjlab to locate its G1 robot assets")
+G1_XML = Path(_mjlab_spec.origin).parent / "asset_zoo/robots/unitree_g1/xmls/g1.xml"
+if not G1_XML.is_file():
+    raise FileNotFoundError(G1_XML)
 
 
 def quat_slerp(q0: np.ndarray, q1: np.ndarray, t: np.ndarray) -> np.ndarray:
