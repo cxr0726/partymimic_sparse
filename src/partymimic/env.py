@@ -20,7 +20,7 @@ from mjlab.terrains import TerrainEntityCfg
 from . import terrain
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
-from .motion import CONTROL_DT, MotionLib
+from .motion import BIN_FRAMES, CONTROL_DT, MotionLib
 from .robot import RobotSpec
 from .rotations import mat_to_quat, quat_to_mat, so3_exp
 from .sensing import ObsPipeline
@@ -108,10 +108,21 @@ class TrackingSim:
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
-                 div_tau: float = 0.5):  # fmt: skip
+                 div_tau: float = 0.5, reset_min_remaining: int = 1):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
-        exactly on the reference)."""
+        exactly on the reference). ``reset_min_remaining`` is the minimum number of reference transitions
+        after a randomly sampled start frame."""
+        if reset_min_remaining < 1:
+            raise ValueError("reset_min_remaining must be at least 1")
+        # clip_end is inclusive. The furthest legal start is clip_end - reset_min_remaining.
+        # Keep bin IDs stable and restrict only random starts; all frames remain tracking targets.
+        clip_end = motion.clip_end[motion.bin_clip]
+        self.reset_bin_end = torch.minimum(motion.bin_start + BIN_FRAMES, clip_end - reset_min_remaining + 1)
+        self.reset_bin_valid = motion.bin_start < self.reset_bin_end
+        if not self.reset_bin_valid.any():
+            raise ValueError(f"No reset start has {reset_min_remaining} remaining reference steps")
+
         self.device = device
         self.scene = Scene(make_scene_cfg(robot, num_envs), device=device)
         self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
@@ -169,7 +180,8 @@ class TrackingSim:
         self.ep_ret = torch.zeros(self.N, device=dev)
         self.G_max = MAX_STEP_REWARD / (1 - gamma)
         self.bin_G = torch.full((motion.num_bins,), 0.0, device=dev)
-        self.bin_w_avg = torch.full((motion.num_bins,), 1.0 / motion.num_bins, device=dev)
+        valid = self.reset_bin_valid.float()
+        self.bin_w_avg = valid / valid.sum()
         # InstantTrack: share of resets sent one bin before recent failure points (per-bin termination rate)
         self.fail_reset = fail_reset
         # train.py --reset_alloc lp: an alloc.Allocator's share (alloc_lambda) is mixed into the reset distribution; with
@@ -181,12 +193,12 @@ class TrackingSim:
         self.bin_fail = torch.zeros(motion.num_bins, device=dev)
         # --div_k: the uniform share of the reset distribution by motion diversity instead of duration: k-means
         # clusters of the bins' motion features, cluster mass ~ (bins in the cluster)^div_tau, uniform inside
-        self.div_p = None
+        self.div_p = self.bin_w_avg.clone()
         if div_k > 0:
             lab = motion.bin_clusters(div_k)
-            n_c = torch.bincount(lab, minlength=div_k).float()
+            n_c = torch.bincount(lab, weights=valid, minlength=div_k)
             mass = torch.where(n_c > 0, n_c.clamp(min=1) ** div_tau, torch.zeros_like(n_c))
-            self.div_p = (mass / mass.sum())[lab] / n_c[lab]
+            self.div_p = valid * (mass / mass.sum())[lab] / n_c[lab].clamp(min=1)
         prev = torch.arange(motion.num_bins, device=dev) - 1
         self.bin_prev = torch.where((prev >= 0) & (motion.bin_clip[prev.clamp(min=0)] == motion.bin_clip), prev, prev + 1)
         self.done_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
@@ -211,35 +223,45 @@ class TrackingSim:
         return (p, R, root_v[:, :3].clone(), w, d.joint_pos.clone(), d.joint_vel.clone())
 
     # ------------------------------------------------------------------ reset
+    def _reset_distribution(self, weights: torch.Tensor, fallback: torch.Tensor) -> torch.Tensor:
+        """Condition a sampling component on eligible reset bins, including restored weights."""
+        weights = weights.masked_fill(~self.reset_bin_valid, 0.0)
+        total = weights.sum()
+        has_mass = total > 0
+        divisor = torch.where(has_mass, total, 1.0)
+        return torch.where(has_mass, weights / divisor, fallback)
+
     def sample_frames(self, n: int, gate: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """``gate`` (reset_masked): a 0-dim bool; the running average bin_w_avg only advances where it is true (the
         eager reset samples only when an episode ended)."""
         m = self.motion
-        soft = torch.softmax(-25.0 * self.bin_G / self.G_max, 0)
+        logits = (-25.0 * self.bin_G / self.G_max).masked_fill(~self.reset_bin_valid, -torch.inf)
+        soft = torch.softmax(logits, 0)
         if gate is None:
             self.bin_w_avg.mul_(0.999).add_(0.001 * soft)
         else:
             self.bin_w_avg.copy_(torch.where(gate, self.bin_w_avg * 0.999 + 0.001 * soft, self.bin_w_avg))
-        floor = 1.0 / m.num_bins if self.div_p is None else self.div_p
-        if self.alloc is not None and self.alloc_lambda > 0 and not self.alloc_last:
-            probs = (1 - self.alloc_lambda) * floor + self.alloc_lambda * self.alloc.bin_probs()
+        floor = self.div_p
+        allocated = None
+        if self.alloc is not None and self.alloc_lambda > 0:
+            allocated = self._reset_distribution(self.alloc.bin_probs(), floor)
+        if allocated is not None and not self.alloc_last:
+            probs = (1 - self.alloc_lambda) * floor + self.alloc_lambda * allocated
         else:
-            probs = 0.5 * floor + 0.4 * soft + 0.1 * self.bin_w_avg / self.bin_w_avg.sum()
+            average = self._reset_distribution(self.bin_w_avg, floor)
+            probs = 0.5 * floor + 0.4 * soft + 0.1 * average
         if self.fail_reset > 0:
             fail = torch.zeros_like(self.bin_fail).index_add_(0, self.bin_prev, self.bin_fail)
-            fail = fail / fail.sum().clamp(min=1e-6)
-            probs = (1 - self.fail_reset) * probs + self.fail_reset * torch.where(fail.sum() > 0, fail, probs)
-        if self.alloc is not None and self.alloc_lambda > 0 and self.alloc_last:
-            probs = (1 - self.alloc_lambda) * probs + self.alloc_lambda * self.alloc.bin_probs()
+            probs = (1 - self.fail_reset) * probs + self.fail_reset * self._reset_distribution(fail, probs)
+        if allocated is not None and self.alloc_last:
+            probs = (1 - self.alloc_lambda) * probs + self.alloc_lambda * allocated
         if self.alloc is not None:
             self.alloc.record_mixed(probs)
         bins = torch.multinomial(probs, n, replacement=True)
         start = m.bin_start[bins]
-        clip_end = m.clip_end[m.bin_clip[bins]]
-        end = torch.minimum(start + 50, clip_end)  # keep >= 1 step before the clip end
+        end = self.reset_bin_end[bins]
         f = start + (torch.rand(n, device=self.device) * (end - start).float()).long()
-        # a clip's last bin can hold only its last frame (start == clip_end)
-        return torch.minimum(f, clip_end - 1), bins
+        return f, bins
 
     def reset(self, env_ids: torch.Tensor, frames: torch.Tensor | None = None):
         if len(env_ids) == 0:

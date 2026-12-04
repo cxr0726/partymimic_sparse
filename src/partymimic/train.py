@@ -100,6 +100,8 @@ parser.add_argument("--contact_reward", type=float, default=0.25,
                     help="weight of the contact-matching / anti-slip reward term in imagination (evaluation reward unchanged)")
 parser.add_argument("--fail_reset", type=float, default=0.3,
                     help="share of resets sampled one bin before recent termination points (anti-forgetting of hard clips)")
+parser.add_argument("--reset_min_remaining", type=int, default=1,
+                    help="minimum reference control steps remaining in the clip at a random reset start")
 parser.add_argument("--div_k", type=int, default=24,
                     help="reset sampling: the uniform share by motion diversity, k-means clusters of the bins' motion "
                          "features with mass ~ (bins in the cluster)^--div_tau (0 = by duration)")
@@ -214,6 +216,8 @@ parser.add_argument("--terrain_soft", type=float, default=0.0,
                     help="edge width (m) of the boxes in the height scan (sigmoid edges: gradients of the scan in x, y "
                          "and heading through the world model); 0: hard edges. Contacts and rewards use the hard boxes")
 args = parser.parse_args()
+if args.reset_min_remaining < 1:
+    parser.error("--reset_min_remaining must be at least 1")
 if args.kp_skip is None:
     args.kp_skip = args.interface == "sparse5"
 if args.kp_aux is None:
@@ -956,7 +960,9 @@ sim_cfg = make_sim(robot)
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
-                  div_k=args.div_k, div_tau=args.div_tau)
+                  div_k=args.div_k, div_tau=args.div_tau, reset_min_remaining=args.reset_min_remaining)
+print(f"reset: at least {args.reset_min_remaining} remaining reference steps, "
+      f"{int(env.reset_bin_valid.sum())}/{motion.num_bins} eligible bins", flush=True)
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration
