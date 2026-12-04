@@ -192,15 +192,17 @@ read by training and evaluation.
 uv run python tools/data/export_g1_lean.py --src data/motions/g1_mix --out data/motions/g1_mix_lean
 ```
 
-For training on a separate host, copy `data/motions/g1_mix_lean/` to the same path under the server checkout. The
-export contains its own NPZ files, so it can be copied as one directory. Install the locked environment and run
-the G1 sparse5 entry point from the checkout:
+For G1 sparse5 training on a Linux x86_64 server, run the setup script with a working NVIDIA driver and a C toolchain
+(GCC or Clang). It installs `uv` on demand, syncs the locked Python environment, and verifies CUDA compilation and a
+G1 MuJoCo Warp step. The `g1mj` model comes from mjlab. Copy the self-contained `data/motions/g1_mix_lean/` directory
+to the same path under the server checkout before training:
 
 ```bash
-uv sync --frozen
+bash scripts/setup_server.sh
 bash scripts/train_g1_sparse5.sh
 ```
 
+Use `bash scripts/setup_server.sh --offline` to recheck a server with `uv` and its dependencies already available.
 Evaluate a trained checkpoint against that library with `bash scripts/eval_g1_sparse5.sh path/to/checkpoint.pt`.
 
 The selection of the BONES-SEED subset can be rerun (`feat` needs BONES-SEED's `metadata/seed_metadata_v004.parquet`,
