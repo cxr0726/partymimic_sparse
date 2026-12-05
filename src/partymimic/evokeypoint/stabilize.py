@@ -54,7 +54,7 @@ def retarget_approach(
     return staged, support
 
 
-def _footsteps(poses, stance, approach_end, steps, tuck):
+def _footsteps(poses, stance, approach_end, steps, tuck, *, first_swing=None):
     poses, stance = poses.copy(), stance.copy()
     end = approach_end
     start = 20
@@ -75,7 +75,9 @@ def _footsteps(poses, stance, approach_end, steps, tuck):
     support = np.ones((duration + 1, 2), dtype=bool)
     pressure = np.tile(feet[:, :2].mean(axis=0), (duration + 1, 1))
     boundaries = np.linspace(start, duration + 1, steps + 1).astype(int)
-    sides = (1, 0) if last[0, 1] < first[0, 1] else (0, 1)
+    if first_swing is None:
+        first_swing = int(last[0, 1] < first[0, 1])
+    sides = (first_swing, 1 - first_swing)
     for phase, (lo, hi) in enumerate(itertools.pairwise(boundaries)):
         swing = sides[phase % 2]
         support_xy = feet[1 - swing, :2]

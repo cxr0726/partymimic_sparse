@@ -35,7 +35,7 @@ def make_demo():
 class A3SkillTest(unittest.TestCase):
     def test_object_frames_hand_edges_and_transfer(self):
         demo = make_demo()
-        skill = extract_skill(demo)
+        skill = extract_skill(demo, recorded_approach=True)
         baseline = expand_skill(skill)
         self.assertEqual(len(baseline.time), len(demo.hand))
         np.testing.assert_array_equal(baseline.hand, demo.hand)
@@ -74,11 +74,30 @@ class A3SkillTest(unittest.TestCase):
         demo.poses[:, 3, 3] = np.cos(angle / 2)
         demo.poses[:, 3, 6] = np.sin(angle / 2)
         demo.poses[::2, 3, 3:] *= -1
-        ref = expand_skill(extract_skill(demo))
+        ref = expand_skill(extract_skill(demo, recorded_approach=True))
         q = ref.poses[:, 3, 3:]
         np.testing.assert_allclose(np.linalg.norm(q, axis=-1), 1, atol=1e-8)
         dot = abs(np.sum(q * demo.poses[:, 3, 3:], axis=-1))
         self.assertLess(np.max(2 * np.arccos(np.clip(dot, 0, 1))), np.deg2rad(12))
+
+    def test_planar_schema_omits_approach_poses_and_clock(self):
+        demo = make_demo()
+        skill = extract_skill(demo)
+        navigation, pick = skill["segments"][:2]
+        self.assertEqual(skill["schema_version"], 2)
+        self.assertNotIn("keyframes", navigation)
+        self.assertEqual(navigation["waypoints_xy_in_obj"], [])
+        np.testing.assert_allclose(
+            navigation["approach_stand_in_obj"]["xy"],
+            pick["approach_stand_in_obj"]["xy"],
+        )
+        legacy = extract_skill(demo, recorded_approach=True)
+        del legacy["segments"][0]["keyframes"]
+        ref = expand_skill(skill, seed=7)
+        old = expand_skill(legacy, include_approach=False, seed=7)
+        np.testing.assert_array_equal(ref.poses, old.poses)
+        np.testing.assert_array_equal(ref.hand, old.hand)
+        self.assertEqual(ref.segments[0]["name"], "pick")
 
 
 if __name__ == "__main__":

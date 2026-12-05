@@ -21,8 +21,9 @@ def run_batch(
     max_attempts,
     seed,
     rounds,
-    planner="footsteps",
-    release_mode="verified",
+    planner="planar",
+    release_mode="settled",
+    save_trajectory=False,
 ):
     if not 1 <= target <= max_attempts or seed < 0 or rounds not in range(4):
         raise ValueError(
@@ -30,6 +31,10 @@ def run_batch(
         )
     if not skills:
         raise ValueError("At least one static skill JSON is required")
+    if planner == "legacy" and release_mode == "settled":
+        raise ValueError(
+            "Settled release requires a planner with whole-body FK witnesses"
+        )
     from .collector import collect
 
     sources, definitions = [], []
@@ -47,6 +52,7 @@ def run_batch(
         "rollback_rounds": rounds,
         "planner": planner,
         "release_mode": release_mode,
+        "save_trajectory": save_trajectory,
         "skills": sources,
         "onnx_sha256": hashlib.sha256(onnx.read_bytes()).hexdigest(),
         "attempted": 0,
@@ -82,15 +88,20 @@ def run_batch(
                 rounds=rounds,
                 planner=planner,
                 release_mode=release_mode,
+                save_trajectory=save_trajectory,
             )
+            entry["report"] = (directory / "report.json").relative_to(out).as_posix()
             if result["accepted"]:
-                trajectory = directory / "clean.npz"
-                if not trajectory.is_file():
-                    raise FileNotFoundError(
-                        f"Collector accepted a rollout without {trajectory}"
+                if save_trajectory:
+                    trajectory = directory / "clean.npz"
+                    if not trajectory.is_file():
+                        raise FileNotFoundError(
+                            f"Collector accepted a rollout without {trajectory}"
+                        )
+                    manifest["trajectories"].append(
+                        trajectory.relative_to(out).as_posix()
                     )
                 entry["status"] = "accepted"
-                manifest["trajectories"].append(trajectory.relative_to(out).as_posix())
                 manifest["accepted"] += 1
             else:
                 entry["status"] = "rejected"
@@ -136,7 +147,7 @@ def main():
         "--target",
         type=int,
         required=True,
-        help="number of replay-verified clean trajectories",
+        help="number of accepted physical rollouts",
     )
     parser.add_argument(
         "--max-attempts",
@@ -158,10 +169,17 @@ def main():
         help="maximum rollback corrections per attempt",
     )
     parser.add_argument(
-        "--planner", choices=("legacy", "whole_body", "footsteps"), default="footsteps"
+        "--planner",
+        choices=("legacy", "whole_body", "footsteps", "planar"),
+        default="planar",
     )
     parser.add_argument(
-        "--release-mode", choices=("verified", "recorded"), default="verified"
+        "--release-mode", choices=("verified", "recorded", "settled"), default="settled"
+    )
+    parser.add_argument(
+        "--save-trajectory",
+        action="store_true",
+        help="export per-attempt NPZ data and index accepted trajectories (default: reports only)",
     )
     args = parser.parse_args()
     manifest = run_batch(**vars(args))

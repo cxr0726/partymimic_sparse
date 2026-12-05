@@ -252,7 +252,7 @@ def _events(demo, motion, close, release):
     return events, lift
 
 
-def extract_skill(demo):
+def extract_skill(demo, *, recorded_approach=False):
     """A-3 right-hand pick, transfer, and release. Freeze milk at episode start."""
     hand = demo.hand
     rising = np.flatnonzero(np.diff((hand[:, 1] > 0.5).astype(int)) == 1) + 1
@@ -302,6 +302,25 @@ def extract_skill(demo):
     for name, lo, hi, anchor_name in spans:
         anchor = np.asarray(demo.initial["anchors"][anchor_name])
         local = compose(inverse(anchor), poses[lo : hi + 1])
+        if name == "approach" and not recorded_approach:
+            # A-3 has a clear, short route. Only the planar manipulation stance
+            # survives distillation; the walking clock and body motion are generated.
+            heading = _rotate(local[-1, 0, 3:], np.array([1.0, 0.0, 0.0]))
+            segments.append(
+                {
+                    "skill_name": "approach",
+                    "target_object": anchor_name,
+                    "interp_mode": "planar_walk",
+                    "waypoints_xy_in_obj": [],
+                    "approach_stand_in_obj": {
+                        "xy": local[-1, 0, :2].tolist(),
+                        "yaw": float(np.arctan2(heading[1], heading[0])),
+                        "xy_tol": 0.08,
+                        "yaw_tol_deg": 12.0,
+                    },
+                }
+            )
+            continue
         forced = {0, hi - lo, *(i - lo for i in events if lo <= i <= hi)}
         indices = _rdp(local, hand[lo : hi + 1], forced)
         keyframes = []
@@ -351,7 +370,7 @@ def extract_skill(demo):
             }
         )
     return {
-        "schema_version": 1,
+        "schema_version": 1 if recorded_approach else 2,
         "skill_name": "table_milk_to_trash_can",
         "source": demo.provenance,
         "fps": FPS,
@@ -400,18 +419,24 @@ def _frame_poses(frame):
     )
 
 
-def expand_skill(skill, anchors=None, *, seed=None):
+def expand_skill(skill, anchors=None, *, seed=None, include_approach=None):
     """Recover world-space commands from keyframes. A seed augments free transitions.
 
     The transfer stage smoothly changes anchors from the milk to the bin. This
     preserves both boundary poses when the two objects move independently.
     """
     if (
-        skill["schema_version"] != 1
+        skill["schema_version"] not in (1, 2)
         or skill["fps"] != FPS
         or skill["body_order"] != list(BODY_NAMES)
     ):
         raise ValueError("Incompatible A-3 skill schema, time base or body order")
+    if include_approach is None:
+        include_approach = skill["schema_version"] == 1
+    if include_approach and skill["schema_version"] == 2:
+        raise ValueError(
+            "This skill has only a planar walking goal; select the planar planner"
+        )
     originals = skill["initial"]["anchors"]
     anchors = {**originals, **(anchors or {})}
     rng = np.random.default_rng(seed) if seed is not None else None
@@ -419,6 +444,8 @@ def expand_skill(skill, anchors=None, *, seed=None):
     start = 0
     for segment in skill["segments"]:
         name = segment["skill_name"]
+        if name == "approach" and not include_approach:
+            continue
         anchor = segment["target_object"]
         frames = segment["keyframes"]
         local = np.stack([_frame_poses(f) for f in frames])
@@ -480,13 +507,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--episode", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument(
+        "--recorded-approach",
+        action="store_true",
+        help="export the v1 full-body approach for baseline comparisons",
+    )
     args = parser.parse_args()
-    skill = extract_skill(load_demo(args.episode))
+    skill = extract_skill(
+        load_demo(args.episode), recorded_approach=args.recorded_approach
+    )
     ref = expand_skill(skill)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(skill, indent=2, allow_nan=False) + "\n")
     print(
-        f"{args.out}: {len(ref.time)} frames, {sum(len(s['keyframes']) for s in skill['segments'])} keyframes"
+        f"{args.out}: {len(ref.time)} interpolated frames, {sum(len(s.get('keyframes', [])) for s in skill['segments'])} keyframes"
     )
 
 
