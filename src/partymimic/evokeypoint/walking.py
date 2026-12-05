@@ -15,6 +15,101 @@ def _angle_difference(target, current):
     return np.arctan2(np.sin(target - current), np.cos(target - current))
 
 
+def _landing_progress(distance, turn):
+    """Schedule alternating touchdowns along one straight, unobstructed leg."""
+    if distance <= 0.80:
+        pairs = max(1, int(np.ceil(max(distance / 0.20, abs(turn) / 0.45))))
+        steps = 2 * pairs
+        phase = np.arange(steps)
+        if pairs <= 2:
+            return 2 * (phase // 2 + 1) / steps
+        return np.minimum(1.0, (phase + 1) / (steps - 1))
+
+    # Budget the route backwards from the stopping point. One increment is
+    # the longitudinal advance between opposite-foot landings in mid-gait.
+    # The transition band bridges cruise steps and the short docking steps.
+    # Two intermediate advances of 0.135 m give the 0.80–1.07 m band.
+    remaining = [0.0, 0.80, 1.07, max(1.07, distance) + 0.17]
+    advances = np.array([0.10, 0.135, 0.17])
+    # Large turns require short translation even in the cruise region.
+    if turn:
+        advances = np.minimum(advances, distance * 0.225 / abs(turn))
+    budget = np.r_[0.0, np.cumsum(np.diff(remaining) / advances)]
+    cost = np.interp(distance, remaining, budget)
+    steps = 2 * int(np.ceil(cost / 2))
+    # Alternate through the final landing, then collect the trailing foot.
+    phase = np.linspace(cost, 0.0, steps)
+    progress = 1.0 - np.interp(phase[1:], budget, remaining) / distance
+    return np.r_[progress, 1.0]
+
+
+def _cruise_foot_offsets(first, last, progress, first_swing):
+    """Remove the start/goal stance's fore-aft stagger during forward transit."""
+    leg = last[0, :2] - first[0, :2]
+    length = np.linalg.norm(leg)
+    if length <= 0.80:
+        return None
+    along = leg / length
+    left = np.array([-along[1], along[0]])
+    width = min((pose[4, :2] - pose[5, :2]) @ left for pose in (first, last))
+    # If this leg moves sideways or backwards, its sagittal axis is a poor
+    # choice for removing stagger. Retain the original placement in that case.
+    gain = _smooth(np.clip((width - 0.12) / 0.05, 0, 1))
+    gain *= _smooth(np.clip((length - 0.80) / 0.20, 0, 1))
+    travel = length * progress
+    envelope = gain * _smooth(np.clip(travel / 0.16, 0, 1))
+    envelope *= _smooth(np.clip(length * (1.0 - progress) / 0.80, 0, 1))
+    # Change only the longitudinal component about the nominal foot midpoint.
+    # The transverse foot spacing and both original endpoint stances survive.
+    swing = (first_swing + np.arange(len(progress))) % 2
+    start_offset = first[4 + swing, :2] - first[4:, :2].mean(axis=0)
+    end_offset = last[4 + swing, :2] - last[4:, :2].mean(axis=0)
+    stagger = (
+        (1 - progress[:, None]) * start_offset + progress[:, None] * end_offset
+    ) @ along
+    return (-envelope * stagger)[:, None] * along
+
+
+def _landing_geometry(start, goal, turn, progress, first_swing):
+    """Move each ankle on its own side of the rotating path, relative to the planted foot."""
+    heading = _yaw(start[0])
+    start_offsets = Rotation.from_euler("z", -heading).apply(
+        start[4:, :3] - start[0, :3]
+    )[:, :2]
+    end_offsets = Rotation.from_euler("z", -(heading + turn)).apply(
+        goal[4:, :3] - goal[0, :3]
+    )[:, :2]
+    minimum = min(
+        offsets[0, 1] - offsets[1, 1] for offsets in (start_offsets, end_offsets)
+    )
+    cruise = _cruise_foot_offsets(start, goal, progress, first_swing)
+    placed = start[4:, :2].copy()
+    offsets = []
+    for k, u in enumerate(progress):
+        side = (first_swing + k) % 2
+        angle = heading + turn * u
+        left = np.array([-np.sin(angle), np.cos(angle)])
+        center = (1 - u) * start[0, :2] + u * goal[0, :2]
+        local = (1 - u) * start_offsets[side] + u * end_offsets[side]
+        forward = np.array([np.cos(angle), np.sin(angle)])
+        landing = center + local[0] * forward + local[1] * left
+        if cruise is not None:
+            landing += cruise[k]
+        outward = left if side == 0 else -left
+        gap = (landing - placed[1 - side]) @ outward
+        # The opposite foot is stationary for this landing, even in a turning arc.
+        landing += max(0.0, minimum - gap) * outward
+        placed[side] = landing
+        chord = (1 - u) * start[4 + side, :2] + u * goal[4 + side, :2]
+        offsets.append(landing - chord)
+    if not np.allclose(placed, goal[4:, :2], rtol=0, atol=1e-8):
+        # Lateral projection can delay the inside foot at the end. Collect it
+        # in an extra swing instead of sliding both feet during double support.
+        progress = np.r_[progress, 1.0, 1.0]
+        offsets.extend(np.zeros((2, 2)))
+    return progress, np.asarray(offsets)
+
+
 def planar_approach(measured_poses, stand, anchor_pose, *, path_xy=None):
     """Generate a 50 Hz approach. Optional waypoints are intermediate world XY.
 
@@ -50,14 +145,15 @@ def planar_approach(measured_poses, stand, anchor_pose, *, path_xy=None):
         turn = _angle_difference(heading, _yaw(current[0]))
         if distance < 0.005 and abs(turn) < 0.02:
             continue
-        walk, stance = _walk_leg(current, step, turn)
+        width = 0.21 + 0.04 * _smooth(np.clip((distance - 0.80) / 0.20, 0, 1))
+        walk, stance = _walk_leg(current, step, turn, stance_width=width)
         poses.append(walk[1:])
         supports.append(stance[1:])
         current = walk[-1].copy()
     return np.concatenate(poses), np.concatenate(supports), goal
 
 
-def _walk_leg(start, displacement, turn):
+def _walk_leg(start, displacement, turn, *, stance_width=0.21):
     change_heading = Rotation.from_euler("z", turn)
     goal = start.copy()
     goal[:, :3] = start[0, :3] + change_heading.apply(start[:, :3] - start[0, :3])
@@ -66,32 +162,35 @@ def _walk_leg(start, displacement, turn):
     heading = _yaw(goal[0])
     # Side-by-side terminal feet, with a small forward root-to-ankle offset.
     offset = Rotation.from_euler("z", heading).apply(
-        [[-0.035, 0.105, 0], [-0.035, -0.105, 0]]
+        [[-0.035, stance_width / 2, 0], [-0.035, -stance_width / 2, 0]]
     )
     goal[4:, :2] = goal[0, :2] + offset[:, :2]
-    # Use planar, upright feet at touchdown. Preserve the measured toe-out.
+    # A demonstrated placement can leave one foot 40 degrees away from the
+    # pelvis. Unwind the feet on their swings, retaining a small natural yaw.
     for side in (4, 5):
-        goal[side, 3:] = Rotation.from_euler("z", _yaw(start[side]) + turn).as_quat(
+        relative_yaw = _angle_difference(_yaw(start[side]), _yaw(start[0]))
+        toe_yaw = np.clip(relative_yaw, -np.deg2rad(6), np.deg2rad(6))
+        goal[side, 3:] = Rotation.from_euler("z", heading + toe_yaw).as_quat(
             scalar_first=True
         )
-    # One pair of 0.20 m advances or 0.45 rad of turn at a time.
-    pairs = max(
-        1, int(np.ceil(max(np.linalg.norm(displacement) / 0.20, abs(turn) / 0.45)))
-    )
-    # The existing preview kernel schedules up to four A-3 steps in 165 ticks.
-    # Subdivide longer legs so swing times do not become artificially short.
-    if pairs > 2:
-        first_walk, first_stance = _walk_leg(start, displacement / 2, turn / 2)
-        last_walk, last_stance = _walk_leg(first_walk[-1], displacement / 2, turn / 2)
-        return np.concatenate((first_walk, last_walk[1:])), np.concatenate(
-            (first_stance, last_stance[1:])
-        )
-    steps = 2 * pairs
+    distance = np.linalg.norm(displacement)
+    landings = _landing_progress(distance, turn)
+    side_axis = Rotation.from_euler("z", _yaw(start[0])).apply([0, 1, 0])[:2]
+    lateral = side_axis @ displacement
+    if distance < 1e-8:
+        first_swing = int(turn < 0)
+    elif abs(lateral) <= 1e-8 * distance:
+        # On a sagittal leg, swing the trailing foot. A symmetric stance has
+        # a fixed right-foot tie break independent of the room's orientation.
+        stagger = (start[4, :2] - start[5, :2]) @ (displacement / distance)
+        first_swing = int(stagger >= -1e-8)
+    else:
+        first_swing = int(lateral < 0)
+    landings, offsets = _landing_geometry(start, goal, turn, landings, first_swing)
+    steps = len(landings)
     end = 20 + 32 * steps + 15
     synthetic = np.repeat(start[None], end + 1, axis=0)
     synthetic[end] = goal
-    side_axis = Rotation.from_euler("z", _yaw(start[0])).apply([0, 1, 0])[:2]
-    first_swing = int(side_axis @ displacement < 0)
     walk, stance = _footsteps(
         synthetic,
         np.ones((end + 1, 2), bool),
@@ -99,6 +198,9 @@ def _walk_leg(start, displacement, turn):
         steps,
         tuck=False,
         first_swing=first_swing,
+        continuous=steps > 4,
+        landings=landings,
+        landing_offsets=offsets,
     )
     # A carried posture is constant in the root-heading frame. This avoids
     # reconstructing wrists from any intermediate source gait or wrist target.
@@ -110,6 +212,12 @@ def _walk_leg(start, displacement, turn):
         walk[:, body, 3:] = (delta * rotation(start[body, 3:])).as_quat(
             scalar_first=True
         )
+    if steps > 4:
+        # Let the tracking plant finish its final weight transfer with both
+        # feet down before evaluating arrival and beginning the arm handoff.
+        hold_ticks = 20
+        walk = np.concatenate((walk, np.repeat(walk[-1:], hold_ticks, axis=0)))
+        stance = np.concatenate((stance, np.repeat(stance[-1:], hold_ticks, axis=0)))
     return walk, stance
 
 
@@ -137,6 +245,15 @@ def join_manipulation(walk_poses, walk_stance, manip_poses, manip_stance):
         (walk_stance, np.ones((ticks - 1, 2), dtype=bool), manip_stance)
     )
     return poses, support, len(walk_poses) + len(bridge)
+
+
+def retract_handoff(poses, arrival_frame, manip_start, carton_xy, clearance):
+    """Bow the open wrist away from a disturbed carton, preserving both endpoints."""
+    direction = poses[arrival_frame, 3, :2] - carton_xy
+    direction /= max(np.linalg.norm(direction), 1e-8)
+    phase = np.arange(1, manip_start - arrival_frame) / (manip_start - arrival_frame)
+    offset = (clearance * np.sin(np.pi * phase) ** 2)[:, None] * direction
+    poses[arrival_frame + 1 : manip_start, 3, :2] += offset
 
 
 def arrival(pelvis_pose, goal, stand):

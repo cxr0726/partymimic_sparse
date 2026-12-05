@@ -7,6 +7,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .ik import WholeBodyIK, rotation
+from .skill import _interpolate
 
 
 def _smooth(u):
@@ -54,11 +55,24 @@ def retarget_approach(
     return staged, support
 
 
-def _footsteps(poses, stance, approach_end, steps, tuck, *, first_swing=None):
+def _footsteps(
+    poses,
+    stance,
+    approach_end,
+    steps,
+    tuck,
+    *,
+    first_swing=None,
+    continuous=False,
+    landings=None,
+    landing_offsets=None,
+):
     poses, stance = poses.copy(), stance.copy()
     end = approach_end
     start = 20
     duration = min(end - 45, 150) if tuck else min(end - 15, 165)
+    if continuous:
+        duration = end - 15
     if steps < 2 or steps % 2 or duration - start < steps * 8:
         raise ValueError(
             "The approach must allow an even number of foot swings of at least 8 ticks"
@@ -78,12 +92,21 @@ def _footsteps(poses, stance, approach_end, steps, tuck, *, first_swing=None):
     if first_swing is None:
         first_swing = int(last[0, 1] < first[0, 1])
     sides = (first_swing, 1 - first_swing)
+    if landings is None:
+        phase = np.arange(steps)
+        landings = (
+            np.minimum(1.0, (phase + 1) / (steps - 1))
+            if continuous
+            else 2 * (phase // 2 + 1) / steps
+        )
     for phase, (lo, hi) in enumerate(itertools.pairwise(boundaries)):
         swing = sides[phase % 2]
         support_xy = feet[1 - swing, :2]
-        destination = _blend(
-            first[4 + swing], last[4 + swing], 2 * (phase // 2 + 1) / steps
-        )
+        # In a forward transit, consecutive feet pass each other. A half-length
+        # first landing starts the stride, and the final one collects the feet.
+        destination = _blend(first[4 + swing], last[4 + swing], landings[phase])
+        if landing_offsets is not None:
+            destination[:2] += landing_offsets[phase]
         ticks = hi - lo
         double_support = 3
         for k in range(ticks):
@@ -148,8 +171,44 @@ class WalkingIK(WholeBodyIK):
     planned base motion then follows the inverted-pendulum preview instead.
     """
 
+    def __init__(self, model, *, low_reach=False):
+        super().__init__(model)
+        self.knee_bin_pairs = []
+        if low_reach:
+            bin_hulls = [
+                i
+                for i in range(model.ngeom)
+                if model.geom(i).name.startswith("bin_convex_")
+            ]
+            self.knee_bin_pairs = [
+                (model.geom(f"{side}_{segment}_collision").id, hull)
+                for side in ("left", "right")
+                for segment in ("shin", "thigh")
+                for hull in bin_hulls
+            ]
+
     def _constraints(self, stance_poses):
-        return super()._constraints(stance_poses if len(stance_poses) == 2 else [])
+        rows, lower, upper = super()._constraints(
+            stance_poses if len(stance_poses) == 2 else []
+        )
+        if not len(stance_poses):
+            return rows, lower, upper
+        # A low grasp flexes both knees beside the fixed bin. Constrain the
+        # signed distance from either adjacent leg capsule to its convex hulls.
+        for leg, hull in self.knee_bin_pairs:
+            segment = np.empty(6)
+            distance = mj.mj_geomDistance(
+                self.model, self.data, leg, hull, 0.040, segment
+            )
+            if distance >= 0.040 or abs(distance) < 1e-9:
+                continue
+            normal = (segment[3:] - segment[:3]) / distance
+            rows.append(
+                -normal @ self._point_jac(self.model.geom_bodyid[leg], segment[:3])
+            )
+            lower.append(min(0.025 - distance, 0.003))
+            upper.append(np.inf)
+        return rows, lower, upper
 
 
 class FeasibleReference:
@@ -157,8 +216,8 @@ class FeasibleReference:
 
     The solve favors the active wrist, penalizes base/torso rotation and motion
     of the ankles, and produces one generalized-coordinate witness per pose.
-    Clamp joint positions and within-window speed; physical contacts are checked
-    independently in the executed rollout.
+    Clamp joint positions and speeds across both the emitted frame and its
+    lookahead. The caller supplies the last emitted joints on its current branch.
     """
 
     def __init__(self, ik, states, poses, initial_qpos):
@@ -199,7 +258,16 @@ class FeasibleReference:
         d.qpos[ik.qidx] = state[7:]
         mj.mj_kinematics(ik.model, d)
 
-    def window(self, indices, wrist_offset_xyz, navigation_velocity_xy):
+    def window(
+        self,
+        indices,
+        wrist_offset_xyz,
+        navigation_velocity_xy,
+        *,
+        previous_joints=None,
+        previous_forecast=None,
+        blend=1.0,
+    ):
         ik = self.ik
         states = self.states[indices].copy()
         delta = self.maps[indices] @ np.asarray(wrist_offset_xyz)
@@ -211,14 +279,20 @@ class FeasibleReference:
             rotation(states[:, 3:7]) * Rotation.from_rotvec(delta[:, 3:6])
         ).as_quat(scalar_first=True)
         states[:, 7:] = np.clip(states[:, 7:] + delta[:, 6:], *ik.limits.T)
+        if previous_forecast is not None:
+            states[:, :7] = _interpolate(previous_forecast[:, :7], states[:, :7], blend)
+            states[:, 7:] = previous_forecast[:, 7:] + blend * (
+                states[:, 7:] - previous_forecast[:, 7:]
+            )
         packet = np.empty((len(indices), 6, 7))
         for i, state in enumerate(states):
-            if i:
+            if previous_joints is not None:
                 state[7:] = np.clip(
                     state[7:],
-                    states[i - 1, 7:] - ik.max_step,
-                    states[i - 1, 7:] + ik.max_step,
+                    previous_joints - ik.max_step,
+                    previous_joints + ik.max_step,
                 )
+            previous_joints = state[7:]
             self._forward(state)
             packet[i] = np.c_[self.data.xpos[ik.bodies], self.data.xquat[ik.bodies]]
         return packet, states

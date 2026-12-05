@@ -42,10 +42,38 @@ def render_rollout(scene, rows, accepted, out, report=None):
 
 def _render_states(model, states, status, out, ego_only, report=None):
     data = mj.MjData(model)
-    cameras = ["ego"] if ego_only else ["overview", "ego"]
+    overview = "overview"
+    layout = (report or {}).get("layout")
+    carry = ((report or {}).get("walk") or {}).get("carry")
+    if carry:
+        points = np.array(
+            [
+                layout["robot_spawn_world_xyz"][:2],
+                report["anchors"]["milk"][:2],
+                report["anchors"]["bin"][:2],
+                carry["goal_xyyaw"][:2],
+            ]
+        )
+        overview = mj.MjvCamera()
+        overview.lookat[:] = [*(0.5 * (points.min(axis=0) + points.max(axis=0))), 0.66]
+        overview.distance = max(2.65, 1.8 + np.linalg.norm(np.ptp(points, axis=0)))
+        overview.azimuth, overview.elevation = 35, -18
+    elif layout and layout["start_setback_m"] > 0:
+        # Frame the entire approach with a fixed world camera. The ego camera
+        # remains attached to the robot for near-field grasp and release review.
+        spawn = np.asarray(layout["robot_spawn_world_xyz"][:2])
+        milk = np.asarray(report["anchors"]["milk"][:2])
+        overview = mj.MjvCamera()
+        overview.lookat[:] = [*((spawn + milk) / 2), 0.64]
+        overview.distance = max(2.65, 1.2 + 1.05 * np.linalg.norm(milk - spawn))
+        overview.azimuth, overview.elevation = 122, -14
+    cameras = ["ego"] if ego_only else [overview, "ego"]
     stages = {}
     if report and report.get("walk"):
         stages = {0: "WALK", report["walk"]["arrival_frame"] + 1: "PRE-GRASP"}
+        reach_stance = report["walk"].get("reach_stance") or {}
+        if reach_stance.get("triggered"):
+            stages[reach_stance["entry_frame"]] = "WIDEN STANCE"
         for key, label in (
             ("close_frame", "GRASP / CARRY"),
             ("hold_frame", "POSITION / SETTLE"),
@@ -53,6 +81,14 @@ def _render_states(model, states, status, out, ego_only, report=None):
         ):
             if report.get(key) is not None:
                 stages[report[key]] = label
+        if carry:
+            stages.update(
+                {
+                    carry["turn_start"]: "TURN WITH CARTON",
+                    carry["straight_start"]: "WALK WITH CARTON",
+                    carry["arrival_frame"]: "AT BIN STANCE",
+                }
+            )
     phase = ""
     out.parent.mkdir(exist_ok=True, parents=True)
     with (
@@ -81,6 +117,14 @@ def _render_states(model, states, status, out, ego_only, report=None):
                     + (f"   {phase}" if phase else ""),
                     fill="white",
                 )
+                if layout:
+                    draw.rectangle((0, 21, 430, 42), fill=(24, 24, 24))
+                    draw.text(
+                        (6, 24),
+                        f"Tabletop {layout['table_top_height_m']:.2f} m    "
+                        f"Start to table edge {layout['spawn_to_table_edge_m']:.2f} m",
+                        fill="white",
+                    )
                 frame = np.asarray(view)
             writer.append_data(frame)
 

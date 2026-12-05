@@ -20,6 +20,8 @@ class SettledReleaseTest(unittest.TestCase):
         self.geometry.rim_z = 0.26
         self.geometry.radius = 0.114
         self.geometry.center_xy = np.array([0.0, 0.0])
+        self.geometry.floor_z = 0.0
+        self.geometry.interior_point = np.array([0.0, 0.0, 0.13])
         poses = np.zeros((6, 7))
         poses[:, 3] = 1.0
         poses[0, 2] = 0.73
@@ -65,10 +67,24 @@ class SettledReleaseTest(unittest.TestCase):
         for r in self.rows:
             r["milk"][0] = 0.09
         self.assertFalse(self.audit()["checks"]["over_opening"])
+
         for r in self.rows:
             r["milk"][0] = 0.0
             r["milk"][2] = 0.6
         self.assertFalse(self.audit()["checks"]["over_opening"])
+
+    def test_landing_requires_interior_support_below_inserted_center(self):
+        geometry = self.geometry
+        self.assertTrue(geometry.contains_center(np.array([0.02, 0.0, 0.23])))
+        self.assertFalse(geometry.contains_center(np.array([0.20, 0.0, 0.23])))
+        self.assertFalse(geometry.contains_center(np.array([0.02, 0.0, 0.28])))
+        # A carton leaning inside the wall receives an inward push below its centre.
+        wall = np.array([0.09, 0.0, 0.17])
+        self.assertTrue(geometry.supports_from_inside(wall, np.array([-1, 0, 0]), 0.23))
+        self.assertFalse(geometry.supports_from_inside(wall, np.array([1, 0, 0]), 0.23))
+        # Lying across the rim or against the bucket's outside never provides that load.
+        rim = np.array([0.11, 0, self.geometry.rim_z])
+        self.assertFalse(geometry.supports_from_inside(rim, np.array([0, 0, 1]), 0.23))
 
 
 if __name__ == "__main__":

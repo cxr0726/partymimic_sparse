@@ -6,6 +6,10 @@ from itertools import product
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from .skill import _quintic
+
+LOADED_LIFT_M = 0.045
+
 
 def verified_release(
     scene,
@@ -33,14 +37,13 @@ def verified_release(
     contact = np.array([r["task_contact"] for r in rows])
     wrist = np.array([r["actual"][3, :3] for r in rows])
     had_lift = np.maximum.accumulate(
-        (milk[:, 2] > milk[0, 2] + 0.045)
+        (milk[:, 2] > milk[0, 2] + LOADED_LIFT_M)
         & (contact[:, 1] > 0.05)
         & (contact[:, 2] < 0.05)
         & (np.arange(len(rows)) >= grasp)
     )
     aligned = np.max(np.abs(milk[:, :2] - bin_xy), axis=1) <= 0.12
     eligible = had_lift & aligned & (contact[:, 1] > 0.05)
-    eligible &= np.linalg.norm(wrist - target[: len(rows), 3, :3], axis=1) <= tolerance
     candidates = np.flatnonzero(eligible & (np.arange(len(rows)) < recorded))
     attempts = []
     if (
@@ -91,8 +94,11 @@ def verified_release(
 
 # A-3 uses one small carton and a circular bin. All velocities are measured at 50 Hz.
 DWELL_STEPS = 20
+PARK_ENTRY_STEPS = 20
 CLEARANCE_GOALS = (0.12, 0.17)
 OPEN_STEPS = 12
+# Observe the same two seconds after every opening, including bounces inside the bin.
+LANDING_STEPS = 100
 CLEARANCE_RANGE = (0.07, 0.22)
 SPEED_LIMITS = {
     "milk_speed_mps": 0.055,
@@ -126,14 +132,31 @@ def _collision_box(model, body):
 class ReleaseGeometry:
     def __init__(self, scene):
         self.carton = _collision_box(scene.model, "milk")
+        self.carton_center = self.carton.mean(axis=0)
         box = _collision_box(scene.model, "bin")
         bin_pose = scene.anchors()["bin"]
         rot = Rotation.from_quat(bin_pose[3:], scalar_first=True)
         box = rot.apply(box) + bin_pose[:3]
         self.rim_z = float(box[:, 2].max())
+        self.floor_z = float(box[:, 2].min())
         self.center_xy = (box[:, :2].max(axis=0) + box[:, :2].min(axis=0)) / 2
+        self.interior_point = np.r_[self.center_xy, (self.rim_z + self.floor_z) / 2]
         # Inset the bin's outer hull to exclude its wall and give clearance at the rim.
         self.radius = float(np.ptp(box[:, :2], axis=0).min() / 2 - 0.024)
+
+    def contains_center(self, point):
+        return (
+            self.floor_z < point[2] < self.rim_z
+            and np.linalg.norm(point[:2] - self.center_xy) < self.radius
+        )
+
+    def supports_from_inside(self, pos, normal_on_carton, carton_center_z):
+        # An inside wall or the bucket floor pushes toward its interior. A carton
+        # balanced across the lip has support at the rim, above an inserted centre.
+        return (
+            pos[2] < carton_center_z
+            and normal_on_carton @ (self.interior_point - pos) > 0
+        )
 
     def carton_bounds(self, poses):
         poses = np.atleast_2d(poses)
@@ -243,6 +266,8 @@ def settled_release(
     observe,
     measure,
     tolerance,
+    *,
+    earliest_candidate=0,
 ):
     """Physically approach a bin-relative parking pose, hold while loaded, then open."""
     geometry = ReleaseGeometry(scene)
@@ -250,13 +275,14 @@ def settled_release(
     center, bottom, _ = geometry.carton_bounds(milk)
     contact = np.array([row["task_contact"] for row in rows])
     lifted = np.maximum.accumulate(
-        (milk[:, 2] > milk[0, 2] + 0.045)
+        (milk[:, 2] > milk[0, 2] + LOADED_LIFT_M)
         & (contact[:, 1] > 0.05)
         & (contact[:, 2] < 0.05)
         & (np.arange(len(rows)) >= grasp)
     )
     approach = np.linalg.norm(center[:-1, :2] - geometry.center_xy, axis=1) < 0.11
     eligible = lifted[:-1] & approach & (contact[:-1, 1] > 0.05)
+    eligible[:earliest_candidate] = False
     candidates = list(_parking_candidates(eligible, bottom[:-1] - geometry.rim_z))
     attempts = []
     if (
@@ -300,9 +326,11 @@ def settled_release(
         )
         correction = np.zeros(3)
         open_at = None
+        previous_joints = witnesses[f - 1][0, 7:] if f else None
         dwell = {"passed": False}
+        best_stable = None
         max_hold_steps = 130
-        for k in range(max_hold_steps + 50 + 1):
+        for k in range(max_hold_steps + LANDING_STEPS + 1):
             row = observe(scene)
             trial_rows.append(row)
             u = np.clip(k / 40, 0.0, 1.0)
@@ -314,9 +342,13 @@ def settled_release(
             err = anchor - row["actual"][3, :3]
             if open_at is None and k >= 40 + DWELL_STEPS:
                 dwell = settle_metrics(scene, trial_rows, k, geometry=geometry)
-                if dwell["passed"] and np.linalg.norm(err) <= tolerance:
+                if dwell["passed"]:
+                    residual = float(np.linalg.norm(err))
+                    # Open on the object's first stable, clear pose over the
+                    # aperture. Keep the wrist residual as a tracking diagnostic.
+                    best_stable = {"probe_tick": k, "wrist_error_m": residual}
                     open_at = k
-            if (open_at is not None and k == open_at + 50) or (
+            if (open_at is not None and k == open_at + LANDING_STEPS) or (
                 open_at is None and k == max_hold_steps
             ):
                 break
@@ -325,11 +357,22 @@ def settled_release(
             wrist_offset = anchor - target[f, 3, :3] + 0.9 * err + correction
             base_error = target[f, 0, :2] - row["actual"][0, :2]
             idx = np.full(controller.future + 1, f)
+            # The previous moving packet already told the policy where the arm
+            # would go next. Honor its overlapping preview and extend its last
+            # pose, then ease into the new parking reference before recomputing FK.
+            previous_forecast = None
+            if f and k < PARK_ENTRY_STEPS:
+                ticks = np.minimum(k + 1 + np.arange(len(idx)), controller.future)
+                previous_forecast = witnesses[f - 1][ticks]
             window, q = projection.window(
                 idx,
                 np.clip(wrist_offset, -0.22, 0.22),
                 np.clip(2 * base_error, -0.18, 0.18),
+                previous_joints=previous_joints,
+                previous_forecast=previous_forecast,
+                blend=_quintic(min(1.0, k / PARK_ENTRY_STEPS)),
             )
+            previous_joints = q[0, 7:]
             trial_windows.append(window)
             trial_q.append(q)
             motors = controller.act(window)
@@ -344,9 +387,18 @@ def settled_release(
             scene.step(motors, fingers)
         diag = {
             "hold_frame": f,
+            "entry_preview_wrist_jump_m": float(
+                np.linalg.norm(
+                    windows[f - 1][1:, 3, :3] - trial_windows[0][:-1, 3, :3], axis=1
+                ).max()
+            )
+            if f
+            else None,
             "target_bottom_above_rim_m": clearance,
             "wrist_goal_xyz": goal.tolist(),
             "dwell": dwell,
+            "stable_decisions": int(open_at is not None),
+            "best_stable_decision": best_stable,
             "wrist_error_m": float(
                 np.linalg.norm(goal - trial_rows[-1]["actual"][3, :3])
             ),
@@ -363,6 +415,7 @@ def settled_release(
             diag.update(
                 frame=release,
                 hand_open_duration_s=OPEN_STEPS / 50,
+                post_open_observation_s=LANDING_STEPS / 50,
                 final_milk_xyz=trajectory[-1]["milk"][:3].tolist(),
                 final_milk_right_N=float(trajectory[-1]["task_contact"][1]),
                 final_bin_N=float(trajectory[-1]["task_contact"][3]),

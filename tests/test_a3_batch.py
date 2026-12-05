@@ -12,6 +12,76 @@ from partymimic.evokeypoint.batch import run_batch
     find_spec("onnxruntime") and find_spec("osqp"), "requires the humano-a3 extra"
 )
 class A3BatchTest(unittest.TestCase):
+    def test_layouts_are_forwarded_and_each_attempt_is_indexed(self):
+        from partymimic.evokeypoint.layout import sample_layout
+
+        setback, height = (0.25, 1.1), (0.60, 0.70)
+
+        def collect(
+            skill,
+            onnx,
+            assets,
+            directory,
+            *,
+            seed,
+            start_setback,
+            table_height,
+            video,
+            **opts,
+        ):
+            expected = sample_layout(seed, setback, height)
+            self.assertEqual(
+                (start_setback, table_height),
+                (expected["start_setback"], expected["table_height"]),
+            )
+            self.assertTrue(video)
+            self.assertFalse(opts["save_trajectory"])
+            self.assertEqual(opts["spawn_stance"], assets / "skill.json")
+            self.assertEqual(opts["bin_xy"], (-0.7, 1.0))
+            directory.mkdir()
+            (directory / "replay.mp4").touch()
+            result = {"accepted": True, "layout": {"table_top_height_m": table_height}}
+            (directory / "report.json").write_text(json.dumps(result))
+            return result
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch("partymimic.evokeypoint.collector.collect", side_effect=collect),
+        ):
+            root = Path(tmp)
+            skill = root / "skill.json"
+            skill.write_text(
+                json.dumps({"initial": {"scene": {"table_size": [1.0, 1.0, 0.10]}}})
+            )
+            onnx = root / "policy.onnx"
+            onnx.touch()
+            out = root / "batch"
+            result = run_batch(
+                [skill],
+                onnx,
+                root,
+                out,
+                2,
+                2,
+                201,
+                1,
+                start_setback_range=setback,
+                table_height_range=height,
+                video=True,
+                spawn_stance=skill,
+                bin_xy=(-0.7, 1.0),
+            )
+            self.assertEqual(
+                result["spawn_stance"]["sha256"], result["skills"][0]["sha256"]
+            )
+            for attempt in result["attempts"]:
+                self.assertEqual(
+                    attempt["requested_layout"]["table_height"],
+                    attempt["layout"]["table_top_height_m"],
+                )
+                self.assertTrue((out / attempt["video"]).is_file())
+            self.assertEqual(result["trajectories"], [])
+
     def test_report_only_and_explicit_trajectory_index(self):
         def fake_collect(
             skill, onnx, assets, directory, *, seed, save_trajectory, **options

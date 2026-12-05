@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from .layout import sample_layout
+
 
 def save_manifest(path, manifest):
     pending = path.with_suffix(".tmp")
@@ -24,6 +26,11 @@ def run_batch(
     planner="planar",
     release_mode="settled",
     save_trajectory=False,
+    start_setback_range=None,
+    table_height_range=None,
+    video=False,
+    spawn_stance=None,
+    bin_xy=None,
 ):
     if not 1 <= target <= max_attempts or seed < 0 or rounds not in range(4):
         raise ValueError(
@@ -31,6 +38,13 @@ def run_batch(
         )
     if not skills:
         raise ValueError("At least one static skill JSON is required")
+    if (
+        start_setback_range is not None
+        or table_height_range is not None
+        or spawn_stance is not None
+    ) and planner != "planar":
+        raise ValueError("Layout sampling requires the planar walking skill")
+    sample_layout(seed, start_setback_range, table_height_range)
     if planner == "legacy" and release_mode == "settled":
         raise ValueError(
             "Settled release requires a planner with whole-body FK witnesses"
@@ -40,7 +54,14 @@ def run_batch(
     sources, definitions = [], []
     for path in skills:
         content = path.read_bytes()
-        definitions.append(json.loads(content))
+        skill = json.loads(content)
+        if table_height_range is not None:
+            thickness = skill["initial"]["scene"]["table_size"][2]
+            if table_height_range[0] <= thickness:
+                raise ValueError(
+                    f"The sampled tabletop must stay above the floor for {path.name}"
+                )
+        definitions.append(skill)
         sources.append(
             {"name": path.name, "sha256": hashlib.sha256(content).hexdigest()}
         )
@@ -53,6 +74,18 @@ def run_batch(
         "planner": planner,
         "release_mode": release_mode,
         "save_trajectory": save_trajectory,
+        "video": video,
+        "start_setback_range_m": start_setback_range,
+        "table_height_range_m": table_height_range,
+        "bin_xy_m": bin_xy,
+        "spawn_stance": (
+            {
+                "file": str(spawn_stance),
+                "sha256": hashlib.sha256(Path(spawn_stance).read_bytes()).hexdigest(),
+            }
+            if spawn_stance is not None
+            else None
+        ),
         "skills": sources,
         "onnx_sha256": hashlib.sha256(onnx.read_bytes()).hexdigest(),
         "attempted": 0,
@@ -69,11 +102,13 @@ def run_batch(
     for i in range(max_attempts):
         source = i % len(definitions)
         directory = out / f"attempt_{i:06d}"
+        layout = sample_layout(seed + i, start_setback_range, table_height_range)
         entry = {
             "index": i,
             "seed": seed + i,
             "skill_index": source,
             "status": "running",
+            "requested_layout": layout,
         }
         manifest["attempts"].append(entry)
         manifest["attempted"] += 1
@@ -89,8 +124,15 @@ def run_batch(
                 planner=planner,
                 release_mode=release_mode,
                 save_trajectory=save_trajectory,
+                video=video,
+                spawn_stance=spawn_stance,
+                bin_xy=bin_xy,
+                **layout,
             )
+            entry["layout"] = result.get("layout")
             entry["report"] = (directory / "report.json").relative_to(out).as_posix()
+            if video:
+                entry["video"] = (directory / "replay.mp4").relative_to(out).as_posix()
             if result["accepted"]:
                 if save_trajectory:
                     trajectory = directory / "clean.npz"
@@ -180,6 +222,35 @@ def main():
         "--save-trajectory",
         action="store_true",
         help="export per-attempt NPZ data and index accepted trajectories (default: reports only)",
+    )
+    parser.add_argument(
+        "--start-setback-range",
+        type=float,
+        nargs=2,
+        metavar=("MIN", "MAX"),
+        help="sample extra outward spawn distance in metres",
+    )
+    parser.add_argument(
+        "--table-height-range",
+        type=float,
+        nargs=2,
+        metavar=("MIN", "MAX"),
+        help="sample absolute tabletop height in metres",
+    )
+    parser.add_argument(
+        "--video", action="store_true", help="render each attempted rollout from memory"
+    )
+    parser.add_argument(
+        "--spawn-stance",
+        type=Path,
+        help="use a common calibrated robot reset from this skill JSON",
+    )
+    parser.add_argument(
+        "--bin-xy",
+        type=float,
+        nargs=2,
+        metavar=("X", "Y"),
+        help="use this world-space bin centre in metres for all attempts",
     )
     args = parser.parse_args()
     manifest = run_batch(**vars(args))

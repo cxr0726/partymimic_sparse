@@ -9,6 +9,8 @@ from mjlab.entity import Entity
 
 from partymimic.robot import get_robot
 
+from .release import ReleaseGeometry
+
 BODY_NAMES = (
     "pelvis",
     "torso_link",
@@ -248,6 +250,7 @@ class A3Scene:
         self.geom_part = [self._part(i) for i in range(m.ngeom)]
         self.state_spec = mj.mjtState.mjSTATE_INTEGRATION
         mj.mj_forward(m, self.data)
+        self.release_geometry = ReleaseGeometry(self)
 
     def reset(
         self, root_pose, joint_pos, hands, root_velocity=None, joint_velocity=None
@@ -285,17 +288,17 @@ class A3Scene:
         mj.mj_setState(self.model, self.data, snapshot, self.state_spec)
         mj.mj_forward(self.model, self.data)
 
-    def step(self, action, hands):
+    def step(self, action, hands, *, substep_observer=None):
         targets = np.empty(self.model.nu)
         targets[self.act_indices] = self.default_q + self.scale * action
         hands = np.asarray(hands, dtype=float).reshape(2, 1)
         if np.any((hands < 0) | (hands > 1)):
             raise ValueError("Hand closure must lie in [0,1]")
         targets[self.hand_act] = HAND_CLOSED * hands
-        self.step_ctrl(targets)
+        self.step_ctrl(targets, substep_observer=substep_observer)
         return targets
 
-    def step_ctrl(self, targets):
+    def step_ctrl(self, targets, *, substep_observer=None):
         """Apply a 20 ms position target packet, in compiled actuator order."""
         d = self.data
         targets = np.asarray(targets)
@@ -304,10 +307,12 @@ class A3Scene:
         d.ctrl[self.act_indices] = targets[self.act_indices]
         finger_goal = targets[self.hand_act]
         limits = self.model.actuator_ctrlrange[self.hand_act]
-        for _ in range(4):
+        for substep in range(4):
             torque = HAND_KP * (finger_goal - d.qpos[self.hand_q]) - d.qvel[self.hand_v]
             d.ctrl[self.hand_act] = np.clip(torque, limits[..., 0], limits[..., 1])
             mj.mj_step(self.model, d)
+            if substep_observer is not None:
+                substep_observer(self, substep)
         mj.mj_forward(self.model, d)
 
     def _part(self, geom):
@@ -330,12 +335,22 @@ class A3Scene:
     def contacts(self):
         """Normal loads (N) at this state; six robot channels only count external contacts."""
         channel_forces = np.zeros(6)
+        geometry = self.release_geometry
+        milk = self.data.body("milk")
+        center = milk.xpos + milk.xmat.reshape(3, 3) @ geometry.carton_center
         stats = {
             "forces": channel_forces,
+            "foot_ground_N": np.zeros(2),
             "milk_left": 0.0,
             "milk_right": 0.0,
             "milk_table": 0.0,
+            "robot_table_N": 0.0,
             "milk_bin": 0.0,
+            "bin_interior_load_N": 0.0,
+            "centers_inside_bin": geometry.contains_center(center)
+            and geometry.contains_center(milk.xipos),
+            "center_depth_m": float(geometry.rim_z - center[2]),
+            "com_depth_m": float(geometry.rim_z - milk.xipos[2]),
             "milk_left_slip_mps": 0.0,
             "milk_right_slip_mps": 0.0,
             "unexpected_robot_force": 0.0,
@@ -355,9 +370,21 @@ class A3Scene:
                     stats["milk_" + label] += normal
                 elif label == "milk" and side in ("bin", "table"):
                     stats["milk_" + side] += normal
+                if {side, label} == {"milk", "bin"} and normal > 0:
+                    # Both are object geoms, so their order above is still
+                    # MuJoCo's geom1 -> geom2 contact-normal direction.
+                    normal_on_carton = (
+                        contact.frame[:3] if side == "bin" else -contact.frame[:3]
+                    )
+                    if geometry.supports_from_inside(
+                        contact.pos, normal_on_carton, center[2]
+                    ):
+                        stats["bin_interior_load_N"] += normal
                 continue
             if other < 0:
                 channel_forces[part] += normal
+                if label == "table":
+                    stats["robot_table_N"] += normal
                 if label == "milk" and part == 3:
                     stats["milk_" + side] += normal
                     if normal > 0:
@@ -380,6 +407,7 @@ class A3Scene:
                         stats[f"milk_{side}_slip_mps"] += normal * speed
                     continue
                 if label == "world" and part == 5:
+                    stats["foot_ground_N"][SIDES.index(side)] += normal
                     continue
             elif part == 3 and other == 3 and side == label:
                 continue  # intended contact between fingers of the same closing hand
@@ -393,9 +421,12 @@ class A3Scene:
                 stats[f"milk_{side}_slip_mps"] /= force
         return stats
 
-    def in_bin(self):
+    def in_bin_bounds(self):
         delta = self.data.body("milk").xpos - self.data.body("bin").xpos
-        if np.any(np.abs(delta[:2]) > 0.12) or not -0.14 <= delta[2] <= 0.05:
+        return bool(np.all(np.abs(delta[:2]) <= 0.12) and -0.14 <= delta[2] <= 0.05)
+
+    def in_bin(self):
+        if not self.in_bin_bounds():
             return False
         # HUMANO queries presence of a collision, regardless of contact normal load.
         return any(

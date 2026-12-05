@@ -13,6 +13,7 @@ from partymimic.g1.g1_constants import G1_JOINT_NAMES, motor_of
 from partymimic.motion import CONTROL_DT
 
 from .scene import BODY_NAMES
+from .skill import compose, inverse
 
 
 def rotation(quat):
@@ -133,8 +134,12 @@ class WholeBodyIK:
             upper.append(np.inf)
         return rows, lower, upper
 
-    def solve(self, targets, stance, initial_qpos):
-        """Return feasible FK poses and robot qpos for execution; scene dynamics are untouched."""
+    def solve(self, targets, stance, initial_qpos, *, passive_left_in_pelvis=False):
+        """Return feasible FK poses and robot qpos for execution.
+
+        For a passive left wrist the supplied pelvis-to-wrist transform is the task.
+        The other keypoints keep their world-space targets.
+        """
         targets, stance = np.asarray(targets), np.asarray(stance, dtype=bool)
         if (
             targets.shape != (len(targets), 6, 7)
@@ -149,6 +154,8 @@ class WholeBodyIK:
         poses = np.empty_like(targets, dtype=float)
         states = np.empty((len(targets), 36))
         pinned = {}
+        if passive_left_in_pelvis:
+            left_local = compose(inverse(targets[:, 0]), targets[:, 2])
         for frame, (target, support) in enumerate(zip(targets, stance, strict=True)):
             mj.mj_forward(m, d)
             desired = target.copy()
@@ -163,6 +170,17 @@ class WholeBodyIK:
             for i, bid in enumerate(self.bodies):
                 jp, jr = np.empty((3, m.nv)), np.empty((3, m.nv))
                 mj.mj_jacBody(m, d, jp, jr, bid)
+                if i == 2 and passive_left_in_pelvis:
+                    # The desired point moves and rotates with the pelvis during
+                    # this solve. Its Jacobian must be subtracted from the wrist's.
+                    root = self.bodies[0]
+                    desired[i] = compose(
+                        np.r_[d.xpos[root], d.xquat[root]], left_local[frame]
+                    )
+                    jp_goal, jr_goal = np.empty_like(jp), np.empty_like(jr)
+                    mj.mj_jac(m, d, jp_goal, jr_goal, desired[i, :3], root)
+                    jp -= jp_goal
+                    jr -= jr_goal
                 wp = (5.0, 0.0, 5.0, 9.0, 7.0, 7.0)[i]
                 if i >= 4 and support[i - 4]:
                     wp = 30.0

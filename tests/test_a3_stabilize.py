@@ -8,6 +8,33 @@ import numpy as np
 
 @unittest.skipUnless(find_spec("osqp"), "requires the humano-a3 extra")
 class ApproachTest(unittest.TestCase):
+    def test_low_grasp_ik_moves_a_close_leg_away_from_the_fixed_bin(self):
+        import mujoco as mj
+
+        from partymimic.evokeypoint.stabilize import WalkingIK
+
+        model = mj.MjModel.from_xml_string("""
+            <mujoco><worldbody>
+              <body><joint type="slide" axis="1 0 0"/><geom name="leg" size=".05"/></body>
+              <geom name="bin_wall" size=".05" pos=".12 0 0"/>
+            </worldbody></mujoco>
+        """)
+        ik = object.__new__(WalkingIK)
+        ik.model, ik.data = model, mj.MjData(model)
+        ik.vidx, ik.pairs = np.array([0]), []
+        ik.knee_bin_pairs = [(model.geom("leg").id, model.geom("bin_wall").id)]
+        support = np.zeros((1, 7))
+        mj.mj_forward(model, ik.data)
+        rows, lower, _ = ik._constraints(support)
+        # The measured gap is 2 cm. A step toward the wall violates the
+        # required outward recovery, and a 3 mm step away satisfies it.
+        self.assertEqual(len(rows), 1)
+        self.assertLess(rows[0][0] * 0.003, lower[0])
+        self.assertGreaterEqual(rows[0][0] * -0.003, lower[0] - 1e-10)
+        ik.data.qpos[0] -= 0.1
+        mj.mj_forward(model, ik.data)
+        self.assertEqual(ik._constraints(support)[0], [])
+
     def test_support_pins_and_recover_grasp_anchor(self):
         from partymimic.evokeypoint.stabilize import retarget_approach
 
@@ -114,6 +141,104 @@ class ApproachTest(unittest.TestCase):
         np.testing.assert_array_equal(target[: len(walk)], walk)
         np.testing.assert_array_equal(target[pick:], manip)
         self.assertTrue(mask[len(walk) : pick].all())
+
+    def test_long_straight_approach_has_one_continuous_swing_sequence(self):
+        from partymimic.evokeypoint.walking import planar_approach
+
+        measured = np.zeros((6, 7))
+        measured[:, 3] = 1
+        measured[0, 2] = 0.78
+        measured[4:, 1:3] = [[0.10, 0.035], [-0.10, 0.035]]
+        anchor = np.array([0.0, 0.0, 0.65, 1.0, 0.0, 0.0, 0.0])
+        stand = {"xy": [1.75, -0.10], "yaw": 0.15, "xy_tol": 0.08, "yaw_tol_deg": 12}
+        walk, support, goal = planar_approach(measured, stand, anchor)
+        np.testing.assert_allclose(walk[-1, 0, :2], goal[:2], atol=1e-9)
+        self.assertTrue(support.any(axis=1).all())
+        airborne = np.flatnonzero(~support.all(axis=1))
+        # Double support is short between alternating swings. The final
+        # settling interval is excluded from this interior cadence check.
+        self.assertLessEqual(np.diff(airborne).max(), 10)
+        for side in (0, 1):
+            pinned = support[:-1, side] & support[1:, side]
+            np.testing.assert_allclose(
+                np.diff(walk[:, 4 + side, :3], axis=0)[pinned], 0, atol=1e-9
+            )
+        # Through the middle of the transit each successive supporting foot is
+        # ahead of the previous one, with no artificial stop-and-collect legs.
+        swings = np.where(
+            np.diff(np.r_[False, ~support.all(axis=1), False].astype(int)) == -1
+        )[0]
+        swing_side = np.argmin(support[swings - 1], axis=1)
+        steps = walk[swings, 4 + swing_side, 0]
+        self.assertGreater(np.diff(steps[2:-2]).min(), 0.06)
+
+    def test_clearance_retry_only_retracts_open_wrist_inside_handoff(self):
+        from partymimic.evokeypoint.walking import retract_handoff
+
+        poses = np.zeros((11, 6, 7))
+        poses[..., 3] = 1.0
+        original = poses.copy()
+        retract_handoff(poses, 2, 8, np.array([0.0, 0.5]), 0.075)
+        np.testing.assert_array_equal(poses[:3], original[:3])
+        np.testing.assert_array_equal(poses[8:], original[8:])
+        np.testing.assert_array_equal(
+            poses[:, [0, 1, 2, 4, 5]], original[:, [0, 1, 2, 4, 5]]
+        )
+        np.testing.assert_array_equal(poses[:, 3, 2:], original[:, 3, 2:])
+        np.testing.assert_allclose(poses[5, 3, :2], [0, -0.075])
+
+    def test_remaining_distance_scales_landing_advances_and_respects_turns(self):
+        from partymimic.evokeypoint.walking import _landing_progress
+
+        # At or inside 0.80 m the original approach pacing remains intact.
+        np.testing.assert_equal(
+            _landing_progress(0.80, 0), np.minimum(1, np.arange(1, 9) / 7)
+        )
+        # Tiny paths and pure rotation retain paired terminal foot placement.
+        np.testing.assert_equal(_landing_progress(0.15, 0), [1, 1])
+        np.testing.assert_equal(_landing_progress(0, 0.7), [0.5, 0.5, 1, 1])
+        distance = 2.0
+        progress = _landing_progress(distance, 0)
+        self.assertEqual(len(progress) % 2, 0)
+        np.testing.assert_equal(progress[-2:], [1, 1])
+        remaining = distance * (1 - np.r_[0, progress[:-1]])
+        advances = -np.diff(remaining)
+        far = advances[remaining[1:] >= 1.07]
+        near = advances[remaining[:-1] <= 0.80]
+        self.assertGreater(far.min(), 1.5 * near.max())
+        self.assertTrue((advances > 0).all())
+        self.assertLess(len(progress), 2 * np.ceil(distance / 0.20))
+        # Near the boundary, turning can set the foot count before translation.
+        turning = _landing_progress(0.85, np.pi)
+        self.assertGreaterEqual(len(turning), 2 * np.ceil(np.pi / 0.45))
+
+    def test_forward_cruise_removes_longitudinal_stagger_only(self):
+        from partymimic.evokeypoint.walking import _cruise_foot_offsets
+
+        start = np.zeros((6, 7))
+        start[4:, :2] = [[-0.10, 0.10], [0.0, -0.10]]
+        end = start.copy()
+        end[:, 0] += 2
+        end[4:, 0] += [-0.01, 0.01]
+        phases = np.array([0.0, 0.25, 0.5, 0.75, 1.0, 1.0])
+        offsets = _cruise_foot_offsets(start, end, phases, 0)
+        np.testing.assert_array_equal(offsets[[0, -2, -1]], 0)
+        np.testing.assert_array_equal(offsets[:, 1], 0)  # preserves stance width
+        for i in (1, 2):
+            foot = 4 + i % 2
+            p = phases[i]
+            original = (1 - p) * start[foot, 0] + p * end[foot, 0]
+            center = (1 - p) * start[4:, 0].mean() + p * end[4:, 0].mean()
+            self.assertAlmostEqual(original + offsets[i, 0], center)
+        self.assertLess(abs(offsets[3, 0]), abs(offsets[1, 0]))  # station blend
+        near = end.copy()
+        near[:, 0] -= 1.2
+        self.assertIsNone(_cruise_foot_offsets(start, near, phases, 0))
+        sideways = start.copy()
+        sideways[:, 1] += 2
+        np.testing.assert_array_equal(
+            _cruise_foot_offsets(start, sideways, phases, 0), 0
+        )
 
 
 if __name__ == "__main__":

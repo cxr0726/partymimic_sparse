@@ -99,6 +99,38 @@ class A3SkillTest(unittest.TestCase):
         np.testing.assert_array_equal(ref.hand, old.hand)
         self.assertEqual(ref.segments[0]["name"], "pick")
 
+    def test_table_height_preserves_ground_and_bin_on_both_schemas(self):
+        from partymimic.evokeypoint.height import retarget_table_height
+
+        for recorded in (False, True):
+            skill = extract_skill(make_demo(), recorded_approach=recorded)
+            for seed in (None, 7):
+                base = expand_skill(skill, seed=seed)
+                self.assertIs(retarget_table_height(base, 0), base)
+                for dz in (-0.05, 0.08):
+                    milk = np.array(skill["initial"]["anchors"]["milk"])
+                    milk[2] += dz
+                    moved = retarget_table_height(
+                        expand_skill(skill, {"milk": milk}, seed=seed), dz
+                    )
+                    np.testing.assert_allclose(
+                        moved.poses[:, [0, 1, 2, 4, 5]],
+                        base.poses[:, [0, 1, 2, 4, 5]],
+                        atol=1e-12,
+                    )
+                    close = next(
+                        t for t, tags in base.events.items() if "contact_close" in tags
+                    )
+                    self.assertAlmostEqual(
+                        moved.poses[close, 3, 2] - base.poses[close, 3, 2], dz
+                    )
+                    place = base.segments[-1]["start"]
+                    np.testing.assert_allclose(
+                        moved.poses[place:], base.poses[place:], atol=1e-12
+                    )
+                    np.testing.assert_array_equal(moved.hand, base.hand)
+                    np.testing.assert_array_equal(moved.stance, base.stance)
+
 
 if __name__ == "__main__":
     unittest.main()
