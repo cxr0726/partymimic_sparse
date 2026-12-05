@@ -1,0 +1,85 @@
+import unittest
+from types import SimpleNamespace
+
+import numpy as np
+
+from partymimic.evokeypoint.skill import compose, expand_skill, extract_skill, inverse
+
+
+def make_demo():
+    n = 120
+    time = np.arange(n)
+    poses = np.zeros((n, 6, 7))
+    poses[..., 3] = 1
+    poses[:, :, 2] = [0.78, 1.0, 0.62, 0.62, 0.08, 0.08]
+    poses[:, 3, 0] = np.interp(time, [0, 32, 65, 119], [-0.5, 0.0, 0.3, 0.5])
+    milk = np.tile([0.0, 0.0, 0.65, 1.0, 0.0, 0.0, 0.0], (n, 1))
+    milk[:, 2] += np.interp(time, [0, 36, 49, 95, 119], [0, 0, 0.1, 0.1, -0.35])
+    milk[:, 0] = np.interp(time, [0, 48, 85, 119], [0.0, 0.0, 0.5, 0.5])
+    hand = np.zeros((n, 2))
+    hand[35:98, 1] = 1
+    forces = np.zeros((n, 4))
+    forces[35:98, 1] = 2.0
+    forces[:38, 2] = 1.0
+    anchors = {"milk": milk[0].tolist(), "bin": [0.5, 0.0, 0.32, 1.0, 0.0, 0.0, 0.0]}
+    return SimpleNamespace(
+        poses=poses,
+        milk=milk,
+        hand=hand,
+        contact_forces=forces,
+        initial={"anchors": anchors},
+        provenance={},
+    )
+
+
+class A3SkillTest(unittest.TestCase):
+    def test_object_frames_hand_edges_and_transfer(self):
+        demo = make_demo()
+        skill = extract_skill(demo)
+        baseline = expand_skill(skill)
+        self.assertEqual(len(baseline.time), len(demo.hand))
+        np.testing.assert_array_equal(baseline.hand, demo.hand)
+        self.assertIn("contact_close", baseline.events[35])
+        self.assertIn("release", baseline.events[98])
+        np.testing.assert_allclose(baseline.poses[35], demo.poses[35], atol=1e-8)
+
+        anchors = {
+            name: np.array(pose) for name, pose in skill["initial"]["anchors"].items()
+        }
+        anchors["milk"][:2] += [0.03, 0.02]
+        anchors["bin"][:2] += [-0.012, 0.017]
+        ref = expand_skill(skill, anchors)
+        np.testing.assert_allclose(ref.poses[0], baseline.poses[0], atol=1e-8)
+        for i, name in ((35, "milk"), (98, "bin")):
+            np.testing.assert_allclose(
+                compose(inverse(anchors[name]), ref.poses[i]),
+                compose(inverse(skill["initial"]["anchors"][name]), baseline.poses[i]),
+                atol=1e-8,
+            )
+        augmented = expand_skill(skill, anchors, seed=42)
+        for label, index in [("contact_close", 35), ("release", 98)]:
+            locked = next(
+                t for t, events in augmented.events.items() if label in events
+            )
+            np.testing.assert_allclose(
+                augmented.poses[locked], ref.poses[index], atol=1e-8
+            )
+        np.testing.assert_array_equal(
+            augmented.poses, expand_skill(skill, anchors, seed=42).poses
+        )
+
+    def test_antipodal_quaternion_signs(self):
+        demo = make_demo()
+        angle = np.linspace(np.deg2rad(160), np.deg2rad(200), len(demo.poses))
+        demo.poses[:, 3, 3] = np.cos(angle / 2)
+        demo.poses[:, 3, 6] = np.sin(angle / 2)
+        demo.poses[::2, 3, 3:] *= -1
+        ref = expand_skill(extract_skill(demo))
+        q = ref.poses[:, 3, 3:]
+        np.testing.assert_allclose(np.linalg.norm(q, axis=-1), 1, atol=1e-8)
+        dot = abs(np.sum(q * demo.poses[:, 3, 3:], axis=-1))
+        self.assertLess(np.max(2 * np.arccos(np.clip(dot, 0, 1))), np.deg2rad(12))
+
+
+if __name__ == "__main__":
+    unittest.main()

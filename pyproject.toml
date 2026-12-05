@@ -18,6 +18,13 @@ dependencies = [
   "pillow",
 ]
 
+[project.optional-dependencies]
+humano-a3 = [
+    "onnxruntime>=1.23.2",
+    "osqp>=1.0",
+    "pyarrow>=16",
+]
+
 [tool.uv]
 required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 # CUDA 12.8 torch (Blackwell-capable); pinned to versions tested with this code.
