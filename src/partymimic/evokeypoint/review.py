@@ -45,7 +45,7 @@ def _render_states(model, states, status, out, ego_only, report=None):
     overview = "overview"
     layout = (report or {}).get("layout")
     carry = ((report or {}).get("walk") or {}).get("carry")
-    if carry:
+    if carry and "goal_xyyaw" in carry:
         points = np.array(
             [
                 layout["robot_spawn_world_xyz"][:2],
@@ -74,18 +74,34 @@ def _render_states(model, states, status, out, ego_only, report=None):
         reach_stance = report["walk"].get("reach_stance") or {}
         if reach_stance.get("triggered"):
             stages[reach_stance["entry_frame"]] = "WIDEN STANCE"
+        for step in report["walk"].get("station_steps", []):
+            stages[step["entry_frame"]] = (
+                "ADJUST STATION" if step["kind"] == "position" else "WIDEN STANCE"
+            )
+        pregrasp = report["walk"].get("pregrasp")
+        if pregrasp:
+            stages[pregrasp["first_frame"]] = "PLANTED SQUAT"
+            if pregrasp["passed"]:
+                stages[pregrasp["reach_start_frame"]] = "REACH"
         for key, label in (
-            ("close_frame", "GRASP / CARRY"),
+            ("close_frame", "CLOSE / LIFT"),
             ("hold_frame", "POSITION / SETTLE"),
             ("release_frame", "OPEN / LAND"),
         ):
             if report.get(key) is not None:
                 stages[report[key]] = label
-        if carry:
+        if carry and carry.get("rise_start", 0) < carry.get("rise_end", 0):
+            stages[carry["rise_start"]] = "RISE ON PLANTED FEET"
+        if carry and carry.get("measured", {}).get("status") != "not_started":
+            retreat_end = carry.get("retreat_end", carry["turn_start"])
+            if carry.get("retreat_start", retreat_end) < retreat_end:
+                stages[carry["retreat_start"]] = "STEP BACK WITH CARTON"
             stages.update(
                 {
                     carry["turn_start"]: "TURN WITH CARTON",
-                    carry["straight_start"]: "WALK WITH CARTON",
+                    carry["straight_start"]: "HOLD STANCE"
+                    if carry.get("place_from_stance")
+                    else "WALK WITH CARTON",
                     carry["arrival_frame"]: "AT BIN STANCE",
                 }
             )

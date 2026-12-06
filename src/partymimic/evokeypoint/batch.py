@@ -31,6 +31,9 @@ def run_batch(
     video=False,
     spawn_stance=None,
     bin_xy=None,
+    milk_depth_range=None,
+    milk_lateral_range=None,
+    layout_only=False,
 ):
     if not 1 <= target <= max_attempts or seed < 0 or rounds not in range(4):
         raise ValueError(
@@ -44,7 +47,13 @@ def run_batch(
         or spawn_stance is not None
     ) and planner != "planar":
         raise ValueError("Layout sampling requires the planar walking skill")
-    sample_layout(seed, start_setback_range, table_height_range)
+    layout_ranges = (
+        start_setback_range,
+        table_height_range,
+        milk_depth_range,
+        milk_lateral_range,
+    )
+    sample_layout(seed, *layout_ranges)
     if planner == "legacy" and release_mode == "settled":
         raise ValueError(
             "Settled release requires a planner with whole-body FK witnesses"
@@ -70,6 +79,7 @@ def run_batch(
         "target": target,
         "max_attempts": max_attempts,
         "first_seed": seed,
+        "layout_only": layout_only,
         "rollback_rounds": rounds,
         "planner": planner,
         "release_mode": release_mode,
@@ -77,6 +87,8 @@ def run_batch(
         "video": video,
         "start_setback_range_m": start_setback_range,
         "table_height_range_m": table_height_range,
+        "milk_depth_range_m": milk_depth_range,
+        "milk_lateral_range_m": milk_lateral_range,
         "bin_xy_m": bin_xy,
         "spawn_stance": (
             {
@@ -102,10 +114,14 @@ def run_batch(
     for i in range(max_attempts):
         source = i % len(definitions)
         directory = out / f"attempt_{i:06d}"
-        layout = sample_layout(seed + i, start_setback_range, table_height_range)
+        layout_seed = seed + i
+        augmentation_seed = None if layout_only else layout_seed
+        layout = sample_layout(layout_seed, *layout_ranges)
         entry = {
             "index": i,
-            "seed": seed + i,
+            "seed": layout_seed,
+            "layout_seed": layout_seed,
+            "augmentation_seed": augmentation_seed,
             "skill_index": source,
             "status": "running",
             "requested_layout": layout,
@@ -119,7 +135,7 @@ def run_batch(
                 onnx,
                 assets,
                 directory,
-                seed=seed + i,
+                seed=augmentation_seed,
                 rounds=rounds,
                 planner=planner,
                 release_mode=release_mode,
@@ -236,6 +252,25 @@ def main():
         nargs=2,
         metavar=("MIN", "MAX"),
         help="sample absolute tabletop height in metres",
+    )
+    parser.add_argument(
+        "--milk-depth-range",
+        type=float,
+        nargs=2,
+        metavar=("MIN", "MAX"),
+        help="sample source-relative carton displacement along table +X in metres (deeper in A-3)",
+    )
+    parser.add_argument(
+        "--layout-only",
+        action="store_true",
+        help="sample only the requested layout ranges, keeping motion timing, spawn jitter and other object jitter fixed",
+    )
+    parser.add_argument(
+        "--milk-lateral-range",
+        type=float,
+        nargs=2,
+        metavar=("MIN", "MAX"),
+        help="sample source-relative carton displacement along table +Y in metres (left in A-3); an unspecified carton axis stays at zero",
     )
     parser.add_argument(
         "--video", action="store_true", help="render each attempted rollout from memory"

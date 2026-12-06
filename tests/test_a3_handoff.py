@@ -4,11 +4,34 @@ from importlib.util import find_spec
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from partymimic.evokeypoint.handoff import register_manipulation
+from partymimic.evokeypoint.handoff import (
+    planted_pick_support,
+    register_manipulation,
+)
 from partymimic.evokeypoint.skill import compose, inverse
 
 
 class ManipulationHandoffTest(unittest.TestCase):
+    def test_pick_pins_short_shuffle_but_preserves_clearance_and_steps(self):
+        feet = np.zeros((32, 2, 3))
+        stance = np.ones((32, 2), dtype=bool)
+        stance[2:8, :] = False
+        feet[2:8, :, 0] = np.linspace(0.0, 0.05, 6)[:, None]
+        feet[8:, :, 0] = 0.05
+        feet[4, 0, 2] = 0.003
+        feet[4, 1, 2] = 0.025
+        stance[12:18, 0] = False
+        feet[12:18, 0, 0] += np.linspace(0.0, 0.14, 6)
+        feet[18:, 0, 0] += 0.14
+        stance[23:, 1] = False
+        support, held = planted_pick_support(feet, stance)
+        self.assertEqual(len(held), 1)
+        self.assertEqual(held[0]["side"], "left")
+        expected = stance.copy()
+        expected[2:8, 0] = True
+        np.testing.assert_array_equal(support, expected)
+        self.assertFalse(stance[4, 0])
+
     def test_world_contacts_survive_pelvis_registration_and_object_pose_changes(self):
         frames = 19
         poses = np.zeros((frames, 6, 7))

@@ -15,6 +15,19 @@ from partymimic.rotations import quat_to_mat
     find_spec("osqp") and find_spec("onnxruntime"), "requires the humano-a3 extra"
 )
 class A3CollectorTest(unittest.TestCase):
+    def test_walking_retry_requires_contact_and_excess_carton_travel(self):
+        from partymimic.evokeypoint.collector import walking_carton_disturbance
+
+        def row(x, force):
+            return {"milk": np.array([x, 0, 0]), "task_contact": [0, force]}
+
+        self.assertIsNone(walking_carton_disturbance([row(0, 0), row(0.04, 0)]))
+        self.assertIsNone(walking_carton_disturbance([row(0, 0), row(0.005, 5)]))
+        result = walking_carton_disturbance([row(0, 0), row(0.01, 5), row(0.03, 0)])
+        self.assertEqual(result["first_contact_frame"], 1)
+        self.assertEqual(result["first_excess_frame"], 2)
+        self.assertAlmostEqual(result["max_carton_travel_m"], 0.03)
+
     def test_reach_torque_distinguishes_joint_positions_and_actuator_effort(self):
         from partymimic.evokeypoint.joint_load import PICK_JOINTS, PickJointLoad
 

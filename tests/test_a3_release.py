@@ -2,11 +2,18 @@
 
 import unittest
 from itertools import product
+from unittest.mock import Mock, patch
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from partymimic.evokeypoint.release import DWELL_STEPS, ReleaseGeometry, settle_metrics
+from partymimic.evokeypoint.release import (
+    DWELL_STEPS,
+    ReleaseGeometry,
+    _supported_carton_withdrawal,
+    settle_metrics,
+    settled_release,
+)
 
 
 class SettledReleaseTest(unittest.TestCase):
@@ -18,6 +25,7 @@ class SettledReleaseTest(unittest.TestCase):
             list(product((-0.035, 0.035), (-0.035, 0.035), (0.0, 0.19)))
         )
         self.geometry.rim_z = 0.26
+        self.geometry.downward_gravity = 9.81
         self.geometry.radius = 0.114
         self.geometry.center_xy = np.array([0.0, 0.0])
         self.geometry.floor_z = 0.0
@@ -85,6 +93,104 @@ class SettledReleaseTest(unittest.TestCase):
         # Lying across the rim or against the bucket's outside never provides that load.
         rim = np.array([0.11, 0, self.geometry.rim_z])
         self.assertFalse(geometry.supports_from_inside(rim, np.array([0, 0, 1]), 0.23))
+
+    def test_corner_within_aperture_needs_room_to_drift_during_drop(self):
+        for i, row in enumerate(self.rows):
+            row["milk"][0] = 0.065 + 0.00025 * i
+        audit = self.audit()
+        self.assertTrue(audit["checks"]["over_opening"])
+        self.assertTrue(audit["checks"]["slow"])
+        self.assertFalse(audit["checks"]["drop_margin"])
+        margin = audit["drop_margin"]
+        self.assertGreater(margin["required_m"], 0.005)
+        self.assertAlmostEqual(
+            margin["estimated_flight_to_rim_s"], np.sqrt(2 * 0.17 / 9.81)
+        )
+        self.geometry.downward_gravity = 3.71
+        self.assertGreater(
+            self.audit()["drop_margin"]["required_m"], margin["required_m"]
+        )
+
+    def test_open_hand_withdraws_only_while_still_supporting_carton(self):
+        for row in self.rows:
+            row["actual"][3, :2] = [0.1, 0.0]
+        np.testing.assert_allclose(
+            _supported_carton_withdrawal(self.geometry, self.rows), [0.1, 0, -0.07]
+        )
+        self.rows[2]["task_contact"][1] = 0
+        self.assertIsNone(_supported_carton_withdrawal(self.geometry, self.rows))
+        self.rows[2]["task_contact"][1] = 4
+        self.rows[-1]["milk"][2] -= 0.03
+        self.assertIsNone(_supported_carton_withdrawal(self.geometry, self.rows))
+        self.rows[-1]["milk"][2] += 0.03
+        self.rows[5]["task_contact"][3] = 0.1
+        self.assertIsNone(_supported_carton_withdrawal(self.geometry, self.rows))
+
+    def test_replan_before_open_and_commit_first_actual_opening(self):
+        # Park 3 is already quiet but close to the rim. Park 23 clears the
+        # margin. Its failed landing must be reported even though park 43 exists.
+        n = 45
+        row = self.rows[0]
+        poses = row["actual"]
+        target = np.repeat(poses[None], n, axis=0)
+        packet = np.repeat(poses[None], 2, axis=0)
+        joints = np.zeros((2, 36))
+        policy = Mock(future=1)
+        policy.act.return_value = np.zeros(29)
+        scene = Mock()
+        scene.anchors.return_value = {"bin": np.array([0, 0, 0, 1, 0, 0, 0])}
+        projection = Mock()
+        projection.window.return_value = (packet, joints)
+        insufficient = {
+            "passed": False,
+            "checks": {"slow": True, "drop_margin": False},
+            "drop_margin": {"available_m": 0.002},
+        }
+        clear = {"passed": True, "checks": {"slow": True, "drop_margin": True}}
+        landing = Mock(
+            return_value=(
+                {
+                    "passed": False,
+                    "checks": {"release_in_bin": False},
+                    "release_wrist_error_m": 0.01,
+                },
+                None,
+            )
+        )
+        package = "partymimic.evokeypoint.release."
+        with (
+            patch(package + "ReleaseGeometry", return_value=self.geometry),
+            patch(
+                package + "_parking_candidates",
+                return_value=[(0.12, f) for f in (3, 23, 43)],
+            ),
+            patch(
+                package + "settle_metrics", side_effect=[insufficient, clear]
+            ) as gate,
+        ):
+            branch, trials = settled_release(
+                scene,
+                policy,
+                None,
+                [row] * n,
+                [np.zeros(29)] * n,
+                [packet] * n,
+                [joints] * n,
+                np.ones((n, 2)),
+                1,
+                target,
+                projection,
+                lambda _: row,
+                landing,
+                0.03,
+            )
+        self.assertEqual(gate.call_count, 2)
+        self.assertEqual([x["hold_frame"] for x in trials], [3, 23])
+        self.assertEqual(trials[0]["first_deferred_for_drop_margin"]["frame"], 63)
+        self.assertEqual(branch.hold_frame, 23)
+        self.assertEqual(branch.release, 83)
+        self.assertEqual(trials[-1]["failed_checks"], ["release_in_bin"])
+        landing.assert_called_once()
 
 
 if __name__ == "__main__":

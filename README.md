@@ -32,7 +32,7 @@ with videos, the data-diversity analysis, the recipe ablation, the SuperMimic fu
 
 ![Mean held-out error against training compute](docs/static/hero.png)
 
-The [HUMANO A-3 module 1 guide](docs/humano_a3.md) covers object-centric demonstration collection with the G1 sparse5 policy and articulated Dex3 hands.
+The [module 1 handoff](docs/module1_handoff.md) includes a reproducible A-3 rollout, validation results, videos and open issues. The [A-3 implementation guide](docs/humano_a3.md) describes object-centric demonstration collection with the G1 sparse5 policy and articulated Dex3 hands.
 
 ## Results on held-out motions
 

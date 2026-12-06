@@ -24,6 +24,28 @@ class WalkClearanceTest(unittest.TestCase):
                     first = np.flatnonzero(~support.all(axis=1))[0]
                     self.assertFalse(support[first, expected])
 
+    def test_midrange_approach_passes_the_support_foot_before_docking(self):
+        from partymimic.evokeypoint.walking import planar_approach
+
+        start = np.zeros((6, 7))
+        start[:, 3] = 1
+        start[0, 2] = 0.76
+        start[4:, :3] = [[-0.09, 0.12, 0.035], [-0.01, -0.12, 0.035]]
+        # The approach runs slightly right; the operation needs a left-facing
+        # station. Leading with the trailing (left) foot avoids step-to shuffling.
+        stand = {"xy": [0.86, -0.1], "yaw": np.deg2rad(26)}
+        anchor = np.array([0, 0, 0, 1, 0, 0, 0])
+        walk, support, goal = planar_approach(start, stand, anchor)
+        chord = goal[:2] / np.linalg.norm(goal[:2])
+        frames, sides = np.nonzero(~support[:-1] & support[1:])
+        self.assertEqual(sides[0], 0)
+        self.assertLessEqual(len(frames), 6)
+        feet = walk[frames + 1, 4:6, :2]
+        progress = (feet[:, 0] - feet[:, 1]) @ chord * (1 - 2 * sides)
+        self.assertGreater(progress[:-1].min(), 0.10)
+        np.testing.assert_allclose(walk[-1, 0, :2], stand["xy"])
+        self.assertTrue(support[-1].all())
+
     def test_forward_walk_uses_longer_smooth_swings_before_collecting_at_goal(self):
         from partymimic.evokeypoint.walking import _walk_leg
 
@@ -53,6 +75,39 @@ class WalkClearanceTest(unittest.TestCase):
         self.assertGreater(duration[np.argmax(travel)], duration[-1])
         np.testing.assert_allclose(walk[-1, 0, :2], [1.46, 0])
 
+    def test_carton_clearance_retry_only_retracts_the_open_active_wrist(self):
+        from partymimic.evokeypoint.walking import (
+            APPROACH_WRIST_CLEARANCE_M,
+            retract_approach_wrist,
+        )
+
+        walk = np.zeros((60, 6, 7))
+        walk[:, 3, 0] = -0.20
+        walk[:, 0, 0] = -0.50
+        walk[30, 3, 0] = 0.0  # directly over the carton, withdraw toward pelvis
+        walk[35:, 3, 0] = -0.50
+        before = walk.copy()
+        delta = retract_approach_wrist(walk, np.zeros(2))
+        self.assertAlmostEqual(delta, APPROACH_WRIST_CLEARANCE_M)
+        np.testing.assert_array_equal(walk[0], before[0])
+        np.testing.assert_array_equal(
+            walk[:, [0, 1, 2, 4, 5]], before[:, [0, 1, 2, 4, 5]]
+        )
+        np.testing.assert_array_equal(walk[:, 3, 2:], before[:, 3, 2:])
+        np.testing.assert_array_equal(walk[35:], before[35:])
+        np.testing.assert_allclose(walk[20:35, 3, 0], -APPROACH_WRIST_CLEARANCE_M)
+
+    def test_oblique_station_reduces_last_advancing_footfall(self):
+        from partymimic.evokeypoint.walking import _forward_progress
+
+        distance = 0.90
+        straight = _forward_progress(distance)
+        oblique = _forward_progress(distance, oblique_docking=True)
+        self.assertGreater(len(oblique), len(straight))
+        self.assertLess(distance * (1 - oblique[-3]), 0.12)
+        self.assertGreater(distance * (1 - straight[-3]), 0.15)
+        np.testing.assert_array_equal(oblique[-2:], [1, 1])
+
     def test_terminal_loaded_cadence_uses_the_distance_each_foot_travels(self):
         from partymimic.evokeypoint.walking import _forward_progress, _swing_schedule
 
@@ -73,6 +128,31 @@ class WalkClearanceTest(unittest.TestCase):
                 )
             else:
                 self.assertEqual(ticks[-1], 26)
+
+    def test_pivot_and_loaded_cruise_restore_the_carry_posture_at_both_ends(self):
+        from partymimic.evokeypoint.walking import _walk_leg
+
+        start = np.zeros((6, 7))
+        start[:, 3] = 1
+        start[0, 2] = 0.77
+        start[0, 3:] = Rotation.from_euler("xyz", [3, 6, 0], degrees=True).as_quat(
+            scalar_first=True
+        )
+        start[3, :3] = [0.26, -0.18, 0.81]
+        start[4:, :3] = [[-0.035, 0.15, 0.035], [-0.035, -0.15, 0.035]]
+        pivot, _ = _walk_leg(start, np.zeros(2), np.pi / 2, stance_width=0.30)
+        np.testing.assert_allclose(pivot[[0, -1], 0, 2], start[0, 2])
+        self.assertAlmostEqual(pivot[:, 0, 2].min(), 0.735)
+        cruise, _ = _walk_leg(
+            pivot[-1], np.array([0.0, 1.46]), 0.0, stance_width=0.30, loaded=True
+        )
+        angles = Rotation.from_quat(cruise[:, 0, 3:], scalar_first=True).as_euler(
+            "xyz", degrees=True
+        )
+        np.testing.assert_allclose(angles[[0, -1]], [[3, 6, 90]] * 2, atol=1e-9)
+        np.testing.assert_allclose(angles[len(angles) // 2], [0, 0, 90], atol=1e-9)
+        grip_offset = cruise[:, 3, :3] - cruise[:, 0, :3]
+        np.testing.assert_allclose(grip_offset - grip_offset[0], 0, atol=1e-9)
 
     def test_turn_lands_around_planted_foot_and_unwinds_splayed_toes(self):
         from partymimic.evokeypoint.walking import (
@@ -118,3 +198,61 @@ class WalkClearanceTest(unittest.TestCase):
                     left = np.array([-np.sin(turn * u), np.cos(turn * u)])
                     self.assertGreaterEqual((feet[0] - feet[1]) @ left, 0.26 - 1e-10)
                 np.testing.assert_allclose(feet, goal[4:, :2], atol=1e-10)
+
+    def test_loaded_pivot_limits_lateral_sway_without_straightening_the_pickup(self):
+        from partymimic.evokeypoint.walking import _walk_leg
+
+        start = np.zeros((6, 7))
+        start[:, 3] = 1
+        start[0, 2] = 0.76
+        start[0, 3:] = Rotation.from_euler("y", 17, degrees=True).as_quat(
+            scalar_first=True
+        )
+        start[3, :3] = [0.34, -0.18, 0.81]
+        start[4:, :3] = [[-0.035, 0.12, 0.04], [-0.035, -0.12, 0.04]]
+        for turn in (-1.2, 1.2):
+            with self.subTest(turn=turn):
+                walk, support = _walk_leg(
+                    start, np.zeros(2), turn, stance_width=0.30, loaded=True
+                )
+                angles = Rotation.from_quat(walk[:, 0, 3:], scalar_first=True).as_euler(
+                    "xyz"
+                )
+                left = np.column_stack((-np.sin(angles[:, 2]), np.cos(angles[:, 2])))
+                center = walk[:, 4:, :2].mean(axis=1)
+                lateral = np.sum((walk[:, 0, :2] - center) * left, axis=1)
+                self.assertLess(np.ptp(lateral), 0.10)
+                np.testing.assert_allclose(angles[:, 1], np.deg2rad(17))
+                np.testing.assert_allclose(walk[:, 3, 2], start[3, 2])
+                self.assertTrue(support.any(axis=1).all())
+                for side in (0, 1):
+                    planted = support[:-1, side] & support[1:, side]
+                    ankle_change = np.diff(walk[:, 4 + side, :3], axis=0)
+                    np.testing.assert_allclose(ankle_change[planted], 0, atol=1e-12)
+
+    def test_narrow_pivot_opens_about_feet_on_each_turn_direction(self):
+        from partymimic.evokeypoint.walking import _landing_progress, _walk_leg
+
+        for sign in (-1, 1):
+            with self.subTest(turn_sign=sign):
+                start = np.zeros((6, 7))
+                start[:, 3] = 1
+                start[0, 2] = 0.77
+                # At departure both ankles lie on the same side of the pelvis.
+                start[4:, :3] = [
+                    [0.05, 0.063 + sign * 0.075, 0.035],
+                    [-0.04, -0.063 + sign * 0.075, 0.035],
+                ]
+                turn = sign * np.deg2rad(77)
+                walk, support = _walk_leg(start, np.zeros(2), turn, stance_width=0.30)
+                side = int(sign < 0)
+                frame = np.flatnonzero(~support[:-1, side] & support[1:, side])[0] + 1
+                u = _landing_progress(0, turn)[0]
+                left = np.array([-np.sin(turn * u), np.cos(turn * u)])
+                mid = (1 - u) * start[4:, 1].mean()
+                self.assertGreaterEqual(
+                    sign * (walk[frame, 4 + side, :2] @ left - mid), 0.15 - 1e-9
+                )
+                np.testing.assert_allclose(
+                    walk[: frame + 1, 5 - side] - start[5 - side], 0, atol=1e-12
+                )

@@ -8,7 +8,9 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from partymimic.evokeypoint.layout import (
+    carton_support_margin,
     load_spawn_stance,
+    place_carton,
     place_table,
     sample_layout,
     setback_spawn,
@@ -16,6 +18,30 @@ from partymimic.evokeypoint.layout import (
 
 
 class A3LayoutTest(unittest.TestCase):
+    def test_carton_displacement_and_rotated_footprint_use_table_axes(self):
+        yaw = Rotation.from_euler("z", 90, degrees=True).as_quat(scalar_first=True)
+        table = np.r_[[2.0, 1.0, 0.6], yaw]
+        carton = np.array([2.0, 1.0, 0.65, 1, 0, 0, 0.0])
+        anchors = {"milk": carton, "table": table}
+        size = [1.0, 0.6, 0.1]
+        corners = np.array([[x, y, 0] for x in (-0.10, 0.10) for y in (-0.02, 0.02)])
+        source_xy = carton[:2].copy()
+        place_carton(anchors, source_xy, (0.1, -0.15))
+        np.testing.assert_allclose(carton[:3], [2.15, 1.10, 0.65])
+        self.assertAlmostEqual(
+            carton_support_margin(table, size, carton, corners), 0.05
+        )
+        # The anchor is inside the tabletop but the rotated envelope overhangs.
+        place_carton(anchors, source_xy, (0.1, -0.24))
+        self.assertAlmostEqual(
+            carton_support_margin(table, size, carton, corners), -0.04
+        )
+        place_carton(anchors, source_xy, (0, 0))
+        np.testing.assert_array_equal(carton[:2], source_xy)
+        for invalid in ((1, 2, 3), (1, np.nan)):
+            with self.assertRaises(ValueError):
+                place_carton(anchors, source_xy, invalid)
+
     def test_spawn_stance_transports_only_donor_reset(self):
         from partymimic.g1.g1_constants import G1_JOINT_NAMES
 
@@ -114,3 +140,15 @@ class A3LayoutTest(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             sample_layout(42, (1.0, -0.1))
+        random_carton = sample_layout(42, *ranges, (-0.005, 0.05), (-0.10, 0.10))
+        self.assertEqual(random_carton["start_setback"], both["start_setback"])
+        self.assertEqual(random_carton["table_height"], both["table_height"])
+        depth, lateral = random_carton["milk_offset_xy"]
+        self.assertLessEqual(-0.005, depth)
+        self.assertLessEqual(depth, 0.05)
+        self.assertEqual(
+            sample_layout(42, milk_lateral_range=(-0.10, 0.10))["milk_offset_xy"],
+            [0.0, lateral],
+        )
+        with self.assertRaises(ValueError):
+            sample_layout(42, milk_depth_range=(0.05, -0.05))

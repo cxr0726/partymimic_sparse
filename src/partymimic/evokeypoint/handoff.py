@@ -7,6 +7,35 @@ from .ik import rotation
 from .skill import _interpolate, _quintic, compose, inverse
 
 
+def planted_pick_support(ankles, stance):
+    """Keep the achieved pin through short floor-level shuffles during a low pick."""
+    support = stance.copy()
+    held = []
+    for side in (0, 1):
+        swing = ~stance[:, side]
+        edges = np.flatnonzero(np.diff(np.r_[False, swing, False]))
+        for start, stop in edges.reshape(-1, 2):
+            # Require both bounding contacts. A true lift, substantial stride or
+            # an interval continuing into the transport leg keeps its swing.
+            if start == 0 or stop == len(stance) or stop - start >= 12:
+                continue
+            path = ankles[start - 1 : stop + 1, side, :3]
+            rise = np.ptp(path[:, 2])
+            travel = np.linalg.norm(np.diff(path[:, :2], axis=0), axis=1).sum()
+            if rise < 0.012 and travel < 0.08:
+                support[start:stop, side] = True
+                held.append(
+                    {
+                        "side": ("left", "right")[side],
+                        "start_frame_in_pick": int(start),
+                        "end_frame_in_pick": int(stop - 1),
+                        "ankle_z_range_m": float(rise),
+                        "ankle_xy_travel_m": float(travel),
+                    }
+                )
+    return support, held
+
+
 def register_manipulation(
     poses,
     measured_pelvis,

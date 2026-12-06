@@ -30,7 +30,7 @@ def sagittal_posture(poses):
     }
 
 
-def grasp_posture(scene, row, target):
+def measured_posture(scene, row):
     actual = sagittal_posture(row["actual"])
     for joint in (
         "waist_roll",
@@ -42,4 +42,11 @@ def grasp_posture(scene, row, target):
     ):
         address = scene.model.joint(joint + "_joint").qposadr.item()
         actual[joint + "_deg"] = float(np.rad2deg(row["qpos"][address]))
-    return {"measured": actual, "task_target": sagittal_posture(target)}
+    return actual
+
+
+def grasp_posture(scene, row, target):
+    return {
+        "measured": measured_posture(scene, row),
+        "task_target": sagittal_posture(target),
+    }

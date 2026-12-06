@@ -12,7 +12,7 @@ import numpy as np
 
 from .controller import Sparse5Controller
 from .gait_metrics import foot_alignment, footfall_report, interfoot_force
-from .handoff import register_manipulation
+from .handoff import planted_pick_support, register_manipulation
 from .height import LOW_REACH_DROP_M, retarget_table_height
 from .ik import (
     MIN_NOMINAL_THIGH_CLEARANCE_M,
@@ -23,21 +23,33 @@ from .ik import (
     verify_fk_packets,
 )
 from .joint_load import PickJointLoad
-from .layout import load_spawn_stance, place_table, setback_spawn
-from .posture import grasp_posture
+from .layout import (
+    carton_support_margin,
+    load_spawn_stance,
+    place_carton,
+    place_table,
+    setback_spawn,
+)
+from .motion_audit import retreat_motion, station_sample, wrist_motion
+from .posture import grasp_posture, measured_posture
 from .release import LOADED_LIFT_M, ReleaseGeometry, verified_release
 from .scene import CONTACT_CHANNELS, A3Scene
 from .skill import expand_skill
 from .stabilize import FeasibleReference, WalkingIK, retarget_approach
 from .stance import (
     MAX_CORRECTED_WIDTH_M,
+    MAX_POSITION_CORRECTIONS,
+    MAX_WIDTH_STEPS,
     MIN_CORRECTED_WIDTH_M,
-    NARROW_STANCE_M,
-    REACH_WIDTH_M,
+    SQUAT_TICKS,
     ankle_width,
+    join_low_reach,
     lateral_axis,
+    next_station_step,
+    squat_readiness,
     step_result,
     widening_step,
+    width_target,
 )
 
 CONTACT_KEYS = (
@@ -53,7 +65,33 @@ CONTACT_KEYS = (
 ANCHOR_TOL = 0.012
 PRECLOSE_TRAVEL_M = 0.025
 FUTURE = 10
-CARRY_STAGE_FRAMES = ("turn_start", "straight_start", "arrival_frame", "place_start")
+CARRY_STAGE_FRAMES = (
+    "retreat_start",
+    "retreat_end",
+    "turn_start",
+    "straight_start",
+    "arrival_frame",
+    "place_start",
+)
+
+
+def walking_carton_disturbance(rows):
+    """Find a measured right-hand contact followed by an out-of-budget carton excursion."""
+    loaded = np.flatnonzero([row["task_contact"][1] > 0.05 for row in rows])
+    if not loaded.size:
+        return None
+    first = int(loaded[0])
+    origin = rows[0]["milk"][:3]
+    travel = np.linalg.norm([row["milk"][:3] - origin for row in rows[first:]], axis=1)
+    crossed = np.flatnonzero(travel > PRECLOSE_TRAVEL_M)
+    if not crossed.size:
+        return None
+    return {
+        "first_contact_frame": first,
+        "first_excess_frame": first + int(crossed[0]),
+        "max_carton_travel_m": float(travel.max()),
+        "checked_at_frame": len(rows) - 1,
+    }
 
 
 def engagement(scene, forces):
@@ -279,12 +317,14 @@ def collect(
     planner="planar",
     release_mode="settled",
     save_trajectory=False,
+    foot_audit=False,
     video=False,
     start_setback=0.0,
     table_height=None,
     spawn_stance=None,
     measured_handoff=True,
     bin_xy=None,
+    milk_offset_xy=None,
 ):
     if release_mode not in ("settled", "verified", "recorded"):
         raise ValueError("unknown release mode")
@@ -322,11 +362,16 @@ def collect(
         for segment in skill["segments"]
         if segment["skill_name"] != "approach"
     )
+    staged_reach = low_right_pick and planner == "planar" and measured_handoff
     rng = np.random.default_rng(seed)
     if seed is not None:
         # Independent task placements: the table is stationary and the carton stays on its top.
         for obj in ("milk", "bin"):
             anchors[obj][:2] += rng.uniform(-0.018, 0.018, 2)
+    source_milk_xy = np.asarray(initial["anchors"]["milk"][:2])
+    if milk_offset_xy is not None:
+        # Override after drawing both jitters so the other objects and spawn keep their seed.
+        place_carton(anchors, source_milk_xy, milk_offset_xy)
     # Retain the source pick-to-lift geometry. The new bin pose belongs to the
     # carry and place phases; it must not stretch the lift away from the table.
     pick_anchors = anchors
@@ -342,11 +387,15 @@ def collect(
         (p["end"] for p in ref.segments if p["name"] == "transfer"), None
     )
     carry_plan = None
-    if bin_xy is not None and not np.array_equal(bin_xy, pick_anchors["bin"][:2]):
-        from .carry import insert_carry_walk
+    relocated_bin = bin_xy is not None and not np.array_equal(
+        bin_xy, pick_anchors["bin"][:2]
+    )
+    if relocated_bin or (staged_reach and release_mode == "settled"):
+        from .carry import prepare_carry_pick
 
-        ref, carry_plan = insert_carry_walk(
-            ref, pick_anchors["bin"][:2], anchors["bin"][:2]
+        pick_reference = ref
+        ref, carry_plan = prepare_carry_pick(
+            pick_reference, pick_anchors["bin"][:2], anchors["bin"][:2]
         )
     target = np.concatenate((ref.poses, np.repeat(ref.poses[-1:], 35, axis=0)))
     hand = np.concatenate((ref.hand, np.repeat(ref.hand[-1:], 35, axis=0)))
@@ -371,14 +420,28 @@ def collect(
         "spawn_to_table_edge_m": edge_distance,
         "robot_spawn_world_xyz": root[:3].tolist(),
     }
-    out.mkdir(parents=True, exist_ok=False)
     scene = A3Scene(asset_root, anchors, table_size=table_size)
+    margin = carton_support_margin(
+        anchors["table"], table_size, anchors["milk"], scene.release_geometry.carton
+    )
+    if milk_offset_xy is not None and margin < -1e-8:
+        raise ValueError(
+            f"Requested carton offset puts its collision envelope {-margin:.4f} m beyond the tabletop"
+        )
+    table_rotation = rotation(anchors["table"][3:])
+    displacement = np.r_[anchors["milk"][:2] - source_milk_xy, 0.0]
+    layout.update(
+        milk_offset_table_xy_m=table_rotation.inv().apply(displacement)[:2].tolist(),
+        milk_support_margin_m=margin,
+    )
+    out.mkdir(parents=True, exist_ok=False)
     scene.reset(
         root, reset["joint_pos"], hand[0], reset["root_qvel"], reset["joint_vel"]
     )
     walk_report = None
     if planner == "planar":
         from .walking import (
+            OPERATION_STANCE_WIDTH_M,
             arrival,
             join_manipulation,
             planar_approach,
@@ -403,10 +466,14 @@ def collect(
             anchor_yaw = rotation(anchor[3:]).as_euler("xyz")[2]
             c, s = np.cos(anchor_yaw), np.sin(anchor_yaw)
             path = np.asarray(waypoints) @ np.array([[c, s], [-s, c]]) + anchor[:2]
+        # The deep reach establishes its working stance in a measured weight-
+        # transfer stage before squatting. Keep that validated transit entry.
+        station_width = None if staged_reach else OPERATION_STANCE_WIDTH_M
         walk, support, goal = planar_approach(
-            scene.keypoints(), stand, anchor, path_xy=path
+            scene.keypoints(), stand, anchor, path_xy=path, station_width=station_width
         )
-        target, stance, manip_start = join_manipulation(walk, support, target, stance)
+        join_at_station = join_low_reach if staged_reach else join_manipulation
+        target, stance, manip_start = join_at_station(walk, support, target, stance)
         hand = np.concatenate((np.repeat(hand[:1], manip_start, axis=0), hand))
         arrival_frame = len(walk) - 1
         walk_report = {
@@ -417,6 +484,14 @@ def collect(
             ],
             "goal_world_xyyaw": goal.tolist(),
             "arrival_frame": arrival_frame,
+            "station_budgets": {
+                "position_corrections": MAX_POSITION_CORRECTIONS
+                if measured_handoff
+                else 0,
+                "width_steps_including_first": MAX_WIDTH_STEPS
+                if measured_handoff
+                else 0,
+            },
             "manipulation_start_frame": manip_start,
             "handoff_mode": "measured_pelvis" if measured_handoff else "planned",
         }
@@ -474,8 +549,13 @@ def collect(
     missed_stance = False
     settled_branch = None
     split = len(walk) if walk_report is not None and measured_handoff else None
+    width_check = (
+        "ready_for_low_reach" if staged_reach else "ready_for_operation_stance"
+    )
     measured_qpos = None
     stance_adjustment = None
+    station_steps = []
+    pending_step = None
     previous_grasp = None
     observed_lift = False
     if split is not None:
@@ -547,72 +627,92 @@ def collect(
             prefix_end = min(prefix_end, arrival_frame + 1)
         previous_prefix = feasible[:prefix_end].copy()
         start = fork if attempt else 0
-        missed_pickup = False
+        carry_gate_failure = None
+        pickup_schedule = None
+        lift_frame = None
+        rise_gate = None
+        route_started = False
         f = start
         while f < len(target) - 1:
-            if (
-                split is not None
-                and f == split
-                and attempt == 0
-                and dz < -LOW_REACH_DROP_M
-                and stance_adjustment is None
-            ):
+            if split is not None and f == split and attempt == 0 and pending_step:
                 achieved = scene.keypoints()
-                width = ankle_width(achieved)
-                stance_adjustment = {
+                phase = {
+                    "kind": pending_step,
                     "entry_frame": f,
-                    "before_width_m": width,
-                    "trigger_width_m": NARROW_STANCE_M,
-                    "triggered": width < NARROW_STANCE_M,
+                    "gate_frame": f - 1,
+                    "arrival_at_gate": walk_report["arrival"],
+                    "before_width_m": ankle_width(achieved),
+                    "arrival_before": arrival(achieved[0], goal, stand),
                 }
-                walk_report["reach_stance"] = stance_adjustment
-                if width < NARROW_STANCE_M:
+                if pending_step == "position":
+                    # Only the remaining planar displacement matters at this station.
+                    step, planted, _ = planar_approach(
+                        achieved, stand, anchor, station_width=station_width
+                    )
+                    swings = np.argwhere(~planted)
+                    swing = int(swings[-1, 1]) if len(swings) else None
+                else:
+                    previous = next(
+                        (p for p in reversed(station_steps) if p["kind"] == "width"),
+                        None,
+                    )
+                    width = width_target(previous, phase["before_width_m"])
                     step, planted, swing = widening_step(
-                        achieved, goal[:2], stand["xy_tol"]
+                        achieved, goal[:2], stand["xy_tol"], target_width=width
                     )
-                    n = len(step)
-                    # Already-emitted walking previews ended at the initial station.
-                    # Add a new phase from this actual configuration and keep its
-                    # previews inside the step until both feet are back on the floor.
-                    step_fk, step_q = ik.solve(step, planted, scene.data.qpos.copy())
-                    walk_fk = np.concatenate((walk_fk, step_fk))
-                    walk_q = np.concatenate((walk_q, step_q))
-                    feasible, ik_state = walk_fk, walk_q
-                    projection = FeasibleReference(ik, ik_state, feasible, qpos0)
-                    walk, support = (
-                        np.concatenate((walk, step)),
-                        np.concatenate((support, planted)),
-                    )
-                    target = np.concatenate((walk, target[split:]))
-                    stance = np.concatenate((support, stance[split:]))
-                    hand = np.concatenate(
-                        (
-                            hand[:split],
-                            np.repeat(hand[split - 1 : split], n, axis=0),
-                            hand[split:],
-                        )
-                    )
-                    original = target.copy()
-                    arrival_frame += n
-                    manip_start += n
-                    split += n
-                    fork += n
-                    prefix_end += n
-                    grasp += n
-                    release += n
-                    recorded_release += n
-                    walk_report["arrival_frame"] = arrival_frame
-                    walk_report["manipulation_start_frame"] = manip_start
-                    if carry_plan is not None:
-                        for stage in CARRY_STAGE_FRAMES:
-                            carry_plan[stage] += n
+                    phase["target_width_m"] = width
+                n = len(step)
+                phase["final_frame"] = arrival_frame + n
+                if swing is not None:
+                    phase["swing_side"] = ("left", "right")[swing]
+                if pending_step == "width" or (
+                    stance_adjustment
+                    and stance_adjustment["triggered"]
+                    and swing is not None
+                ):
+                    stance_adjustment = phase
                     stance_adjustment.update(
-                        swing_side=("left", "right")[swing],
-                        target_width_m=REACH_WIDTH_M,
-                        final_frame=arrival_frame,
+                        triggered=True,
+                        trigger_width_m=MIN_CORRECTED_WIDTH_M,
                         min_width_m=MIN_CORRECTED_WIDTH_M,
                         max_width_m=MAX_CORRECTED_WIDTH_M,
                     )
+                    walk_report["reach_stance"] = stance_adjustment
+                station_steps.append(phase)
+                walk_report["station_steps"] = station_steps
+                pending_step = None
+                # Earlier previews ended at the old station. Append from measured
+                # qpos and keep the controller preview inside this new phase.
+                step_fk, step_q = ik.solve(step, planted, scene.data.qpos.copy())
+                walk_fk = np.concatenate((walk_fk, step_fk))
+                walk_q = np.concatenate((walk_q, step_q))
+                feasible, ik_state = walk_fk, walk_q
+                projection = FeasibleReference(ik, ik_state, feasible, qpos0)
+                walk = np.concatenate((walk, step))
+                support = np.concatenate((support, planted))
+                target = np.concatenate((walk, target[split:]))
+                stance = np.concatenate((support, stance[split:]))
+                hand = np.concatenate(
+                    (
+                        hand[:split],
+                        np.repeat(hand[split - 1 : split], n, axis=0),
+                        hand[split:],
+                    )
+                )
+                original = target.copy()
+                arrival_frame += n
+                manip_start += n
+                split += n
+                fork += n
+                prefix_end += n
+                grasp += n
+                release += n
+                recorded_release += n
+                walk_report["arrival_frame"] = arrival_frame
+                walk_report["manipulation_start_frame"] = manip_start
+                if carry_plan is not None:
+                    for stage in CARRY_STAGE_FRAMES:
+                        carry_plan[stage] += n
             if walk_report is not None and f == arrival_frame + 1 and attempt == 0:
                 handoff_snapshot = (
                     scene.snapshot(),
@@ -621,18 +721,26 @@ def collect(
                 )
                 if split is not None:
                     achieved = scene.keypoints()
+                    handoff_anchors = scene.anchors()
                     registered, registration = register_manipulation(
                         target[manip_start:],
                         achieved[0],
                         anchors,
-                        scene.anchors(),
+                        handoff_anchors,
                         ref.segments,
                         grasp - manip_start,
                         passive_left_wrist=achieved[2] if low_right_pick else None,
                     )
+                    if low_right_pick and near_table_end is not None:
+                        near = slice(manip_start, manip_start + near_table_end + 1)
+                        pick_support, held = planted_pick_support(
+                            registered[: near_table_end + 1, 4:], stance[near]
+                        )
+                        stance[near] = pick_support
+                        registration["planted_shuffles"] = held
                     # The bridge starts at the actual robot and pins each measured
                     # ankle until the first swing in the manipulation reference.
-                    suffix, _, _ = join_manipulation(
+                    suffix, _, _ = join_at_station(
                         achieved[None],
                         np.ones((1, 2), bool),
                         registered,
@@ -653,29 +761,247 @@ def collect(
                 physics_fork, policy_fork = scene.snapshot(), controller.snapshot()
                 feedback_fork = wrist_feedback.copy()
             rows.append(observe(scene))
-            if walk_report is not None and f == arrival_frame:
-                walk_report["arrival"] = arrival(rows[-1]["actual"][0], goal, stand)
-                stable_feet = True
-                if stance_adjustment is not None and stance_adjustment["triggered"]:
-                    stance_adjustment.update(step_result(rows, stance_adjustment))
-                    stable_feet = stance_adjustment["passed"]
-                if not walk_report["arrival"]["passed"] or not stable_feet:
+            if staged_reach and f == split + SQUAT_TICKS:
+                # The actual station may differ from the nominal end of walking.
+                drop = float(rows[split]["actual"][0, 2] - target[f - 1, 0, 2])
+                walk_report["pregrasp"] = squat_readiness(rows, split, drop)
+                if not walk_report["pregrasp"]["passed"]:
                     missed_stance = True
                     break
-            if carry_plan is not None and f == carry_plan["turn_start"]:
-                from .carry import pickup_evidence
+            if walk_report is not None and f == arrival_frame:
+                if (
+                    split is not None
+                    and rounds > 0
+                    and attempt == 0
+                    and not station_steps
+                    and "approach_contact_recovery" not in walk_report
+                ):
+                    disturbance = walking_carton_disturbance(rows)
+                    if disturbance:
+                        from .walking import retract_approach_wrist
 
-                pickup = pickup_evidence(rows, grasp)
-                carry_plan.setdefault("pick_checks", []).append(
-                    {"attempt": attempt, **pickup}
+                        disturbance["max_wrist_shift_m"] = retract_approach_wrist(
+                            walk, anchors["milk"][:2]
+                        )
+                        walk_report["approach_contact_recovery"] = disturbance
+                        if disturbance["max_wrist_shift_m"] > 0:
+                            disturbance["rollback_frame"] = 0
+                            # No packets after this initial walk have been emitted.
+                            # Rebuild its bridge, then replay from the physical and
+                            # policy reset states with the same layout and timing.
+                            target, stance, _ = join_at_station(
+                                walk,
+                                support,
+                                target[manip_start:],
+                                stance[manip_start:],
+                            )
+                            original = target.copy()
+                            scene.restore(initial_state)
+                            controller.reset()
+                            walk_fk, walk_q = ik.solve(walk, support, qpos0)
+                            feasible, ik_state = walk_fk, walk_q
+                            projection = FeasibleReference(
+                                ik, ik_state, feasible, qpos0
+                            )
+                            previous_prefix = feasible[:prefix_end].copy()
+                            rows.clear()
+                            actions.clear()
+                            windows.clear()
+                            witnesses.clear()
+                            f = 0
+                            continue
+                walk_report["arrival"] = arrival(rows[-1]["actual"][0], goal, stand)
+                width = ankle_width(rows[-1]["actual"])
+                needs_width = split is not None and width < MIN_CORRECTED_WIDTH_M
+                if station_steps:
+                    station_steps[-1].update(
+                        arrival_after=walk_report["arrival"], after_width_m=width
+                    )
+                if stance_adjustment is not None and stance_adjustment["triggered"]:
+                    stance_adjustment.update(step_result(rows, stance_adjustment))
+                    needs_width = needs_width or not stance_adjustment["passed"]
+                decision = next_station_step(
+                    walk_report["arrival"]["passed"],
+                    needs_width,
+                    sum(p["kind"] == "position" for p in station_steps),
+                    sum(p["kind"] == "width" for p in station_steps),
                 )
-                if not pickup["passed"]:
-                    missed_pickup = True
+                if decision == "exhausted" or (decision and split is None):
+                    if decision == "exhausted":
+                        walk_report["station_recovery_exhausted"] = (
+                            "position"
+                            if not walk_report["arrival"]["passed"]
+                            else "width"
+                        )
+                    missed_stance = True
                     break
+                pending_step = decision
+                if split is not None and decision is None and stance_adjustment is None:
+                    stance_adjustment = {
+                        "entry_frame": f + 1,
+                        "before_width_m": width,
+                        "trigger_width_m": MIN_CORRECTED_WIDTH_M,
+                        "triggered": False,
+                    }
+                    walk_report["reach_stance"] = stance_adjustment
+            new_tail = False
+            if carry_plan is not None and lift_frame is None and f >= grasp + 4:
+                from .carry import (
+                    RISE_TICKS,
+                    RISE_WAIT_TICKS,
+                    loaded_rise,
+                    pickup_evidence,
+                )
+
+                deadline = manip_start + near_table_end
+                pickup = pickup_evidence(rows, grasp)
+                if pickup["passed"] or f == deadline:
+                    pickup["max_loaded_lift_m"] = max(
+                        (
+                            r["milk"][2] - rows[0]["milk"][2]
+                            for r in rows[grasp:]
+                            if r["task_contact"][1] > 0.05
+                            and max(r["task_contact"][2:4]) < 0.05
+                        ),
+                        default=0.0,
+                    )
+                    carry_plan.setdefault("pick_checks", []).append(
+                        {"attempt": attempt, "frame": f, **pickup}
+                    )
+                if f == deadline and not pickup["passed"]:
+                    carry_gate_failure = "ready_to_carry"
+                    break
+                if pickup["passed"]:
+                    pickup_schedule = (
+                        ref,
+                        target,
+                        original,
+                        stance,
+                        hand,
+                        release,
+                        recorded_release,
+                        carry_plan.copy(),
+                    )
+                    lift_frame = f
+                    carry_plan.update(
+                        dispatch_frame=f,
+                        rise_start=f,
+                        rise_end=f,
+                        source_transfer_deadline_frame=deadline,
+                    )
+                    if rows[-1]["actual"][0, 2] < 0.69:
+                        recovery = loaded_rise(rows[-1]["actual"])
+                        rise_gate = f + RISE_TICKS
+                        hold = np.repeat(recovery[-1:], RISE_WAIT_TICKS + 2, axis=0)
+                        tail = np.concatenate((recovery, hold))
+                        target = np.concatenate((target[:f], tail))
+                        original = np.concatenate((original[:f], tail))
+                        stance = np.concatenate(
+                            (stance[:f], np.ones((len(tail), 2), bool))
+                        )
+                        hand = np.concatenate(
+                            (hand[:f], np.repeat(hand[f : f + 1], len(tail), axis=0))
+                        )
+                        new_tail = True
+            if rise_gate is not None and f > lift_frame:
+                forces = rows[-1]["task_contact"]
+                if (
+                    forces[1] <= 0.05
+                    or max(forces[2:4]) >= 0.05
+                    or rows[-1]["robot_table_N"] > 1
+                ):
+                    carry_gate_failure = "held_while_rising"
+                    carry_plan["rise_end"] = f
+                    carry_plan.setdefault("rise_checks", []).append(
+                        {
+                            "attempt": attempt,
+                            "frame": f,
+                            "passed": False,
+                            "milk_right_table_bin_N": forces[1:4].tolist(),
+                            "robot_table_N": rows[-1]["robot_table_N"],
+                        }
+                    )
+                    break
+            if rise_gate is not None and f >= rise_gate:
+                from .carry import rise_readiness
+
+                readiness = rise_readiness(rows)
+                if readiness["passed"] or f == rise_gate + RISE_WAIT_TICKS:
+                    carry_plan.setdefault("rise_checks", []).append(
+                        {"attempt": attempt, "frame": f, **readiness}
+                    )
+                    carry_plan["rise_end"] = f
+                    if not readiness["passed"]:
+                        carry_gate_failure = "stable_loaded_stance"
+                        break
+                    rise_gate = None
+            if lift_frame is not None and not route_started and rise_gate is None:
+                from .carry import CarryLayoutError, dispatch_loaded_route
+
+                cut = f - manip_start
+                try:
+                    ref, revised, clearance = dispatch_loaded_route(
+                        pick_reference,
+                        pick_anchors["bin"][:2],
+                        scene,
+                        cut,
+                        rows[-1]["actual"],
+                    )
+                except CarryLayoutError as exc:
+                    carry_gate_failure = "carry_route_reachable"
+                    carry_plan.setdefault("unreachable_routes", []).append(
+                        {"attempt": attempt, "frame": f, "reason": str(exc)}
+                    )
+                    break
+                route_started = True
+                carry_plan.setdefault("clearance_checks", []).append(
+                    {"attempt": attempt, "frame": f, "replanned": True, **clearance}
+                )
+                extra = manip_start + revised["place_start"] - carry_plan["place_start"]
+                tail = np.concatenate(
+                    (ref.poses[cut:], np.repeat(ref.poses[-1:], 35, axis=0))
+                )
+                target = np.concatenate((target[:f], tail))
+                original = np.concatenate((original[:f], tail))
+                stance = np.concatenate(
+                    (
+                        stance[:f],
+                        ref.stance[cut:],
+                        np.repeat(ref.stance[-1:], 35, axis=0),
+                    )
+                )
+                hold = revised["place_start"] - cut
+                hand = np.concatenate(
+                    (
+                        hand[:f],
+                        np.repeat(hand[f : f + 1], hold, axis=0),
+                        pickup_schedule[4][carry_plan["place_start"] :],
+                    )
+                )
+                for stage in CARRY_STAGE_FRAMES:
+                    revised[stage] += manip_start
+                carry_plan.update(revised)
+                release += extra
+                recorded_release += extra
+                new_tail = True
+            if new_tail:
+                tail_fk, tail_joints = ik.solve(
+                    target[f:],
+                    stance[f:],
+                    scene.data.qpos.copy(),
+                    passive_left_in_pelvis=low_right_pick,
+                )
+                feasible = np.concatenate((feasible[:f], tail_fk))
+                ik_state = np.concatenate((ik_state[:f], tail_joints))
+                projection = FeasibleReference(ik, ik_state, feasible, qpos0)
             walking = walk_report is not None and f <= arrival_frame
             # The last walking packet still contains the stationary arrival pose
             # throughout its horizon. No manipulation pose is visible before handoff.
             end = arrival_frame if walking else len(target) - 1
+            if staged_reach and split <= f < split + SQUAT_TICKS:
+                end = split + SQUAT_TICKS - 1
+            if carry_plan is not None and pickup_schedule is None:
+                end = min(end, manip_start + near_table_end)
             indices = np.minimum(f + np.arange(FUTURE + 1), end)
             window = feasible[indices]
             # Global translation cancels in sparse5. Close that outer loop against the
@@ -706,14 +1032,12 @@ def collect(
                 offset = wrist_feedback + 0.5 * base_error
                 navigation_velocity = np.clip(2 * base_error[:2], -0.22, 0.22)
                 if (
-                    carry_plan
-                    and carry_plan["turn_start"] <= f <= carry_plan["arrival_frame"]
+                    lift_frame is not None
+                    and lift_frame <= f <= carry_plan["arrival_frame"]
                 ):
                     # The load travels with the robot. Transition from manipulation
                     # wrist feedback to the body-relative grasp during double support.
-                    ticks = min(
-                        f - carry_plan["turn_start"], carry_plan["arrival_frame"] - f
-                    )
+                    ticks = min(f - lift_frame, carry_plan["arrival_frame"] - f)
                     u = np.clip(ticks / 15.0, 0.0, 1.0)
                     gain = u * u * (3.0 - 2.0 * u)
                     ramp *= 1.0 - gain
@@ -737,21 +1061,23 @@ def collect(
         if missed_stance:
             task_target = original
             failure = {"arrived_at_stance": walk_report["arrival"]["passed"]}
+            if "pregrasp" in walk_report:
+                failure["settled_before_reach"] = walk_report["pregrasp"]["passed"]
             if stance_adjustment is not None and stance_adjustment["triggered"]:
-                failure["ready_for_low_reach"] = stance_adjustment["passed"]
+                failure[width_check] = stance_adjustment["passed"]
             audits.append({"passed": False, "checks": failure})
             break
-        if not missed_pickup:
+        if carry_gate_failure is None:
             rows.append(observe(scene))
         settled_branch = None
         loaded_route = None
-        if carry_plan is not None and not missed_pickup:
+        if carry_plan is not None and carry_gate_failure is None:
             from .carry_metrics import measure_carry
 
             loaded_route = measure_carry(rows, carry_plan, stand)
         if (
             release_mode == "settled"
-            and not missed_pickup
+            and carry_gate_failure is None
             and (loaded_route is None or loaded_route["passed"])
         ):
             from .release import settle_metrics, settled_release
@@ -806,10 +1132,10 @@ def collect(
                 hand = hand[: len(rows)].copy()
                 hand[release:, 1] = 0.0
         task_target = settled_branch.target if settled_branch is not None else original
-        audit_end = len(rows) - 1 if missed_pickup else release
+        audit_end = len(rows) - 1 if carry_gate_failure else release
         audit, errors = measure(rows, task_target, grasp, audit_end, anchors["bin"][:2])
-        if missed_pickup:
-            audit["checks"]["ready_to_carry"] = False
+        if carry_gate_failure:
+            audit["checks"][carry_gate_failure] = False
             # No place was attempted. Only the observed pickup error informs this retry.
             errors[1] = 0
         if loaded_route is not None:
@@ -825,6 +1151,24 @@ def collect(
         if audit["passed"] or attempt == rounds or settled_branch is not None:
             release = audit_end
             break
+        if pickup_schedule is not None:
+            # Restore the pre-dispatch plan before refining this grasp. The next
+            # branch must observe its own lift and may choose a different route.
+            ref, target, original, stance, hand, release, recorded_release, pending = (
+                pickup_schedule
+            )
+            history = {
+                k: carry_plan[k]
+                for k in (
+                    "pick_checks",
+                    "clearance_checks",
+                    "rise_checks",
+                    "unreachable_routes",
+                )
+                if k in carry_plan
+            }
+            carry_plan.clear()
+            carry_plan.update(pending, **history)
         if (
             attempt == 0
             and handoff_snapshot is not None
@@ -845,7 +1189,8 @@ def collect(
                 width = float(
                     np.ptp(ReleaseGeometry(scene).carton[:, :2], axis=0).max()
                 )
-                retract_handoff(target, arrival_frame, manip_start, origin[:2], width)
+                start_reach = arrival_frame + (SQUAT_TICKS if staged_reach else 0)
+                retract_handoff(target, start_reach, manip_start, origin[:2], width)
                 handoff_recovery = {
                     "fork_frame": fork,
                     "original_max_handoff_displacement_m": float(displacement.max()),
@@ -885,20 +1230,42 @@ def collect(
     action_error = 0.0
     preclose_contacts, observe_substep = preclose_contact_observer()
     foot_forces = np.zeros((len(actions), 4))
+    if carry_plan is not None:
+        from .carry_metrics import carry_table_forces
+
+        table_geom = scene.model.geom("table_geom").id
+        table_forces = np.zeros((*foot_forces.shape, 2))
     wrench = np.empty(6)
     pick_start = arrival_frame + 1 if walk_report is not None else 0
     joint_load = PickJointLoad(scene.model)
+    spans = {}
+    sole_measurements = []
+    if foot_audit:
+        from .foot_audit import SoleMeasurements, write_foot_frames
+
+        sole_sensor = SoleMeasurements(scene)
 
     def observe_replay_contact(current_scene, substep):
         if pick_start <= f < grasp:
             joint_load.observe(current_scene.data)
-        if walk_report is not None:
+        if walk_report is not None or foot_audit:
             foot_forces[f, substep] = interfoot_force(current_scene, wrench)
+        if (
+            carry_plan is not None
+            and lift_frame is not None
+            and f >= lift_frame
+            and (not route_started or f < carry_plan["arrival_frame"])
+        ):
+            table_forces[f, substep] = carry_table_forces(
+                current_scene, table_geom, wrench
+            )
         if f < grasp:
             observe_substep(current_scene, substep)
 
     for f, action in enumerate(actions):
         replay.append(observe(scene))
+        if foot_audit:
+            sole_measurements.append(sole_sensor.measure(scene))
         action_error = max(
             action_error, float(np.max(abs(controller.act(windows[f]) - action)))
         )
@@ -918,11 +1285,20 @@ def collect(
             settle_report and settle_report["passed"]
         )
     if walk_report is not None:
+        if "pregrasp" in walk_report:
+            checked = squat_readiness(
+                replay, split, walk_report["pregrasp"]["commanded_drop_m"]
+            )
+            replay_audit["checks"]["settled_before_reach"] = checked["passed"]
+            end_squat = checked["reach_start_frame"]
+            walk_report["pregrasp"]["posture_at_gate"] = measured_posture(
+                scene, replay[end_squat]
+            )
         replay_arrival = arrival(replay[arrival_frame]["actual"][0], goal, stand)
         replay_audit["checks"]["arrived_at_stance"] = replay_arrival["passed"]
         if stance_adjustment is not None:
             if stance_adjustment["triggered"]:
-                replay_audit["checks"]["ready_for_low_reach"] = step_result(
+                replay_audit["checks"][width_check] = step_result(
                     replay, stance_adjustment
                 )["passed"]
             if not missed_stance:
@@ -937,6 +1313,10 @@ def collect(
                     delta[4:], axis=1
                 ).tolist()
         walk_replay = replay[: arrival_frame + 1]
+        gate_frames = [step["gate_frame"] for step in station_steps] + [arrival_frame]
+        walk_report["station_references"] = [
+            station_sample(frame, walk, windows, replay) for frame in gate_frames
+        ]
         measured = np.stack([row["actual"] for row in walk_replay])
         walk_report["footfalls"] = footfall_report(
             walk,
@@ -946,22 +1326,103 @@ def collect(
             goal[:2],
         )
         spans = {"approach": (0, arrival_frame)}
-        if stance_adjustment is not None and stance_adjustment["triggered"]:
-            start = stance_adjustment["entry_frame"]
-            spans.update(approach=(0, start), widening_step=(start, arrival_frame))
+        if station_steps:
+            spans["approach"] = (0, station_steps[0]["entry_frame"])
+            for index, phase in enumerate(station_steps):
+                name = (
+                    "widening_step" if phase["kind"] == "width" else "station_position"
+                )
+                if name in spans:
+                    name += f"_{index + 1}"
+                spans[name] = (phase["entry_frame"], phase["final_frame"])
+        if not missed_stance and near_table_end is not None:
+            transfer_start = next(
+                p["start"] for p in ref.segments if p["name"] == "transfer"
+            )
+            reach_start = arrival_frame + 1
+            if "pregrasp" in walk_report:
+                reach_start = walk_report["pregrasp"]["reach_start_frame"]
+                spans["planted_squat"] = (arrival_frame + 1, reach_start)
+            spans.update(
+                pregrasp=(reach_start, grasp),
+                lift=(grasp, manip_start + transfer_start),
+            )
+            if carry_plan is None:
+                spans["near_table_transfer"] = (
+                    manip_start + transfer_start,
+                    manip_start + near_table_end,
+                )
+            else:
+                wait_end = lift_frame if lift_frame is not None else len(replay) - 1
+                spans["planted_lift_wait"] = (manip_start + transfer_start, wait_end)
         if carry_plan is not None:
             turn, straight, end = (
                 carry_plan[k] for k in ("turn_start", "straight_start", "arrival_frame")
             )
-            spans.update(loaded_turn=(turn, straight), loaded_walk=(straight, end))
+            spans.update(
+                loaded_retreat=(carry_plan["retreat_start"], carry_plan["retreat_end"]),
+                loaded_rise=(
+                    carry_plan.get("rise_start", turn),
+                    carry_plan.get("rise_end", turn),
+                ),
+                loaded_turn=(turn, straight),
+            )
+            span_name = (
+                "bin_station_hold"
+                if carry_plan.get("place_from_stance")
+                else "loaded_walk"
+            )
+            spans[span_name] = (straight, end)
         poses = np.stack([r["actual"] for r in replay])
         ground = np.stack([r["foot_ground_N"] for r in replay])
+        if carry_plan is not None:
+            a, b = carry_plan["retreat_start"], carry_plan["retreat_end"]
+            if a < b < len(windows):
+                delta = carry_plan["retreat_delta_xy_m"]
+                carry_plan["retreat_motion"] = {
+                    "start_frame": a,
+                    "end_frame": b,
+                    "emitted": retreat_motion(
+                        np.stack([w[0] for w in windows[a : b + 1]]), delta
+                    ),
+                    "actual": retreat_motion(poses[a : b + 1], delta),
+                    "end_foot_load_lr_N": ground[b].tolist(),
+                }
+        if not missed_stance and settled_branch is not None:
+            place_start = manip_start + next(
+                p["start"] for p in ref.segments if p["name"] == "place"
+            )
+            if place_start < release < len(windows):
+                walk_report["place_wrist_motion"] = {
+                    "start_frame": place_start,
+                    "open_frame": release,
+                    "emitted": wrist_motion(
+                        np.stack([w[0, 3] for w in windows[place_start : release + 1]])
+                    ),
+                    "actual": wrist_motion(poses[place_start : release + 1, 3]),
+                }
         walk_report["foot_alignment"] = {
             name: foot_alignment(poses, ground, foot_forces, a, b)
             for name, (a, b) in spans.items()
             if a < b < len(replay)
         }
-        if carry_plan is not None and end < len(replay):
+        if foot_forces.size:
+            peak_frame, substep = np.unravel_index(
+                foot_forces.argmax(), foot_forces.shape
+            )
+            walk_report["interfoot_contact_200hz"] = {
+                "peak_N": float(foot_forces[peak_frame, substep]),
+                "peak_action_frame": int(peak_frame) if foot_forces.any() else None,
+                "peak_substep_0_based": int(substep) if foot_forces.any() else None,
+                "substeps_above_1N": int((foot_forces > 1).sum()),
+            }
+        if (
+            carry_plan is not None
+            and not missed_stance
+            and carry_gate_failure is None
+            and end < len(replay)
+            and not carry_plan.get("place_from_stance")
+        ):
             segment = slice(straight, end + 1)
             carry_plan["straight_footfalls"] = footfall_report(
                 target[segment],
@@ -983,14 +1444,54 @@ def collect(
         if walk_report.get("carry") is not None:
             from .carry_metrics import measure_carry
 
-            carry_result = measure_carry(replay, walk_report["carry"], stand)
-            walk_report["carry"]["measured"] = carry_result
-            replay_audit["checks"]["loaded_carry"] = carry_result["passed"]
-            # Finish the physical trial to preserve the landing outcome, but a
-            # loaded walk that collided with the table is not a clean example.
-            replay_audit["checks"]["carry_clear_of_table"] = (
-                carry_result.get("robot_table_samples_above_1N") == 0
-            )
+            route = walk_report["carry"]
+            if missed_stance or carry_gate_failure:
+                reasons = {
+                    "ready_to_carry": "pickup gate",
+                    "stable_loaded_stance": "unstable after loaded rise",
+                    "held_while_rising": "lost loaded clearance during rise",
+                    "carry_route_reachable": "unreachable carry route",
+                }
+                finished = len(replay) - 1
+                carry_result = {
+                    "status": "stopped_before_navigation"
+                    if lift_frame is not None
+                    else "not_started",
+                    "reason": "station gate"
+                    if missed_stance
+                    else reasons[carry_gate_failure],
+                    "samples": finished - lift_frame + 1
+                    if lift_frame is not None
+                    else 0,
+                }
+                if carry_gate_failure:
+                    replay_audit["checks"][carry_gate_failure] = False
+            else:
+                finished = route["arrival_frame"]
+                carry_result = measure_carry(replay, route, stand)
+                replay_audit["checks"]["loaded_carry"] = carry_result["passed"]
+                if route["rise_end"] > route["rise_start"]:
+                    from .carry import rise_readiness
+
+                    achieved = rise_readiness(replay[: route["rise_end"] + 1])
+                    carry_result["rise_readiness"] = achieved
+                    replay_audit["checks"]["stable_loaded_stance"] = achieved["passed"]
+            route["measured"] = carry_result
+            if lift_frame is not None:
+                loads = table_forces[lift_frame:finished]
+                for channel, label in enumerate(("robot", "carton")):
+                    load = loads[..., channel]
+                    carry_result[f"peak_{label}_table_200hz_N"] = float(
+                        load.max(initial=0)
+                    )
+                    carry_result[f"{label}_table_substeps_above_1N"] = int(
+                        (load > 1).sum()
+                    )
+                replay_audit["checks"]["carry_clear_of_table"] = (
+                    carry_result.get("robot_table_samples_above_1N", 0) == 0
+                    and carry_result["robot_table_substeps_above_1N"] == 0
+                    and carry_result["carton_table_substeps_above_1N"] == 0
+                )
     replay_audit["passed"] = all(replay_audit["checks"].values())
     replay_audit["preclose_hand_carton_contact_200hz"] = preclose_contacts
     if not missed_stance:
@@ -1064,6 +1565,23 @@ def collect(
     summary["trajectory_file"] = (
         ("clean.npz" if accepted else "rejected.npz") if save_trajectory else None
     )
+    if foot_audit:
+        filename = "foot_frames.csv.gz"
+        nominal_end = min(
+            len(target), settled_branch.hold_frame if settled_branch else len(actions)
+        )
+        write_foot_frames(
+            out / filename,
+            target,
+            stance,
+            windows,
+            replay,
+            foot_forces,
+            sole_measurements,
+            spans,
+            nominal_end,
+        )
+        summary["foot_audit_file"] = filename
     if save_trajectory:
         if settled_branch is None:
             export_target, export_fk, export_q = (
@@ -1154,6 +1672,11 @@ def main():
         help="also export the full NPZ for training or diagnosis",
     )
     p.add_argument(
+        "--foot-audit",
+        action="store_true",
+        help="write frame-aligned foot references, ground loads, sole clearance, slip and four physics contact samples per action",
+    )
+    p.add_argument(
         "--video",
         action="store_true",
         help="render an overview and ego review from memory",
@@ -1190,6 +1713,13 @@ def main():
         metavar=("X", "Y"),
         help="floor bin centre, world XY in metres; insert a loaded turn and walk before placing",
     )
+    p.add_argument(
+        "--milk-offset-xy",
+        type=float,
+        nargs=2,
+        metavar=("DEPTH", "LATERAL"),
+        help="carton displacement from the demonstration in table-frame metres (+X deeper, +Y left in A-3); overrides seeded carton jitter",
+    )
     args = p.parse_args()
     result = collect(
         json.loads(args.skill.read_text()),
@@ -1201,12 +1731,14 @@ def main():
         planner=args.planner,
         release_mode=args.release_mode,
         save_trajectory=args.save_trajectory,
+        foot_audit=args.foot_audit,
         video=args.video,
         start_setback=args.start_setback,
         table_height=args.table_height,
         spawn_stance=args.spawn_stance,
         measured_handoff=args.measured_handoff,
         bin_xy=args.bin_xy,
+        milk_offset_xy=args.milk_offset_xy,
     )
     print(
         json.dumps(

@@ -97,6 +97,9 @@ DWELL_STEPS = 20
 PARK_ENTRY_STEPS = 20
 CLEARANCE_GOALS = (0.12, 0.17)
 OPEN_STEPS = 12
+OPEN_CONTACT_CHECK_STEPS = OPEN_STEPS + 6
+WITHDRAW_STEPS = 20
+MIN_DROP_MARGIN_M = 0.005
 # Observe the same two seconds after every opening, including bounces inside the bin.
 LANDING_STEPS = 100
 CLEARANCE_RANGE = (0.07, 0.22)
@@ -131,6 +134,9 @@ def _collision_box(model, body):
 
 class ReleaseGeometry:
     def __init__(self, scene):
+        self.downward_gravity = -float(scene.model.opt.gravity[2])
+        if self.downward_gravity <= 0:
+            raise ValueError("A-3 needs downward gravity to drop the carton")
         self.carton = _collision_box(scene.model, "milk")
         self.carton_center = self.carton.mean(axis=0)
         box = _collision_box(scene.model, "bin")
@@ -186,6 +192,12 @@ def settle_metrics(scene, rows, release, *, geometry=None):
     contact = np.array([r["task_contact"] for r in trace])
     center, bottom, edge = g.carton_bounds(milk)
     clearance = bottom - g.rim_z
+    # Estimate the radial drift during a free fall to the rim from the most
+    # recent 100 ms. The edge radius includes translation and carton rotation.
+    flight_time = np.sqrt(2 * max(0.0, clearance[-1]) / g.downward_gravity)
+    radial_speed = (edge[-1] - edge[-6]) / 0.10
+    available = g.radius - edge[-6:].max()
+    required = MIN_DROP_MARGIN_M + max(0.0, radial_speed) * flight_time
     values = {}
     for name, xyz, quat in (
         ("milk", center, milk[:, 3:]),
@@ -208,6 +220,7 @@ def settle_metrics(scene, rows, release, *, geometry=None):
     continuous_hold = np.all(contact[:, 1] > 0.05) and np.all(contact[:, 2:4] < 0.05)
     checks = {
         "over_opening": bool(geometric),
+        "drop_margin": bool(available >= required),
         "held_clear": bool(continuous_hold),
         "upright": bool(upright.min() > 0.4 and poses[:, 0, 2].min() > 0.34),
         "slow": all(values[k] <= v for k, v in SPEED_LIMITS.items()),
@@ -222,10 +235,34 @@ def settle_metrics(scene, rows, release, *, geometry=None):
         "rim_z_m": g.rim_z,
         "carton_bottom_z_at_open_m": float(bottom[-1]),
         "carton_edge_radius_max_m": float(edge.max()),
+        "drop_margin": {
+            "available_m": float(available),
+            "required_m": float(required),
+            "estimated_flight_to_rim_s": float(flight_time),
+            "edge_radial_velocity_mps": float(radial_speed),
+        },
         "usable_bin_radius_m": g.radius,
         "speed_limits": SPEED_LIMITS,
         "clearance_limits_m": list(CLEARANCE_RANGE),
     }
+
+
+def _supported_carton_withdrawal(geometry, post_open):
+    """Pull the open fingers from under a carton that has stayed on the hand."""
+    if any(
+        row["task_contact"][1] <= 0.05 or row["task_contact"][3] >= 0.05
+        for row in post_open
+    ):
+        return None
+    first, last = post_open[0], post_open[-1]
+    center, bottom, _ = geometry.carton_bounds([first["milk"], last["milk"]])
+    if bottom[0] - bottom[-1] >= 0.025:
+        return None
+    outward = last["actual"][3, :2] - center[-1, :2]
+    distance = np.linalg.norm(outward)
+    if distance < 1e-6:
+        return None
+    return np.r_[0.10 * outward / distance, -0.07]
 
 
 @dataclass
@@ -326,6 +363,8 @@ def settled_release(
         )
         correction = np.zeros(3)
         open_at = None
+        withdraw_offset = None
+        first_deferred = None
         previous_joints = witnesses[f - 1][0, 7:] if f else None
         dwell = {"passed": False}
         best_stable = None
@@ -336,12 +375,30 @@ def settled_release(
             u = np.clip(k / 40, 0.0, 1.0)
             blend = u**3 * (10 + u * (-15 + 6 * u))
             anchor = entry + blend * (goal - entry)
+            if open_at is not None:
+                since_check = k - open_at - OPEN_CONTACT_CHECK_STEPS
+                if since_check == 0:
+                    withdraw_offset = _supported_carton_withdrawal(
+                        geometry, trial_rows[open_at:]
+                    )
+                if withdraw_offset is not None:
+                    anchor += (
+                        _quintic(min(1.0, since_check / WITHDRAW_STEPS))
+                        * withdraw_offset
+                    )
             desired = target[f].copy()
             desired[3, :3] = anchor
             trial_target.append(desired)
             err = anchor - row["actual"][3, :3]
             if open_at is None and k >= 40 + DWELL_STEPS:
                 dwell = settle_metrics(scene, trial_rows, k, geometry=geometry)
+                if first_deferred is None and [
+                    key for key, ok in dwell["checks"].items() if not ok
+                ] == ["drop_margin"]:
+                    first_deferred = {"frame": f + k, **dwell["drop_margin"]}
+                    # The held carton has settled too close to the rim. Try
+                    # the next parking pose before committing an opening.
+                    break
                 if dwell["passed"]:
                     residual = float(np.linalg.norm(err))
                     # Open on the object's first stable, clear pose over the
@@ -396,6 +453,16 @@ def settled_release(
             else None,
             "target_bottom_above_rim_m": clearance,
             "wrist_goal_xyz": goal.tolist(),
+            "first_deferred_for_drop_margin": first_deferred,
+            "open_hand_withdrawal": {
+                "triggered": withdraw_offset is not None,
+                "frame": f + open_at + OPEN_CONTACT_CHECK_STEPS
+                if withdraw_offset is not None
+                else None,
+                "wrist_goal_xyz": (goal + withdraw_offset).tolist()
+                if withdraw_offset is not None
+                else None,
+            },
             "dwell": dwell,
             "stable_decisions": int(open_at is not None),
             "best_stable_decision": best_stable,

@@ -107,7 +107,17 @@ class ApproachTest(unittest.TestCase):
         stand = {"xy": [-0.25, 0.05], "yaw": 0.15, "xy_tol": 0.08, "yaw_tol_deg": 12}
         via = [0.12, -0.02]
         walk, stance, goal = planar_approach(start, stand, anchor, path_xy=[via])
-        self.assertLess(np.min(np.linalg.norm(walk[:, 0, :2] - via, axis=1)), 1e-9)
+        via_distance = np.linalg.norm(walk[:, 0, :2] - via, axis=1)
+        self.assertLess(via_distance.min(), 1e-9)
+        via_pose = walk[np.flatnonzero(via_distance < 1e-9)[-1]]
+        self.assertAlmostEqual(np.linalg.norm(via_pose[4, :2] - via_pose[5, :2]), 0.21)
+        self.assertAlmostEqual(np.linalg.norm(walk[-1, 4, :2] - walk[-1, 5, :2]), 0.27)
+        transit, _, _ = planar_approach(
+            start, stand, anchor, path_xy=[via], station_width=None
+        )
+        self.assertAlmostEqual(
+            np.linalg.norm(transit[-1, 4, :2] - transit[-1, 5, :2]), 0.21
+        )
         np.testing.assert_allclose(walk[0], start)
         np.testing.assert_allclose(walk[-1, 0, :2], [0.25, 0.05])
         self.assertTrue(arrival(walk[-1, 0], goal, stand)["passed"])

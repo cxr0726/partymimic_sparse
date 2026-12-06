@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from copy import deepcopy
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -322,7 +323,12 @@ def extract_skill(demo, *, recorded_approach=False):
             )
             continue
         forced = {0, hi - lo, *(i - lo for i in events if lo <= i <= hi)}
-        indices = _rdp(local, hand[lo : hi + 1], forced)
+        if name == "place" and not recorded_approach:
+            # Only command edges and observed events enter compact_place. The
+            # teleoperator's intermediate whole-body tracking error is irrelevant.
+            indices = sorted(forced)
+        else:
+            indices = _rdp(local, hand[lo : hi + 1], forced)
         keyframes = []
         for k, i in enumerate(indices):
             t = lo + i
@@ -369,6 +375,8 @@ def extract_skill(demo, *, recorded_approach=False):
                 "keyframes": keyframes,
             }
         )
+    if not recorded_approach:
+        segments[-1] = compact_place(segments[-1])
     return {
         "schema_version": 1 if recorded_approach else 2,
         "skill_name": "table_milk_to_trash_can",
@@ -419,6 +427,43 @@ def _frame_poses(frame):
     )
 
 
+def compact_place(segment):
+    """Keep the entry and opening poses. Preserve observed events separately from motion."""
+    if segment["interp_mode"] == "goal_place":
+        return segment
+    frames = segment["keyframes"]
+    first = deepcopy(frames[0])
+    opened = deepcopy(next(f for f in frames if "release" in f["events"]))
+    held = next((f for f in frames if "hold_before_release" in f["events"]), opened)
+    opened["T_body_in_obj"] = deepcopy(held["T_body_in_obj"])
+    # Keep the nominal feet planted and use the passive wrist's entry pose
+    # relative to the pelvis to define its relaxed endpoint.
+    start_body, end_body = first["T_body_in_obj"], opened["T_body_in_obj"]
+    for foot in ("left_ankle", "right_ankle"):
+        end_body[foot] = start_body[foot].copy()
+    left_local = compose(inverse(start_body["pelvis"]), first["T_ee_in_obj"]["left"])
+    opened["T_ee_in_obj"]["left"] = compose(end_body["pelvis"], left_local).tolist()
+    reaches = np.asarray([f["T_ee_in_obj"]["right"][:3] for f in (first, opened)])
+    # Peak speed of a unit-time minimum-jerk stroke is 1.875 times its mean.
+    seconds = max(1.2, 1.875 * np.linalg.norm(reaches[1] - reaches[0]) / 0.38)
+    first.update(
+        idx=0, event="place_entry", events=["place_entry"], dt_to_next=float(seconds)
+    )
+    opened.update(idx=1, dt_to_next=0.0)
+    events = [
+        {"source_frame": f["source_frame"], "events": f["events"]}
+        for f in frames
+        if f["events"] != ["rdp_clearance"]
+    ]
+    return {
+        **segment,
+        "interp_mode": "goal_place",
+        "keyframes": [first, opened],
+        "source_event_markers": events,
+        "post_open_hold_s": 0.70,
+    }
+
+
 def expand_skill(skill, anchors=None, *, seed=None, include_approach=None):
     """Recover world-space commands from keyframes. A seed augments free transitions.
 
@@ -447,6 +492,10 @@ def expand_skill(skill, anchors=None, *, seed=None, include_approach=None):
         if name == "approach" and not include_approach:
             continue
         anchor = segment["target_object"]
+        goal_place = name == "place" and skill["schema_version"] == 2
+        if goal_place:
+            # Also support previously extracted v2 skills with a dense place segment.
+            segment = compact_place(segment)
         frames = segment["keyframes"]
         local = np.stack([_frame_poses(f) for f in frames])
         commands = np.array([f["hand_cmd"] for f in frames])
@@ -482,6 +531,22 @@ def expand_skill(skill, anchors=None, *, seed=None, include_approach=None):
             for tag in frames[i]["events"]:
                 if tag not in dest:
                     dest.append(tag)
+        if goal_place:
+            # Approach with a closed hand, then express opening as an edge.
+            # Waiting at the endpoint contributes no additional pose anchor.
+            g[:] = commands[0]
+            hold = max(1, round(FPS * segment["post_open_hold_s"]))
+            current = np.concatenate(
+                (current, np.repeat(current[-1:], 1 + hold, axis=0))
+            )
+            g = np.concatenate((g, np.repeat(commands[-1:], 1 + hold, axis=0)))
+            endpoint = start + int(times[-1])
+            # A source contact transition at the same frame as the command
+            # is archival. Physical separation must be measured in this scene.
+            events[endpoint] = ["hold_before_release"]
+            events[endpoint + 1] = ["release"]
+            grid = np.arange(len(current))
+            events[start + len(current) - 1] = ["end"]
         keep = slice(1, None) if poses else slice(None)
         poses.append(current[keep])
         hand.append(g[keep])

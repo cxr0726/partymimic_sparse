@@ -1,4 +1,5 @@
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace
 
 import numpy as np
@@ -95,9 +96,57 @@ class A3SkillTest(unittest.TestCase):
         del legacy["segments"][0]["keyframes"]
         ref = expand_skill(skill, seed=7)
         old = expand_skill(legacy, include_approach=False, seed=7)
-        np.testing.assert_array_equal(ref.poses, old.poses)
-        np.testing.assert_array_equal(ref.hand, old.hand)
+        through_transfer = ref.segments[-1]["start"] + 1
+        np.testing.assert_array_equal(
+            ref.poses[:through_transfer], old.poses[:through_transfer]
+        )
+        np.testing.assert_array_equal(
+            ref.hand[:through_transfer], old.hand[:through_transfer]
+        )
         self.assertEqual(ref.segments[0]["name"], "pick")
+
+    def test_goal_place_compacts_old_planar_skills_and_keeps_a_binary_release(self):
+        demo = make_demo()
+        planar = extract_skill(demo)
+        dense = deepcopy(planar)
+        dense["segments"][-1] = extract_skill(demo, recorded_approach=True)["segments"][
+            -1
+        ]
+        # A large intermediate right-wrist excursion and a source ankle step
+        # must not become commands when loading historical planar skills.
+        knots = dense["segments"][-1]["keyframes"]
+        interior = deepcopy(knots[0])
+        interior["source_frame"] += 4
+        interior["T_ee_in_obj"]["right"][1] += 0.12
+        interior["T_body_in_obj"]["left_ankle"][1] += 0.08
+        knots.insert(1, interior)
+        ref = expand_skill(planar)
+        old_planar = expand_skill(dense)
+        np.testing.assert_array_equal(ref.poses, old_planar.poses)
+        np.testing.assert_array_equal(ref.hand, old_planar.hand)
+        self.assertEqual(ref.events, old_planar.events)
+        place = planar["segments"][-1]
+        self.assertEqual(len(place["keyframes"]), 2)
+        self.assertEqual(place["keyframes"][-1]["source_frame"], 98)
+        self.assertGreater(len(place["source_event_markers"]), 2)
+        start = ref.segments[-1]["start"]
+        opened = next(t for t, tags in ref.events.items() if "release" in tags)
+        self.assertIn("hold_before_release", ref.events[opened - 1])
+        self.assertEqual(ref.events[opened], ["release"])
+        np.testing.assert_array_equal(ref.hand[start:opened, 1], 1)
+        np.testing.assert_array_equal(ref.hand[opened:, 1], 0)
+        np.testing.assert_allclose(
+            ref.poses[opened - 1 :],
+            np.repeat(
+                ref.poses[opened - 1 : opened], len(ref.poses) - opened + 1, axis=0
+            ),
+        )
+        np.testing.assert_allclose(
+            ref.poses[start:, 4:],
+            np.repeat(ref.poses[start : start + 1, 4:], len(ref.poses) - start, axis=0),
+        )
+        self.assertTrue(np.all(ref.stance[start + 1 :]))
+        self.assertIn("end", ref.events[len(ref.time) - 1])
 
     def test_table_height_preserves_ground_and_bin_on_both_schemas(self):
         from partymimic.evokeypoint.height import retarget_table_height

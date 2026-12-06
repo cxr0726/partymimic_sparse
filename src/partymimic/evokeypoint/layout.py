@@ -8,23 +8,54 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
-def sample_layout(seed, start_setback_range=None, table_height_range=None):
-    """Sample the two layout axes independently of each other and of skill augmentation."""
-    streams = np.random.SeedSequence([seed, 0xA3]).spawn(2)
-    values = []
-    for limits, stream, default in zip(
-        (start_setback_range, table_height_range), streams, (0.0, None), strict=True
-    ):
-        if limits is None:
-            values.append(default)
-            continue
-        lo, hi = limits
-        if not np.isfinite((lo, hi)).all() or lo > hi or lo < 0:
-            raise ValueError(
-                "Layout ranges must be finite, nonnegative [min, max] pairs"
-            )
-        values.append(float(np.random.default_rng(stream).uniform(lo, hi)))
-    return {"start_setback": values[0], "table_height": values[1]}
+def sample_layout(
+    seed,
+    start_setback_range=None,
+    table_height_range=None,
+    milk_depth_range=None,
+    milk_lateral_range=None,
+):
+    """Draw independently per layout axis; preserve the historical spawn/height streams."""
+    ranges = (
+        start_setback_range,
+        table_height_range,
+        milk_depth_range,
+        milk_lateral_range,
+    )
+    streams = np.random.SeedSequence([seed, 0xA3]).spawn(len(ranges))
+    values = [0.0, None, 0.0, 0.0]
+    for i, (limits, stream) in enumerate(zip(ranges, streams, strict=True)):
+        if limits is not None:
+            lo, hi = limits
+            if not np.isfinite((lo, hi)).all() or lo > hi:
+                raise ValueError("Layout ranges need finite, ordered [min, max] pairs")
+            if i < 2 and lo < 0:
+                raise ValueError("Setback and table height must be nonnegative")
+            values[i] = float(np.random.default_rng(stream).uniform(lo, hi))
+    layout = {"start_setback": values[0], "table_height": values[1]}
+    if milk_depth_range is not None or milk_lateral_range is not None:
+        layout["milk_offset_xy"] = values[2:]
+    return layout
+
+
+def place_carton(anchors, source_xy, offset_xy):
+    """Set a source-relative displacement in the horizontal table's local XY axes."""
+    offset = np.asarray(offset_xy, dtype=float)
+    if offset.shape != (2,) or not np.isfinite(offset).all():
+        raise ValueError(
+            "milk_offset_xy needs two finite table-frame displacements in metres"
+        )
+    rotation = Rotation.from_quat(anchors["table"][3:], scalar_first=True)
+    anchors["milk"][:2] = np.asarray(source_xy) + rotation.apply([*offset, 0.0])[:2]
+
+
+def carton_support_margin(table, size, carton, local_corners):
+    """Return signed minimum clearance of the carton envelope from the four tabletop edges."""
+    carton_rotation = Rotation.from_quat(carton[3:], scalar_first=True)
+    world = carton_rotation.apply(local_corners) + carton[:3]
+    table_rotation = Rotation.from_quat(table[3:], scalar_first=True)
+    footprint = table_rotation.inv().apply(world - table[:3])[:, :2]
+    return float((np.asarray(size[:2]) / 2 - abs(footprint)).min())
 
 
 def place_table(anchors, size, table_height):
