@@ -7,6 +7,28 @@ from .ik import rotation
 from .stance import ankle_width
 
 
+def gait_posture(target, nominal_fk, windows, rows, knee_addresses):
+    """Compare the same pre-action samples; classify each knee by its own foot load."""
+    actual_z = [row["actual"][0, 2] for row in rows]
+    knee_deg = np.rad2deg(np.stack([row["qpos"][knee_addresses] for row in rows]))
+    ground = np.stack([row["foot_ground_N"] for row in rows])
+    loaded = knee_deg[ground >= 80.0]
+    unloaded = knee_deg[ground <= 5.0]
+    return {
+        "samples": len(rows),
+        "median_pelvis_z_m": {
+            "task": float(np.median(target[:, 0, 2])),
+            "nominal_fk": float(np.median(nominal_fk[:, 0, 2])),
+            "packet_current": float(np.median([w[0, 0, 2] for w in windows])),
+            "actual": float(np.median(actual_z)),
+        },
+        "loaded_80N_median_knee_deg": float(np.median(loaded)) if loaded.size else None,
+        "unloaded_5N_median_knee_deg": float(np.median(unloaded))
+        if unloaded.size
+        else None,
+    }
+
+
 def station_sample(frame, planned, windows, replay):
     """On a stopped trial, the final station appeared in the last packet's preview."""
     # A packet contains the current world pose and ten future poses. If the

@@ -30,7 +30,7 @@ from .layout import (
     place_table,
     setback_spawn,
 )
-from .motion_audit import retreat_motion, station_sample, wrist_motion
+from .motion_audit import gait_posture, retreat_motion, station_sample, wrist_motion
 from .posture import grasp_posture, measured_posture
 from .release import LOADED_LIFT_M, ReleaseGeometry, verified_release
 from .scene import CONTACT_CHANNELS, A3Scene
@@ -946,6 +946,11 @@ def collect(
                         scene,
                         cut,
                         rows[-1]["actual"],
+                        # A stable loaded rise can end below this robot's
+                        # measured standing height at the pickup station.
+                        cruise_height=rows[arrival_frame]["actual"][0, 2]
+                        if carry_plan["rise_end"] > carry_plan["rise_start"]
+                        else None,
                     )
                 except CarryLayoutError as exc:
                     carry_gate_failure = "carry_route_reachable"
@@ -1405,6 +1410,20 @@ def collect(
             name: foot_alignment(poses, ground, foot_forces, a, b)
             for name, (a, b) in spans.items()
             if a < b < len(replay)
+        }
+        knee_addresses = [
+            scene.model.joint(f"{side}_knee_joint").qposadr.item()
+            for side in ("left", "right")
+        ]
+        gait_phases = {"approach"}
+        if not missed_stance and carry_gate_failure is None:
+            gait_phases.update(("loaded_retreat", "loaded_turn", "loaded_walk"))
+        walk_report["gait_posture"] = {
+            name: gait_posture(
+                target[a:b], feasible[a:b], windows[a:b], replay[a:b], knee_addresses
+            )
+            for name, (a, b) in spans.items()
+            if name in gait_phases and a < b <= len(windows)
         }
         if foot_forces.size:
             peak_frame, substep = np.unravel_index(

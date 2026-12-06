@@ -275,10 +275,16 @@ def prepare_carry_pick(ref, pickup_bin, destination):
     return provisional, route
 
 
-def dispatch_loaded_route(ref, pickup_bin, scene, frame, measured):
+def dispatch_loaded_route(
+    ref, pickup_bin, scene, frame, measured, *, cruise_height=None
+):
     """Assess the direct sweep first, and rebuild from the same live pose if needed."""
     destination = scene.anchors()["bin"][:2]
-    options = {"dispatch_frame": frame, "retreat_pose": measured}
+    options = {
+        "dispatch_frame": frame,
+        "retreat_pose": measured,
+        "cruise_height": cruise_height,
+    }
     revised, route = insert_carry_walk(ref, pickup_bin, destination, **options)
     clearance = turn_clearance(scene, route["turn_rad"])
     clearance["direct_turn_rad"] = route["turn_rad"]
@@ -290,7 +296,16 @@ def dispatch_loaded_route(ref, pickup_bin, scene, frame, measured):
             retreat_normal=clearance["outward_xy"],
             **options,
         )
+    if cruise_height is not None and not route["place_from_stance"]:
+        route["cruise_pelvis_height_from_pick_station_m"] = float(cruise_height)
     return revised, route, clearance
+
+
+def _raise_carry_reference(poses, delta_z, ticks, *, level_grip=False):
+    """Ease upward from the measured handoff without moving the planned feet."""
+    weight = _quintic(np.clip(np.arange(len(poses)) / ticks, 0, 1))
+    stop = 3 if level_grip else 4
+    poses[:, :stop, 2] += weight[:, None] * max(0.0, delta_z)
 
 
 def insert_carry_walk(
@@ -301,6 +316,7 @@ def insert_carry_walk(
     retreat_normal=None,
     retreat_pose=None,
     dispatch_frame=None,
+    cruise_height=None,
 ):
     """Keep the demonstrated body-to-bin offset, approaching the new station forwards.
 
@@ -333,6 +349,11 @@ def insert_carry_walk(
         direction = 0.60 * normal + 0.40 * backward
         displacement = RETREAT_DISTANCE_M * direction / np.linalg.norm(direction)
         retreat, retreat_support = retreat_steps(retreat_start, displacement, normal)
+        if cruise_height is not None:
+            # Keep some knee travel for the backward steps near the table.
+            _raise_carry_reference(
+                retreat, min(cruise_height, 0.760) - retreat[0, 0, 2], 75
+            )
     retreat_end = cut + len(retreat) - 1
     pivot = retreat[-1]
     place_from_stance = np.array_equal(pick_bin_xy, bin_xy)
@@ -368,6 +389,16 @@ def insert_carry_walk(
             turn_poses, turn_support = _walk_leg(
                 pivot, np.zeros(2), turn, stance_width=LOADED_STANCE_WIDTH, loaded=True
             )
+            if cruise_height is not None:
+                # Preserve the planner's knee yield relative to the endpoints
+                # and its world-level gripping wrist throughout the turn.
+                middle_height = turn_poses[len(turn_poses) // 2, 0, 2]
+                _raise_carry_reference(
+                    turn_poses,
+                    min(cruise_height, 0.753) - middle_height,
+                    50,
+                    level_grip=True,
+                )
         walk, walk_support = _walk_leg(
             turn_poses[-1],
             distance * direction,
@@ -375,6 +406,8 @@ def insert_carry_walk(
             stance_width=LOADED_STANCE_WIDTH,
             loaded=True,
         )
+        if cruise_height is not None:
+            _raise_carry_reference(walk, cruise_height - walk[0, 0, 2], 50)
         goal = walk[-1, 0, :2]
     rotation = Rotation.from_euler("z", _angle_difference(travel_yaw, heading))
     translation = goal - rotation.apply(np.r_[center, 0])[:2]

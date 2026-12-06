@@ -126,6 +126,37 @@ class CarryPlanTest(unittest.TestCase):
         # Measured pickup drift does not move the bin-local release goal.
         np.testing.assert_allclose(rebound.poses[-1, 3, :3], [0.15, 1.02, 0.49])
 
+        # A low-table rise may settle below the robot's previous standing
+        # height. Recover through the three legs without adding footsteps.
+        crouched = measured.copy()
+        crouched[:4, 2] -= 0.06
+        args = {"retreat_normal": [-1.0, 0.0], "retreat_pose": crouched}
+        old, _ = insert_carry_walk(skill, [0.32, -0.15], [0.15, 1.02], **args)
+        raised, stages = insert_carry_walk(
+            skill, [0.32, -0.15], [0.15, 1.02], cruise_height=pose[0, 2], **args
+        )
+        turn, straight, end = (
+            stages[k] for k in ("turn_start", "straight_start", "arrival_frame")
+        )
+        np.testing.assert_array_equal(raised.poses[cut], crouched)
+        np.testing.assert_array_equal(raised.stance, old.stance)
+        np.testing.assert_allclose(
+            raised.poses[: end + 1, 4:], old.poses[: end + 1, 4:]
+        )
+        self.assertLess(crouched[0, 2], raised.poses[turn, 0, 2])
+        self.assertLess(raised.poses[turn, 0, 2], pose[0, 2])
+        np.testing.assert_allclose(
+            raised.poses[turn : straight + 1, 3, 2], raised.poses[turn, 3, 2]
+        )
+        self.assertAlmostEqual(raised.poses[end, 0, 2], pose[0, 2])
+        np.testing.assert_allclose(raised.poses[-1, 3, :3], [0.15, 1.02, 0.49])
+        local, timing = insert_carry_walk(
+            skill, at_bin, at_bin, retreat_pose=crouched, cruise_height=pose[0, 2]
+        )
+        np.testing.assert_allclose(
+            local.poses[cut : timing["arrival_frame"] + 1, 0, 2], crouched[0, 2]
+        )
+
         # The real box can reach lift clearance before or after the source lift
         # marker. Neither case should replay the source's remaining body turn.
         for trigger in (4, 8):

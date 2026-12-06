@@ -7,10 +7,36 @@ from pathlib import Path
 import numpy as np
 
 from partymimic.evokeypoint.foot_audit import write_foot_frames
-from partymimic.evokeypoint.motion_audit import retreat_motion, station_sample
+from partymimic.evokeypoint.motion_audit import (
+    gait_posture,
+    retreat_motion,
+    station_sample,
+)
 
 
 class FootFrameTest(unittest.TestCase):
+    def test_gait_posture_compares_current_packet_and_load_bearing_knee(self):
+        planned = np.zeros((2, 6, 7))
+        planned[:, 0, 2] = 0.77
+        fk = planned.copy()
+        fk[:, 0, 2] = 0.76
+        windows = np.repeat(fk[:, None], 2, axis=1)
+        windows[:, 0, 0, 2] = 0.75
+        windows[:, 1, 0, 2] = 0.90
+        actual = planned[0].copy()
+        actual[0, 2] = 0.74
+        rows = [
+            {"actual": actual, "qpos": np.deg2rad([40, 65]), "foot_ground_N": [160, 3]},
+            {"actual": actual, "qpos": np.deg2rad([55, 30]), "foot_ground_N": [2, 180]},
+        ]
+        audit = gait_posture(planned, fk, windows, rows, [0, 1])
+        self.assertEqual(
+            audit["median_pelvis_z_m"],
+            {"task": 0.77, "nominal_fk": 0.76, "packet_current": 0.75, "actual": 0.74},
+        )
+        self.assertAlmostEqual(audit["loaded_80N_median_knee_deg"], 35)
+        self.assertAlmostEqual(audit["unloaded_5N_median_knee_deg"], 60)
+
     def test_terminal_station_uses_last_emitted_preview(self):
         planned = np.zeros((2, 6, 7))
         planned[:, :, 3] = 1
