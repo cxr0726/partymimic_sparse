@@ -63,7 +63,11 @@ def insert_carry_walk(ref, pick_bin_xy, bin_xy):
             first, np.zeros(2), turn, stance_width=LOADED_STANCE_WIDTH
         )
     walk, walk_support = _walk_leg(
-        turn_poses[-1], distance * direction, 0.0, stance_width=LOADED_STANCE_WIDTH
+        turn_poses[-1],
+        distance * direction,
+        0.0,
+        stance_width=LOADED_STANCE_WIDTH,
+        loaded=True,
     )
     goal = walk[-1, 0, :2]
     translation = goal - rotation.apply(np.r_[center, 0])[:2]

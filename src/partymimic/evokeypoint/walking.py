@@ -43,6 +43,46 @@ def _landing_progress(distance, turn):
     return np.r_[progress, 1.0]
 
 
+def _forward_progress(distance):
+    """Budget advances in metres from the operation stance back toward the start."""
+    # Reserve the final 16 cm for docking and ease down over the preceding
+    # 26 cm. Apply the same distance budget after a loaded turn as in free walking.
+    remaining = [0.0, 0.16, 0.42, distance + 1.0]
+    dock, cruise = 0.16, 0.28
+    advance = [dock, 0.5 * (dock + cruise), cruise]
+    budget = np.r_[0.0, np.cumsum(np.diff(remaining) / advance)]
+    cost = np.interp(distance, remaining, budget)
+    count = max(3, int(np.ceil(cost)))
+    phase = np.linspace(cost, 0.0, count + 1)
+    forward = 1.0 - np.interp(phase[1:], budget, remaining) / distance
+    return np.r_[forward, 1.0]  # collect the trailing foot at the station
+
+
+def _swing_schedule(start, goal, landings, offsets, first_swing, loaded):
+    """Lengthen each swing as its same-foot displacement rises to limit acceleration."""
+    placed = start[4:, :2].copy()
+    ticks = []
+    for i, (progress, offset) in enumerate(zip(landings, offsets, strict=True)):
+        side = (first_swing + i) % 2
+        landing = (
+            (1 - progress) * start[4 + side, :2]
+            + progress * goal[4 + side, :2]
+            + offset
+        )
+        travel = np.linalg.norm(landing - placed[side])
+        # 0.40 s swing plus 0.12 s double support at 50 Hz. Scale by the
+        # distance this particular foot must cover, including the closing step.
+        swing_ticks = round(20 * max(1.0, np.sqrt(travel / 0.32)))
+        if loaded and i >= len(landings) - 2:
+            # Brake before the place handoff. Pace the last advancing swing
+            # and trailing-foot collection by their own planar travel (m/s).
+            speed = 0.78 if i == len(landings) - 2 else 0.32
+            swing_ticks = max(swing_ticks, int(np.ceil(50 * travel / speed)))
+        ticks.append(6 + swing_ticks)
+        placed[side] = landing
+    return ticks
+
+
 def _cruise_foot_offsets(first, last, progress, first_swing):
     """Remove the start/goal stance's fore-aft stagger during forward transit."""
     leg = last[0, :2] - first[0, :2]
@@ -153,7 +193,7 @@ def planar_approach(measured_poses, stand, anchor_pose, *, path_xy=None):
     return np.concatenate(poses), np.concatenate(supports), goal
 
 
-def _walk_leg(start, displacement, turn, *, stance_width=0.21):
+def _walk_leg(start, displacement, turn, *, stance_width=0.21, loaded=False):
     change_heading = Rotation.from_euler("z", turn)
     goal = start.copy()
     goal[:, :3] = start[0, :3] + change_heading.apply(start[:, :3] - start[0, :3])
@@ -174,7 +214,23 @@ def _walk_leg(start, displacement, turn, *, stance_width=0.21):
             scalar_first=True
         )
     distance = np.linalg.norm(displacement)
-    landings = _landing_progress(distance, turn)
+    start_yaw = _yaw(start[0])
+    forward_axis = np.array([np.cos(start_yaw), np.sin(start_yaw)])
+    # A departing foot must move mostly forward. At docking, reserve large
+    # strides for stations approached from the front; a diagonal sidestep needs
+    # the smaller turning placements even when the total change in yaw is small.
+    final_forward = np.array([np.cos(heading), np.sin(heading)])
+    forward_leg = (
+        distance >= (0.45 if loaded else 1.0)
+        and abs(turn) < 0.55
+        and forward_axis @ displacement > 0.94 * distance
+        and final_forward @ displacement > 0.85 * distance
+    )
+    landings = (
+        _forward_progress(distance)
+        if forward_leg
+        else _landing_progress(distance, turn)
+    )
     side_axis = Rotation.from_euler("z", _yaw(start[0])).apply([0, 1, 0])[:2]
     lateral = side_axis @ displacement
     if distance < 1e-8:
@@ -188,7 +244,12 @@ def _walk_leg(start, displacement, turn, *, stance_width=0.21):
         first_swing = int(lateral < 0)
     landings, offsets = _landing_geometry(start, goal, turn, landings, first_swing)
     steps = len(landings)
-    end = 20 + 32 * steps + 15
+    stride_ticks = (
+        _swing_schedule(start, goal, landings, offsets, first_swing, loaded)
+        if forward_leg
+        else None
+    )
+    end = 20 + (sum(stride_ticks) if stride_ticks is not None else 32 * steps) + 15
     synthetic = np.repeat(start[None], end + 1, axis=0)
     synthetic[end] = goal
     walk, stance = _footsteps(
@@ -201,6 +262,7 @@ def _walk_leg(start, displacement, turn, *, stance_width=0.21):
         continuous=steps > 4,
         landings=landings,
         landing_offsets=offsets,
+        stride_ticks=stride_ticks,
     )
     # A carried posture is constant in the root-heading frame. This avoids
     # reconstructing wrists from any intermediate source gait or wrist target.

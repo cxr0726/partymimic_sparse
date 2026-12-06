@@ -24,6 +24,56 @@ class WalkClearanceTest(unittest.TestCase):
                     first = np.flatnonzero(~support.all(axis=1))[0]
                     self.assertFalse(support[first, expected])
 
+    def test_forward_walk_uses_longer_smooth_swings_before_collecting_at_goal(self):
+        from partymimic.evokeypoint.walking import _walk_leg
+
+        start = np.zeros((6, 7))
+        start[:, 3] = 1
+        start[0, 2] = 0.76
+        start[4:, :3] = [[-0.035, 0.15, 0.035], [-0.035, -0.15, 0.035]]
+        walk, support = _walk_leg(start, np.array([1.46, 0.0]), 0.0, stance_width=0.30)
+        contacts = []
+        for side in range(2):
+            liftoffs = np.flatnonzero(support[:-1, side] & ~support[1:, side])
+            landings = np.flatnonzero(~support[:-1, side] & support[1:, side]) + 1
+            for lo, hi in zip(liftoffs, landings, strict=True):
+                foot = walk[lo : hi + 1, 4 + side, :3]
+                step = foot[-1, 0] - walk[hi, 5 - side, 0]
+                contacts.append((hi, step, hi - lo, foot[-1, 0] - foot[0, 0]))
+                self.assertGreater(foot[:, 2].max() - foot[0, 2], 0.043)
+            pinned = support[:-1, side] & support[1:, side]
+            np.testing.assert_allclose(
+                np.diff(walk[:, 4 + side], axis=0)[pinned], 0, atol=1e-12
+            )
+        contacts.sort()
+        _, advance, duration, travel = np.asarray(contacts).T
+        self.assertGreater(np.median(advance[:3]), 0.23)
+        self.assertLess(advance[-2], 0.18)
+        self.assertAlmostEqual(advance[-1], 0.0)
+        self.assertGreater(duration[np.argmax(travel)], duration[-1])
+        np.testing.assert_allclose(walk[-1, 0, :2], [1.46, 0])
+
+    def test_terminal_loaded_cadence_uses_the_distance_each_foot_travels(self):
+        from partymimic.evokeypoint.walking import _forward_progress, _swing_schedule
+
+        start = np.zeros((6, 7))
+        goal = start.copy()
+        distance = 0.852
+        goal[:, 0] += distance
+        progress = _forward_progress(distance)
+        offsets = np.zeros((len(progress), 2))
+        for loaded in (False, True):
+            ticks = _swing_schedule(start, goal, progress, offsets, 0, loaded)
+            positions = np.r_[0, 0, distance * progress]
+            travel = positions[2:] - positions[:-2]
+            if loaded:
+                np.testing.assert_array_less(
+                    travel[-2:] / ((np.array(ticks[-2:]) - 6) / 50),
+                    [0.780001, 0.320001],
+                )
+            else:
+                self.assertEqual(ticks[-1], 26)
+
     def test_turn_lands_around_planted_foot_and_unwinds_splayed_toes(self):
         from partymimic.evokeypoint.walking import (
             _angle_difference,

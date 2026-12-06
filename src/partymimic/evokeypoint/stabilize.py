@@ -66,17 +66,20 @@ def _footsteps(
     continuous=False,
     landings=None,
     landing_offsets=None,
+    stride_ticks=None,
 ):
     poses, stance = poses.copy(), stance.copy()
     end = approach_end
     start = 20
     duration = min(end - 45, 150) if tuck else min(end - 15, 165)
-    if continuous:
+    if continuous or stride_ticks is not None:
         duration = end - 15
-    if steps < 2 or steps % 2 or duration - start < steps * 8:
-        raise ValueError(
-            "The approach must allow an even number of foot swings of at least 8 ticks"
-        )
+    if (
+        steps < 2
+        or (stride_ticks is None and steps % 2)
+        or duration - start < steps * 8
+    ):
+        raise ValueError("Invalid foot-swing count or walking segment too short")
     first, last = poses[0].copy(), poses[end].copy()
     approach_goal = last.copy()
     if tuck:
@@ -88,7 +91,17 @@ def _footsteps(
     planned = np.tile(feet, (duration + 1, 1, 1))
     support = np.ones((duration + 1, 2), dtype=bool)
     pressure = np.tile(feet[:, :2].mean(axis=0), (duration + 1, 1))
-    boundaries = np.linspace(start, duration + 1, steps + 1).astype(int)
+    if stride_ticks is None:
+        boundaries = np.linspace(start, duration + 1, steps + 1).astype(int)
+    else:
+        boundaries = np.r_[start, start + np.cumsum(stride_ticks)]
+        boundaries[-1] += 1  # include the last landing before the two-foot hold
+        if (
+            len(stride_ticks) != steps
+            or min(stride_ticks) < 8
+            or boundaries[-1] != duration + 1
+        ):
+            raise ValueError("Forward swing schedule must cover the walking segment")
     if first_swing is None:
         first_swing = int(last[0, 1] < first[0, 1])
     sides = (first_swing, 1 - first_swing)
@@ -107,6 +120,11 @@ def _footsteps(
         destination = _blend(first[4 + swing], last[4 + swing], landings[phase])
         if landing_offsets is not None:
             destination[:2] += landing_offsets[phase]
+        pressure_target = support_xy
+        if stride_ticks is not None:
+            yaw = rotation(feet[1 - swing, 3:]).as_euler("xyz")[2]
+            inward = np.array([-np.sin(yaw), np.cos(yaw)]) * (1 if swing == 0 else -1)
+            pressure_target = support_xy + 0.025 * inward
         ticks = hi - lo
         double_support = 3
         for k in range(ticks):
@@ -114,7 +132,14 @@ def _footsteps(
             u = np.clip((k - double_support) / (ticks - 1 - 2 * double_support), 0, 1)
             planned[i] = feet
             planned[i, swing] = _blend(feet[swing], destination, _smooth(u))
-            planned[i, swing, 2] += 0.045 * np.sin(np.pi * u) ** 2
+            # The forward arc reaches the ground with zero vertical velocity
+            # and acceleration at both ends (HITCH's 4.5 cm swing envelope).
+            lift = (
+                64 * (u * (1 - u)) ** 3
+                if stride_ticks is not None
+                else np.sin(np.pi * u) ** 2
+            )
+            planned[i, swing, 2] += 0.045 * lift
             support[i, swing] = u <= 0 or u >= 1
             midpoint = (
                 (feet[swing, :2] + support_xy) / 2
@@ -122,8 +147,8 @@ def _footsteps(
                 else (destination[:2] + support_xy) / 2
             )
             distance = abs(k - np.clip(k, double_support, ticks - 1 - double_support))
-            pressure[i] = support_xy + _smooth(distance / double_support) * (
-                midpoint - support_xy
+            pressure[i] = pressure_target + _smooth(distance / double_support) * (
+                midpoint - pressure_target
             )
         feet[swing] = destination
 
@@ -187,9 +212,10 @@ class WalkingIK(WholeBodyIK):
                 for hull in bin_hulls
             ]
 
-    def _constraints(self, stance_poses):
+    def _constraints(self, stance_poses, *, reserve_thigh_clearance=False):
         rows, lower, upper = super()._constraints(
-            stance_poses if len(stance_poses) == 2 else []
+            stance_poses if len(stance_poses) == 2 else [],
+            reserve_thigh_clearance=reserve_thigh_clearance,
         )
         if not len(stance_poses):
             return rows, lower, upper

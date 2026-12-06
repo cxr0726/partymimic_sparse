@@ -54,3 +54,15 @@ class LowReachTest(unittest.TestCase):
         for transform, pose in ((chest_old, before), (chest_new, after)):
             relative = transform.inv().apply(pose[2, :3] - pose[1, :3])
             np.testing.assert_allclose(relative, [0.22, 0.19, 0.08], atol=1e-12)
+
+        # Roll is a joint task in the yawed pelvis frame: the fully lowered
+        # reach unbends it while the original chest pitch and active wrist survive.
+        poses[:, 1, 3:] = (
+            chest_old * Rotation.from_euler("ZXY", [15, 19, 8], degrees=True)
+        ).as_quat(scalar_first=True)
+        lowered = retarget_table_height(ref, dz).poses[0]
+        root, chest = Rotation.from_quat(lowered[:2, 3:], scalar_first=True)
+        _, roll, pitch = (root.inv() * chest).as_euler("ZXY", degrees=True)
+        self.assertAlmostEqual(roll, 0.0, places=8)
+        self.assertGreater(pitch, 8.0)
+        np.testing.assert_array_equal(lowered[3:], old.poses[0, 3:])

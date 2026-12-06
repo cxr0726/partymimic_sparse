@@ -24,7 +24,7 @@ def _low_reach(poses, weight):
     # At the calibrated deep reach, move the hips down and slightly back as
     # the chest hinges forward. The right-hand contact and feet stay anchored.
     offset = -0.008 * scale[:, None] * forward
-    offset[:, 2] -= 0.030 * scale
+    offset[:, 2] -= 0.080 * scale
     pitch = np.deg2rad(10.0 * scale)[:, None] * side
     hinge = Rotation.from_rotvec(pitch)
     poses[active, 0, :3] += offset
@@ -37,6 +37,19 @@ def _low_reach(poses, weight):
             hip + offset + hinge.apply(poses[active, body, :3] - hip)
         )
         poses[active, body, 3:] = (hinge * orientation).as_quat(scalar_first=True)
+    # A G1's waist rotates in yaw-roll-pitch order. Let the sagittal hinge
+    # supply the forward reach instead of carrying a side bend into the squat.
+    root = Rotation.from_quat(poses[active, 0, 3:], scalar_first=True)
+    chest = Rotation.from_quat(poses[active, 1, 3:], scalar_first=True)
+    waist = (root.inv() * chest).as_euler("ZXY")
+    waist[:, 1] *= 1 - scale
+    upright = root * Rotation.from_euler("ZXY", waist)
+    chest_change = upright * chest.inv()
+    poses[active, 1, 3:] = upright.as_quat(scalar_first=True)
+    torso = poses[active, 1, :3]
+    poses[active, 2, :3] = torso + chest_change.apply(poses[active, 2, :3] - torso)
+    passive = Rotation.from_quat(poses[active, 2, 3:], scalar_first=True)
+    poses[active, 2, 3:] = (chest_change * passive).as_quat(scalar_first=True)
 
 
 def retarget_table_height(ref: Reference, dz: float, *, coordinated=True) -> Reference:

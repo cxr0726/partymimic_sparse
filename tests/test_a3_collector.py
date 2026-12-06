@@ -15,6 +15,27 @@ from partymimic.rotations import quat_to_mat
     find_spec("osqp") and find_spec("onnxruntime"), "requires the humano-a3 extra"
 )
 class A3CollectorTest(unittest.TestCase):
+    def test_reach_torque_distinguishes_joint_positions_and_actuator_effort(self):
+        from partymimic.evokeypoint.joint_load import PICK_JOINTS, PickJointLoad
+
+        def joint(name):
+            i = PICK_JOINTS.index(name.removesuffix("_joint"))
+            return SimpleNamespace(qposadr=np.array([i + 7]), dofadr=np.array([i + 6]))
+
+        audit = PickJointLoad(
+            SimpleNamespace(joint=joint, opt=SimpleNamespace(timestep=0.005))
+        )
+        data = SimpleNamespace(qpos=np.zeros(13), qfrc_actuator=np.zeros(12))
+        data.qpos[7], data.qfrc_actuator[6] = np.deg2rad(8), -5
+        audit.observe(data)
+        data.qpos[7], data.qfrc_actuator[6] = np.deg2rad(4), 1
+        audit.observe(data)
+        result = audit.report(10, 11)["joints"]["waist_roll"]
+        self.assertAlmostEqual(result["angle_at_close_deg"], 4)
+        self.assertAlmostEqual(result["peak_abs_angle_deg"], 8)
+        self.assertEqual(result["peak_abs_actuator_torque_Nm"], 5)
+        self.assertAlmostEqual(result["rms_actuator_torque_Nm"], np.sqrt(13))
+
     def test_grasp_response_uses_only_the_observed_direction(self):
         from partymimic.evokeypoint.collector import grasp_response_error
 

@@ -35,6 +35,30 @@ class ApproachTest(unittest.TestCase):
         mj.mj_forward(model, ik.data)
         self.assertEqual(ik._constraints(support)[0], [])
 
+    def test_low_thigh_table_clearance_uses_the_pair_specific_margin(self):
+        import mujoco as mj
+
+        from partymimic.evokeypoint.ik import WholeBodyIK
+
+        model = mj.MjModel.from_xml_string("""
+            <mujoco><worldbody>
+              <body><joint type="slide" axis="1 0 0"/><geom name="thigh" size=".05"/></body>
+              <geom name="table" size=".05" pos=".151 0 0"/>
+            </worldbody></mujoco>
+        """)
+        ik = object.__new__(WholeBodyIK)
+        ik.model, ik.data, ik.vidx = model, mj.MjData(model), np.array([0])
+        leg, table = model.geom("thigh").id, model.geom("table").id
+        mj.mj_forward(model, ik.data)
+        # At a 51 mm gap the standard 8 mm pair is outside the query range;
+        # the low-pick thigh needs another 4 mm away from the table.
+        ik.pairs = [(leg, table, 0.008)]
+        ik.thigh_table_pairs = {(leg, table)}
+        self.assertEqual(ik._constraints([])[0], [])
+        rows, lower, _ = ik._constraints([], reserve_thigh_clearance=True)
+        self.assertAlmostEqual(lower[0], 0.004)
+        self.assertAlmostEqual(rows[0][0], -1.0)
+
     def test_support_pins_and_recover_grasp_anchor(self):
         from partymimic.evokeypoint.stabilize import retarget_approach
 

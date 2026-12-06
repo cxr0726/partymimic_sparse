@@ -125,3 +125,36 @@ class ManipulationHandoffTest(unittest.TestCase):
                 self.assertLess(error, bound)
             else:
                 self.assertGreater(error, bound)
+
+    @unittest.skipUnless(find_spec("osqp") and find_spec("mjlab"), "requires A-3 IK")
+    def test_low_pick_waist_preference_fades_before_transport(self):
+        import mujoco as mj
+
+        from partymimic.evokeypoint.ik import WholeBodyIK
+        from partymimic.robot import get_robot
+
+        model = mj.MjModel.from_xml_path(get_robot("g1mj").mjcf_path)
+        ik = WholeBodyIK(model)
+        data = ik.data
+        data.qpos[ik.root_q : ik.root_q + 3] = [0, 0, 0.70]
+        for side in ("left", "right"):
+            for name, angle in (
+                ("hip_pitch", -0.5),
+                ("knee", 1),
+                ("ankle_pitch", -0.5),
+                ("elbow", 1),
+            ):
+                data.qpos[model.joint(f"{side}_{name}_joint").qposadr] = angle
+        for name in ("waist_roll_joint", "waist_pitch_joint"):
+            data.qpos[model.joint(name).qposadr] = 0.35
+        mj.mj_forward(model, data)
+        target = np.c_[data.xpos[ik.bodies], data.xquat[ik.bodies]]
+        start = data.qpos.copy()
+        targets = np.tile(target, (85, 1, 1))
+        stance = np.ones((len(targets), 2), bool)
+        _, ordinary = ik.solve(targets, stance, start)
+        _, low = ik.solve(targets, stance, start, sagittal_pick_end=48)
+        waist = np.array(ik.waist_indices) + 7
+        self.assertLess(abs(low[20, waist[0]]), np.deg2rad(10))
+        self.assertGreater(low[20, waist[1]], np.deg2rad(10))
+        np.testing.assert_allclose(low[-1, waist], ordinary[-1, waist], atol=1e-4)

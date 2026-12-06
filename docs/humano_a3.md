@@ -240,6 +240,46 @@ MUJOCO_GL=egl .venv/bin/python -m partymimic.evokeypoint.collector \
   --table-height 0.30 --out results/humano_a3/my_low_stance_test --video
 ```
 
+### 低桌抓取的腰部侧屈与矢状面分担
+
+基线为 `5c67bc2`。30 cm 低桌的 8 个固定配置使用同一身体跟踪器、DEX-3、原站位和验收条件。旧版闭手时实际腰侧屈均在 25.9°–27.0°，示例 000001 发出的可达参考达 29.79° 模型边界。新参考按目标高度降低骨盆，在示范桌从 65 cm 降到 30 cm 时增加 8 cm 名义下蹲，逐渐减掉示范躯干相对骨盆的侧弯。到站后全身 IK 使用腰侧屈趋向 0°、腰俯仰趋向 16° 的不同软权，并以骨盆侧轴相对重力的方向限制身体侧倾。两项腰部目标随低腕下降而介入，提盒离开桌面后退权。实测闭手关节还受支撑、可达性、腕部反馈和冻结的 sparse5 影响。[高度重定向](../src/partymimic/evokeypoint/height.py) · [逆运动学](../src/partymimic/evokeypoint/ik.py)
+
+同一 000001 自身站姿、闭手时刻的几何消融中，原始腰侧屈 26.56°，仅改变骨盆高度和胸部参考后仍有 25.50°。加入分轴软目标后降到 6.19°，再加入重力方向约束后为 6.79°，该约束同时把躯干侧倾从 23.14° 降到 20.03°。最终方案相对最初基线，胸部侧倾由 34.98° 降至 20.03°。骨盆自身侧倾由 9.12° 变为 13.39°。平衡仍由多个关节共同完成。[四组物理消融](../results/humano_a3/sagittal_squat/ablation.json) · [同步视频](../results/humano_a3/waist_and_stride/videos/low_table_squat.mp4)
+
+| 000001 自身站姿 | 基线 | 分轴 IK 与骨盆重力约束 |
+| --- | ---: | ---: |
+| 闭手时骨盆离地 | 66.8 cm | 61.3 cm |
+| 腰侧屈 / 腰俯仰 | 26.6° / 26.2° | 6.8° / 23.5° |
+| 左 / 右髋屈曲幅度 | 47.8° / 47.0° | 60.6° / 65.2° |
+| 左 / 右膝屈曲 | 71.2° / 75.0° | 81.4° / 88.2° |
+| 伸手阶段腰侧屈力矩 RMS / 绝对峰值 | 12.8 / 17.4 Nm | 8.2 / 12.6 Nm |
+| 伸手阶段腰俯仰 / 右髋俯仰 / 右膝峰值 | 17.8 / 22.1 / 40.3 Nm | 21.2 / 35.5 / 52.4 Nm |
+
+报告 `replay.pick_joint_load` 对每个 5 ms 物理子步记录仿真广义关节驱动力矩，自操作交接到闭手统计 RMS 和绝对峰值。宇树对腰俯仰与侧屈采用双电机四连杆并联模型，实际传动关系随姿态变化。本项目场景中的独立轴向 50 Nm 力矩上限无法换算出实机持续电流、温升或电机余量。HITCH 的公开实现也按骨盆高度构造低姿态种子，前倾先分配给骨盆，余量交给腰俯仰。[宇树 G1 模型](https://github.com/unitreerobotics/unitree_rl_mjlab/blob/main/src/assets/robots/unitree_g1/g1_constants.py#L150-L161) · [HITCH 低位姿态](https://github.com/Axellwppr/HITCH/blob/275afdf06c8b9ac6e3a3e17afeeec0d2ae0b2e88/src/wbc/helpers/gait.py#L33-L49)
+
+整机跟踪误差会吃掉名义避碰余量。仅加入上述矢状面偏好时，000002 的两种站姿在低抓段分别出现 380.9、382.5 N 的非预期接触峰值，主要来自右大腿与桌沿。最终版在到站后先从实测状态求一次普通间隙的参考，按该段每一帧做 FK，检查双侧大腿碰撞体与桌面的最小距离。若名义净空小于 15 mm，就为该次操作重解 IK，把大腿到桌面的规划间隙增至 55 mm。这个选择发生在执行前，并在后续抓取回滚中复用。其他站姿沿用普通间隙。000002 两次预检的名义最小距离都约 8 mm。[中间版本接触的部位和帧](../results/humano_a3/waist_and_stride/contact/low2common/contact.json) · [各布局配对](../results/humano_a3/waist_and_stride/paired_summary.json)
+
+最终 8 个不同的 30 cm 低桌配置均实际完成投递并通过 FK 和确定性重放，基线为 7/8。原来失败的 000002 自身复位现以 11.69 mm 的闭手腕位误差完成抓取并落桶。两种 000002 站姿的全程非预期接触峰值分别为 17.85 N 和 10.68 N。000001 自身复位仍在闭手后的近桌转运动作第 373 帧发生一次双踝接触，峰值为 35.73 N。该例伸手至闭手期间没有超过 1 N 的非预期接触。完整左桶组合回放包含行走、下蹲、持盒转身、直行与投递。[000001 残余接触定位](../results/humano_a3/waist_and_stride/contact/verified_low1/contact.json) · [低桌左桶完整视频](../results/humano_a3/waist_and_stride/verified/lowcarry1/replay.mp4)
+
+### HITCH 的直行步长与持盒步态
+
+HITCH 官网 `arena-shelf` 在 18.92–22.36 s 有一条持物直行 1.12 m 的命令。在 HITCH 发布版本 `275afdf06` 上，以 75 cm 名义骨盆高度复算相同命令，中段连续异脚落点相隔 27.9–28.0 cm，同脚跨距约 55.9 cm，最后一步收齐。摆动和换重时间为 0.42 s、0.12 s。这些是已知起姿的规划值。官网片段缺少实测触地坐标，按脚长粗估与约 28 cm 的量级相符。[官方片段](https://hitch.axell.top/media/arena-shelf/front.mp4#t=18.92,22.36) · [命令与物理时间](https://hitch.axell.top/data/arena-shelf.json) · [HITCH 步态与姿态参数](https://github.com/Axellwppr/HITCH/blob/275afdf06c8b9ac6e3a3e17afeeec0d2ae0b2e88/src/wbc/helpers/gait.py) · [轨迹生成](https://github.com/Axellwppr/HITCH/blob/275afdf06c8b9ac6e3a3e17afeeec0d2ae0b2e88/src/wbc/skills/walking/trajectory.py#L164-L185)
+
+原版将最后 0.80 m 全部分配给 10 cm 的靠站步。新版按距操作站位的剩余路程预算 28、22、16 cm 的前进量，进入最后 16 cm 后完成落脚并收齐。摆动时间随该脚的运动距离变化，起落端垂直速度、加速度归零，持物最后两步按足部平均速度减速。原地转身、横移和明显斜向的进站使用保守步态。基本向前的路线，空手达到 1 m、持盒达到 45 cm 时即可启用上述步幅。[路径和时序](../src/partymimic/evokeypoint/walking.py) · [支撑与摆脚](../src/partymimic/evokeypoint/stabilize.py)
+
+为对齐 HITCH 的路程，A-3 将桶放在 `(-1.7478731637941434, 0.881027194050743)`，使用 65 cm 桌面和 `000001` 自身站姿，转约 90° 后仍需直行 1.12 m。这里的步长按 50 Hz 实测重新承重时两踝沿行进方向的距离统计，同脚跨距取同一只脚相邻两次落地的前进量。旧版的最大前后踝距为 16.0 cm，直行及靠站用时 8.78 s。新版六次实测依次为 26.4、27.2、29.0、20.9、15.3、0.1 cm，同脚最大跨距 56.8 cm，用时 4.66 s。两次均完成真实投递。[按转弯结束时刻同步的视频](../results/humano_a3/waist_and_stride/videos/walking_112cm.mp4) · [逐落脚对照](../results/humano_a3/waist_and_stride/hitch_112m.json)
+
+承重足的晃动用相邻两帧均承重至少 80 N 的踝部平面速度及角速度统计，包含足底滚动造成的踝关节位移。0.78 m 左侧桶布局的两项第 90 百分位从 3.97 降至 1.81 cm/s、从 43.0 降至 22.1 °/s。1.46 m 布局双脚互碰力峰值从 90.6 N 降至零，但骨盆横向摆幅从 16.8 增至 20.3 cm。1.93 m 的 `000002` 成功到站并入桶，承重踝运动反而增加。单项步长或快慢不能替代这些分相位指标。[1.46 m 动作对照](../results/humano_a3/waist_and_stride/videos/walking_after_turn.mp4) · [完整步态评估](../results/humano_a3/stride_refine/summary.json)
+
+六个固定步态场景和正常桌高种子 201–209 均已通过完整物理验收、FK 和确定性重放。另设的 1.12 m HITCH 距离对照也独立完成投递。以下命令复现后一场景，默认只写报告与视频。
+
+```bash
+MUJOCO_GL=egl .venv/bin/python -m partymimic.evokeypoint.collector \
+  --skill data/humano_a3/skills_planar/episode_000001.json \
+  --bin-xy -1.7478731637941434 0.881027194050743 \
+  --out results/humano_a3/my_112cm_carry --video
+```
+
 ## 显式导出的采集格式与历史基线
 
 `clean.npz` 用于通过的轨迹，`rejected.npz` 用于诊断。实际送入策略的每个十帧窗口共享本控制步的参考骨盆坐标系，并带有本步反馈。训练完整动作块时读取同一步的 `sparse5_goal`，直接拼接跨步的 `label53` 会混合多个坐标系。令 N 为 50 Hz 控制步数，时刻 f 的观测先于第 f 个动作，物理状态序列有 N+1 帧。

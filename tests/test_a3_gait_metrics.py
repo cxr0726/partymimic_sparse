@@ -27,6 +27,24 @@ class GaitMetricsTest(unittest.TestCase):
         self.assertAlmostEqual(result["loaded_median_outward_deg"]["right"], 8)
         self.assertEqual(result["interfoot_peak_N"], 7)
         self.assertEqual(result["interfoot_substeps_above_1N"], 1)
+        self.assertAlmostEqual(
+            result["sustained_80N_ankle_rotation_speed_p90_degps"], 0
+        )
+
+    def test_stride_uses_two_landings_of_the_same_foot(self):
+        poses = np.zeros((15, 6, 7))
+        poses[10:, 4, 0] = 0.43
+        support = np.ones((15, 2), bool)
+        support[2:4, 0] = False
+        support[8:10, 0] = False
+        report = footfall_report(
+            poses, support, poses, support * 100.0, np.array([1, 0]), frame_offset=90
+        )
+        for source in ("planned", "measured"):
+            first, second = report[source]
+            self.assertIsNone(first["same_foot_stride_along_chord_m"])
+            self.assertEqual(second["frame"], 100)
+            self.assertAlmostEqual(second["same_foot_stride_along_chord_m"], 0.43)
 
     def test_touchdown_uses_actual_load_and_reports_signed_forward_spacing(self):
         # Travel along world Y so the sign and projection do not depend on world X.

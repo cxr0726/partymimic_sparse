@@ -15,6 +15,9 @@ from partymimic.motion import CONTROL_DT
 from .scene import BODY_NAMES
 from .skill import compose, inverse
 
+THIGH_TRACKING_RESERVE_M = 0.055
+MIN_NOMINAL_THIGH_CLEARANCE_M = 0.015
+
 
 def rotation(quat):
     return Rotation.from_quat(quat, scalar_first=True)
@@ -65,6 +68,10 @@ class WholeBodyIK:
             ]
         )
         self.identity = np.eye(len(self.vidx))
+        self.waist_indices = [
+            G1_JOINT_NAMES.index(name)
+            for name in ("waist_roll_joint", "waist_pitch_joint")
+        ]
         # Keep the torso and shins clear of the work surface, and the forearms clear of the trunk.
         table = [
             i
@@ -72,28 +79,50 @@ class WholeBodyIK:
             if model.geom(i).name.startswith("table")
             and (model.geom_contype[i] or model.geom_conaffinity[i])
         ]
-        guard = [
-            model.geom(n).id
-            for n in (
-                "torso_collision",
-                "pelvis_collision",
-                "left_shin_collision",
-                "right_shin_collision",
-                "left_thigh_collision",
-                "right_thigh_collision",
-            )
-        ]
-        self.pairs = [(g, t) for g in guard for t in table]
+        # At low tables a flexed thigh can hit the edge even if the nominal
+        # keypoints are clear. Reserve room for the measured tracking error.
+        guards = (
+            "torso_collision",
+            "pelvis_collision",
+            "left_shin_collision",
+            "right_shin_collision",
+            "left_thigh_collision",
+            "right_thigh_collision",
+        )
+        self.pairs = [(model.geom(name).id, t, 0.008) for name in guards for t in table]
+        self.thigh_table_pairs = {
+            (model.geom(name).id, t)
+            for name in guards
+            if "thigh" in name
+            for t in table
+        }
+        torso = model.geom("torso_collision").id
         for side in ("left", "right"):
             for part in ("elbow_yaw", "wrist"):
-                self.pairs.append((model.geom(f"{side}_{part}_collision").id, guard[0]))
+                self.pairs.append(
+                    (model.geom(f"{side}_{part}_collision").id, torso, 0.008)
+                )
 
     def _point_jac(self, body, point):
         jac = np.zeros((3, self.model.nv))
         mj.mj_jac(self.model, self.data, jac, None, point, body)
         return jac[:, self.vidx]
 
-    def _constraints(self, stance_poses):
+    def minimum_thigh_table_gap(self, states):
+        """Assess a nominal pick's capsule-to-table clearance with full-body FK."""
+        d = mj.MjData(self.model)
+        closest = 1.0
+        for state in states:
+            d.qpos[self.root_q : self.root_q + 7] = state[:7]
+            d.qpos[self.qidx] = state[7:]
+            mj.mj_kinematics(self.model, d)
+            for leg, table in self.thigh_table_pairs:
+                closest = min(
+                    closest, mj.mj_geomDistance(self.model, d, leg, table, 1.0, None)
+                )
+        return float(closest)
+
+    def _constraints(self, stance_poses, *, reserve_thigh_clearance=False):
         m, d = self.model, self.data
         rows, lower, upper = [], [], []
         if len(stance_poses):
@@ -121,24 +150,38 @@ class WholeBodyIK:
                 upper.append(
                     max(margin, -0.005)
                 )  # recover an initial outside CoM over several ticks
-        for first, second in self.pairs:
+        for first, second, clearance in self.pairs:
+            if reserve_thigh_clearance and (first, second) in self.thigh_table_pairs:
+                clearance = THIGH_TRACKING_RESERVE_M
             segment = np.empty(6)
-            dist = mj.mj_geomDistance(m, d, first, second, 0.05, segment)
-            if dist >= 0.05 or abs(dist) < 1e-9:
+            lookahead = max(0.05, clearance + 0.015)
+            dist = mj.mj_geomDistance(m, d, first, second, lookahead, segment)
+            if dist >= lookahead or abs(dist) < 1e-9:
                 continue
             normal = (segment[3:] - segment[:3]) / dist
             j1 = self._point_jac(m.geom_bodyid[first], segment[:3])
             j2 = self._point_jac(m.geom_bodyid[second], segment[3:])
             rows.append(normal @ (j2 - j1))
-            lower.append(min(0.008 - dist, 0.005))
+            lower.append(min(clearance - dist, 0.005))
             upper.append(np.inf)
         return rows, lower, upper
 
-    def solve(self, targets, stance, initial_qpos, *, passive_left_in_pelvis=False):
+    def solve(
+        self,
+        targets,
+        stance,
+        initial_qpos,
+        *,
+        passive_left_in_pelvis=False,
+        sagittal_pick_end=None,
+        reserve_thigh_clearance=False,
+    ):
         """Return feasible FK poses and robot qpos for execution.
 
         For a passive left wrist the supplied pelvis-to-wrist transform is the task.
         The other keypoints keep their world-space targets.
+        A low pick can favor a neutral lateral waist and a modest forward bend
+        up to the end of its near-table lift, before carrying or placement.
         """
         targets, stance = np.asarray(targets), np.asarray(stance, dtype=bool)
         if (
@@ -156,6 +199,17 @@ class WholeBodyIK:
         pinned = {}
         if passive_left_in_pelvis:
             left_local = compose(inverse(targets[:, 0]), targets[:, 2])
+        if sagittal_pick_end is not None:
+            # The A-3 floor is at z=0. Fade in as the right wrist descends
+            # below standing height, then fade out before leaving the table.
+            low_wrist = np.clip((0.72 - targets[:, 3, 2]) / 0.19, 0.0, 1.0)
+            lift = np.clip((sagittal_pick_end - np.arange(len(targets))) / 25, 0, 1)
+            pick_weight = low_wrist * lift**2 * (3 - 2 * lift)
+            joint_weights = np.array([3.0, 1.1])
+            waist_rows = (
+                joint_weights[:, None] * self.identity[6 + np.array(self.waist_indices)]
+            )
+            waist_target = np.deg2rad([0.0, 16.0])
         for frame, (target, support) in enumerate(zip(targets, stance, strict=True)):
             mj.mj_forward(m, d)
             desired = target.copy()
@@ -185,6 +239,15 @@ class WholeBodyIK:
                 if i >= 4 and support[i - 4]:
                     wp = 30.0
                 wr = (1.6, 1.1, 1.0, 1.3, 1.8, 1.8)[i]
+                if i == 0 and sagittal_pick_end is not None and pick_weight[frame] > 0:
+                    # Level the pelvis lateral axis softly: rotating its unit
+                    # vector s by dθ changes s·up by (s × up)·dθ. This leaves
+                    # hip-driven forward bending free while limiting side lean.
+                    side = d.xmat[bid].reshape(3, 3)[:, 1]
+                    weight = pick_weight[frame]
+                    axis = np.cross(side, [0, 0, 1])
+                    A.append((weight * axis @ jr[:, self.vidx])[None, :])
+                    b.append(np.array([-weight * side[2]]))
                 if wp:
                     A.append(wp * jp[:, self.vidx])
                     b.append(wp * (desired[i, :3] - d.xpos[bid]))
@@ -194,6 +257,12 @@ class WholeBodyIK:
             q = d.qpos[self.qidx]
             A.append(0.035 * self.identity[6:])
             b.append(0.035 * (self.posture - q))
+            if sagittal_pick_end is not None and pick_weight[frame] > 0:
+                weight = pick_weight[frame]
+                A.append(weight * waist_rows)
+                b.append(
+                    weight * joint_weights * (waist_target - q[self.waist_indices])
+                )
             a, residual = np.vstack(A), np.concatenate(b)
             lo = np.r_[
                 np.full(3, -0.06),
@@ -205,7 +274,9 @@ class WholeBodyIK:
                 np.full(3, 0.12),
                 np.minimum(self.max_step, self.limits[:, 1] - q),
             ]
-            rows, lower, upper = self._constraints(desired[4:][support])
+            rows, lower, upper = self._constraints(
+                desired[4:][support], reserve_thigh_clearance=reserve_thigh_clearance
+            )
             C = np.vstack([self.identity, *rows])
             qp = osqp.OSQP()
             qp.setup(

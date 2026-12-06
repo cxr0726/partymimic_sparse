@@ -14,7 +14,15 @@ from .controller import Sparse5Controller
 from .gait_metrics import foot_alignment, footfall_report, interfoot_force
 from .handoff import register_manipulation
 from .height import LOW_REACH_DROP_M, retarget_table_height
-from .ik import WholeBodyIK, encode_windows, rotation, verify_fk_packets
+from .ik import (
+    MIN_NOMINAL_THIGH_CLEARANCE_M,
+    THIGH_TRACKING_RESERVE_M,
+    WholeBodyIK,
+    encode_windows,
+    rotation,
+    verify_fk_packets,
+)
+from .joint_load import PickJointLoad
 from .layout import load_spawn_stance, place_table, setback_spawn
 from .posture import grasp_posture
 from .release import LOADED_LIFT_M, ReleaseGeometry, verified_release
@@ -309,7 +317,7 @@ def collect(
     anchors = {k: np.array(v, dtype=float) for k, v in initial["anchors"].items()}
     table_size = initial["scene"]["table_size"]
     top, dz = place_table(anchors, table_size, table_height)
-    low_passive_left = dz < -LOW_REACH_DROP_M and all(
+    low_right_pick = dz < -LOW_REACH_DROP_M and all(
         segment.get("active_arms") == ["right"]
         for segment in skill["segments"]
         if segment["skill_name"] != "approach"
@@ -329,6 +337,10 @@ def collect(
         skill, anchors=pick_anchors, seed=seed, include_approach=planner != "planar"
     )
     ref = retarget_table_height(ref, dz)
+    # Save the end of the near-table lift before a loaded walking leg extends it.
+    near_table_end = next(
+        (p["end"] for p in ref.segments if p["name"] == "transfer"), None
+    )
     carry_plan = None
     if bin_xy is not None and not np.array_equal(bin_xy, pick_anchors["bin"][:2]):
         from .carry import insert_carry_walk
@@ -473,12 +485,37 @@ def collect(
         fork = max(fork, split)
 
     def solve_manipulation():
-        fk, joints = ik.solve(
-            target[split:],
-            stance[split:],
-            measured_qpos,
-            passive_left_in_pelvis=low_passive_left,
+        sagittal_pick_end = (
+            manip_start - split + near_table_end
+            if low_right_pick and near_table_end is not None
+            else None
         )
+
+        def solve_pick(reserve):
+            return ik.solve(
+                target[split:],
+                stance[split:],
+                measured_qpos,
+                passive_left_in_pelvis=low_right_pick,
+                sagittal_pick_end=sagittal_pick_end,
+                reserve_thigh_clearance=reserve,
+            )
+
+        clearance = walk_report.get("thigh_clearance_preflight")
+        fk, joints = solve_pick(bool(clearance and clearance["reserve_applied"]))
+        if sagittal_pick_end is not None and clearance is None:
+            # Screen once from the achieved stance, before command feedback or
+            # simulation. A retry reuses the same clearance and rollback prefix.
+            gap = ik.minimum_thigh_table_gap(joints[: sagittal_pick_end + 1])
+            reserve = gap < MIN_NOMINAL_THIGH_CLEARANCE_M
+            walk_report["thigh_clearance_preflight"] = {
+                "nominal_min_gap_m": gap,
+                "trigger_gap_m": MIN_NOMINAL_THIGH_CLEARANCE_M,
+                "reserve_applied": reserve,
+                "reserved_gap_m": THIGH_TRACKING_RESERVE_M if reserve else 0.008,
+            }
+            if reserve:
+                fk, joints = solve_pick(True)
         return np.concatenate((walk_fk, fk)), np.concatenate((walk_q, joints))
 
     for attempt in range(rounds + 1):
@@ -591,7 +628,7 @@ def collect(
                         scene.anchors(),
                         ref.segments,
                         grasp - manip_start,
-                        passive_left_wrist=achieved[2] if low_passive_left else None,
+                        passive_left_wrist=achieved[2] if low_right_pick else None,
                     )
                     # The bridge starts at the actual robot and pins each measured
                     # ankle until the first swing in the manipulation reference.
@@ -815,7 +852,7 @@ def collect(
                     "wrist_retraction_m": width,
                 }
                 continue
-        if low_passive_left and split is not None:
+        if low_right_pick and split is not None:
             goal_at_close = target[grasp, 3, :3].copy()
             observed_error = errors[0].copy()
             observed_lift |= audit["checks"]["right_hand_lift"]
@@ -831,7 +868,7 @@ def collect(
                 errors[1] = 0.0
         compensate(target, errors, (grasp, release), fork)
         travel = audit["preclose_max_carton_displacement_m"]
-        if low_passive_left and split is not None and travel > 0.003:
+        if low_right_pick and split is not None and travel > 0.003:
             # Clear a carton already nudged by the open fingers. Preserve the
             # fork's emitted preview and the object-relative contact pose itself.
             lo = max(fork + FUTURE, grasp - 40)
@@ -849,8 +886,12 @@ def collect(
     preclose_contacts, observe_substep = preclose_contact_observer()
     foot_forces = np.zeros((len(actions), 4))
     wrench = np.empty(6)
+    pick_start = arrival_frame + 1 if walk_report is not None else 0
+    joint_load = PickJointLoad(scene.model)
 
     def observe_replay_contact(current_scene, substep):
+        if pick_start <= f < grasp:
+            joint_load.observe(current_scene.data)
         if walk_report is not None:
             foot_forces[f, substep] = interfoot_force(current_scene, wrench)
         if f < grasp:
@@ -920,6 +961,16 @@ def collect(
             for name, (a, b) in spans.items()
             if a < b < len(replay)
         }
+        if carry_plan is not None and end < len(replay):
+            segment = slice(straight, end + 1)
+            carry_plan["straight_footfalls"] = footfall_report(
+                target[segment],
+                stance[segment],
+                poses[segment],
+                ground[segment],
+                np.asarray(carry_plan["goal_xyyaw"][:2]),
+                frame_offset=straight,
+            )
         pelvis = measured[:, 0]
         roll = rotation(pelvis[:, 3:]).as_euler("xyz", degrees=True)[:, 0]
         walk_report["roll_peak_to_peak_whole_walk_deg"] = float(np.ptp(roll))
@@ -946,6 +997,8 @@ def collect(
         replay_audit["posture_at_close"] = grasp_posture(
             scene, replay[grasp], task_target[grasp]
         )
+        if joint_load.torques:
+            replay_audit["pick_joint_load"] = joint_load.report(pick_start, grasp)
     differences = {
         k: float(
             max(np.max(abs(a[k] - b[k])) for a, b in zip(rows, replay, strict=True))
