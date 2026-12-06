@@ -4,10 +4,28 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .ik import rotation
-from .stabilize import _blend, _footsteps, _smooth
+from .stabilize import _blend, _footsteps, _preview_com, _smooth
 
 APPROACH_WRIST_CLEARANCE_M = 0.30
 OPERATION_STANCE_WIDTH_M = 0.27
+PIVOT_TURN_PER_STEP_RAD = 0.48
+PIVOT_TRANSFER_TICKS = 8
+PIVOT_SWING_TICKS = 18
+PIVOT_SETTLE_TICKS = 16
+PIVOT_HOLD_TICKS = 10
+PIVOT_SUPPORT_INSET_M = 0.017
+PIVOT_FORWARD_BALANCE_M = 0.030
+PIVOT_SWING_HEIGHT_M = 0.050
+PIVOT_DIP_FLOOR_M = 0.755
+CURVED_APPROACH_MIN_DIST_M = 0.45
+CURVED_APPROACH_MAX_DIST_M = 1.25
+CURVED_APPROACH_MIN_ANGLE_RAD = np.deg2rad(12)
+CURVED_APPROACH_MAX_ANGLE_RAD = np.deg2rad(65)
+CURVED_APPROACH_CTRL_FRAC = 0.45
+CURVED_APPROACH_CTRL_MAX_M = 0.45
+CURVED_APPROACH_STRIDE_M = 0.19
+CURVED_APPROACH_MAX_YAW_STEP_RAD = 0.42
+CURVED_APPROACH_TRANSFER_TICKS = 7
 
 
 def _yaw(pose):
@@ -237,6 +255,350 @@ def planar_approach(
     return np.concatenate(poses), np.concatenate(supports), goal
 
 
+def _pivot_leg(start, goal, turn, *, stance_width, loaded=False):
+    """Synthesize an in-place turn using foot-heading bisector yaw and BVP LIPM preview.
+
+    Unlike translational steps, each swing rotates up to PIVOT_TURN_PER_STEP_RAD
+    about the stance midpoint (allowing odd or even step counts), holds pelvis yaw
+    fixed during double-support weight transfer, rotates pelvis yaw smoothly to the
+    bisector of both foot headings during swing, and places ZMP in the current
+    stance foot's heading frame with C2 zero-velocity/acceleration endpoints.
+    """
+    start_yaw = _yaw(start[0])
+    toe_yaws = [
+        float(
+            np.clip(
+                _angle_difference(_yaw(start[body_i]), start_yaw),
+                -np.deg2rad(6),
+                np.deg2rad(6),
+            )
+        )
+        for body_i in (4, 5)
+    ]
+    origin = start[4:, :2].mean(axis=0)
+    target_mid = goal[4:, :2].mean(axis=0)
+    count = max(2, int(np.ceil(abs(turn) / PIVOT_TURN_PER_STEP_RAD)) + 1)
+    first = int(turn < 0)
+
+    feet = start[4:].copy()
+    foot_headings = [start_yaw, start_yaw]
+    pelvis_yaw = start_yaw
+    zmp_cur = start[0, :2].copy()
+
+    samples_feet = [feet.copy()]
+    samples_support = [np.ones(2, dtype=bool)]
+    samples_zmp = [zmp_cur.copy()]
+    samples_yaw = [pelvis_yaw]
+
+    def add_phase(n_ticks, zmp_goal, swing_side=None, foot_dest=None, yaw_goal=None):
+        nonlocal zmp_cur, pelvis_yaw
+        before_feet = feet.copy()
+        yaw0 = pelvis_yaw
+        z0 = zmp_cur.copy()
+        for k in range(1, n_ticks + 1):
+            t = k / n_ticks
+            u = _smooth(t)
+            f_now = before_feet.copy()
+            sup = np.ones(2, dtype=bool)
+            if swing_side is not None:
+                f_now[swing_side] = _blend(before_feet[swing_side], foot_dest, u)
+                lift = 64.0 * (t * (1.0 - t)) ** 3
+                f_now[swing_side, 2] += PIVOT_SWING_HEIGHT_M * lift
+                sup[swing_side] = k == n_ticks
+            samples_feet.append(f_now)
+            samples_support.append(sup)
+            samples_zmp.append((1.0 - u) * z0 + u * zmp_goal)
+            samples_yaw.append(
+                yaw0 if yaw_goal is None else yaw0 + u * (yaw_goal - yaw0)
+            )
+        zmp_cur = zmp_goal.copy()
+        if swing_side is not None:
+            feet[swing_side] = foot_dest.copy()
+        if yaw_goal is not None:
+            pelvis_yaw = yaw_goal
+
+    first_transfer_end = PIVOT_TRANSFER_TICKS
+    min_gap = min(0.18, stance_width)
+    for i in range(count):
+        u = min(1.0, (i + 1) / (count - 1))
+        angle = start_yaw + u * turn
+        side = (first + i) % 2
+        stance_side = 1 - side
+        if i == count - 1:
+            xy = goal[4 + side, :2].copy()
+        else:
+            mid = (1.0 - u) * origin + u * target_mid
+            left = np.array([-np.sin(angle), np.cos(angle)])
+            xy = mid + (0.5 - side) * stance_width * left
+            # Guard narrow or strongly offset starting stances from stepping too
+            # close to the planted foot without distorting normal wide pivots.
+            outward = left if side == 0 else -left
+            gap = float((xy - feet[stance_side, :2]) @ outward)
+            if gap < min_gap:
+                xy = xy + (min_gap - gap) * outward
+        foot_dest = feet[side].copy()
+        foot_dest[:2] = xy
+        foot_dest[2] = (1.0 - u) * start[4 + side, 2] + u * goal[4 + side, 2]
+        foot_dest[3:] = Rotation.from_euler("z", angle + toe_yaws[side]).as_quat(
+            scalar_first=True
+        )
+
+        stance_yaw = foot_headings[stance_side]
+        zmp_offset = Rotation.from_euler("z", stance_yaw).apply(
+            [
+                PIVOT_FORWARD_BALANCE_M,
+                (2 * stance_side - 1) * PIVOT_SUPPORT_INSET_M,
+                0.0,
+            ]
+        )[:2]
+        zmp_goal = feet[stance_side, :2] + zmp_offset
+
+        foot_headings[side] = angle
+        root_goal = 0.5 * (foot_headings[0] + foot_headings[1])
+
+        add_phase(PIVOT_TRANSFER_TICKS, zmp_goal)
+        add_phase(
+            PIVOT_SWING_TICKS,
+            zmp_goal,
+            swing_side=side,
+            foot_dest=foot_dest,
+            yaw_goal=root_goal,
+        )
+
+    settle_idx = len(samples_zmp)
+    add_phase(PIVOT_SETTLE_TICKS, goal[0, :2])
+    hold_idx = len(samples_zmp)
+    add_phase(PIVOT_HOLD_TICKS, goal[0, :2])
+
+    n = len(samples_zmp)
+    com_h = max(0.50, float(start[0, 2]) * 0.90)
+    pelvis_xy = _preview_com(
+        samples_zmp,
+        start[0, :2],
+        goal[0, :2],
+        com_h,
+        first_transfer_end,
+        settle_idx,
+        hold_idx,
+    )
+    yaws = np.asarray(samples_yaw)
+    walk = np.repeat(start[None], n, axis=0)
+    walk[:, 0, :2] = pelvis_xy
+    delta_z = Rotation.from_euler("z", (yaws - start_yaw)[:, None])
+    walk[:, 0, 3:] = (delta_z * rotation(start[0, 3:])).as_quat(scalar_first=True)
+    ticks = np.arange(n)
+    to_endpoint = np.minimum(ticks, ticks[::-1])
+    weight = _smooth(np.clip(to_endpoint / 25.0, 0.0, 1.0))
+    walk[:, 0, 2] -= max(0.0, start[0, 2] - PIVOT_DIP_FLOOR_M) * weight
+    relative = start[1:4, :3] - start[0, :3]
+    for body in range(1, 4):
+        walk[:, body, :3] = walk[:, 0, :3] + delta_z.apply(relative[body - 1])
+        walk[:, body, 3:] = (delta_z * rotation(start[body, 3:])).as_quat(
+            scalar_first=True
+        )
+    if loaded:
+        walk[:, 3, 2] = start[3, 2]
+    walk[:, 4:] = np.asarray(samples_feet)
+    return walk, np.asarray(samples_support, dtype=bool)
+
+
+def _quad_j_curve(origin, start_yaw, target_mid, end_yaw, n=401):
+    """Build a smooth quadratic J-curve entering target_mid tangent to end_yaw."""
+    length = float(np.linalg.norm(target_mid - origin))
+    d_ctrl = min(CURVED_APPROACH_CTRL_FRAC * length, CURVED_APPROACH_CTRL_MAX_M)
+    ctrl = target_mid - d_ctrl * np.array([np.cos(end_yaw), np.sin(end_yaw)])
+    u = np.linspace(0.0, 1.0, n)[:, None]
+    pts = (1.0 - u) ** 2 * origin + 2.0 * (1.0 - u) * u * ctrl + u**2 * target_mid
+    vel = 2.0 * (1.0 - u) * (ctrl - origin) + 2.0 * u * (target_mid - ctrl)
+    yaws = np.unwrap(np.arctan2(vel[:, 1], vel[:, 0]))
+    yaws += end_yaw - yaws[-1]
+    ds = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    arc = np.r_[0.0, np.cumsum(ds)]
+    return pts, yaws, arc
+
+
+def _curved_approach_leg(start, goal, turn, *, stance_width):
+    """Walk forward along a tangent-aligned J-curve into an angled work station.
+
+    Keeps the body aligned with the local path tangent instead of crab-walking
+    diagonally across the chord, using foot-heading bisector pelvis yaw,
+    stance-frame ZMP placement, and C2 BVP LIPM preview.
+    """
+    start_yaw = _yaw(start[0])
+    end_yaw = start_yaw + turn
+    origin = start[4:, :2].mean(axis=0)
+    target_mid = goal[4:, :2].mean(axis=0)
+
+    pts, yaws, arc = _quad_j_curve(origin, start_yaw, target_mid, end_yaw)
+    arc_len = float(arc[-1])
+
+    progress = _forward_progress(arc_len, oblique_docking=False)
+    total_yaw = abs(float(yaws[0] - start_yaw)) + float(np.sum(np.abs(np.diff(yaws))))
+    min_advances = max(
+        len(progress) - 1,
+        int(np.ceil(arc_len / CURVED_APPROACH_STRIDE_M)),
+        int(np.ceil(total_yaw / CURVED_APPROACH_MAX_YAW_STEP_RAD)),
+    )
+    if min_advances > len(progress) - 1:
+        dock = min(0.16, 0.25 * arc_len)
+        u_pre = np.linspace(0.0, 1.0 - dock / arc_len, min_advances)[1:]
+        progress = np.r_[u_pre, 1.0, 1.0]
+
+    # Swing the trailing foot along the initial curve tangent (rotation-invariant).
+    fwd0 = np.array([np.cos(yaws[0]), np.sin(yaws[0])])
+    stagger = float((start[4, :2] - start[5, :2]) @ fwd0)
+    first = int(stagger >= -1e-8)
+
+    toe_yaws = [
+        float(
+            np.clip(
+                _angle_difference(_yaw(start[body_i]), start_yaw),
+                -np.deg2rad(6),
+                np.deg2rad(6),
+            )
+        )
+        for body_i in (4, 5)
+    ]
+    start_width = float(
+        np.clip(
+            (start[4, :2] - start[5, :2])
+            @ np.array([-np.sin(start_yaw), np.cos(start_yaw)]),
+            0.18,
+            0.28,
+        )
+    )
+
+    feet = start[4:].copy()
+    foot_headings = [start_yaw, start_yaw]
+    pelvis_yaw = start_yaw
+    zmp_cur = start[0, :2].copy()
+
+    samples_feet = [feet.copy()]
+    samples_support = [np.ones(2, dtype=bool)]
+    samples_zmp = [zmp_cur.copy()]
+    samples_yaw = [pelvis_yaw]
+
+    def add_phase(n_ticks, zmp_goal, swing_side=None, foot_dest=None, yaw_goal=None):
+        nonlocal zmp_cur, pelvis_yaw
+        before_feet = feet.copy()
+        yaw0 = pelvis_yaw
+        z0 = zmp_cur.copy()
+        for k in range(1, n_ticks + 1):
+            t = k / n_ticks
+            u = _smooth(t)
+            f_now = before_feet.copy()
+            sup = np.ones(2, dtype=bool)
+            if swing_side is not None:
+                f_now[swing_side] = _blend(before_feet[swing_side], foot_dest, u)
+                lift = 64.0 * (t * (1.0 - t)) ** 3
+                f_now[swing_side, 2] += PIVOT_SWING_HEIGHT_M * lift
+                sup[swing_side] = k == n_ticks
+            samples_feet.append(f_now)
+            samples_support.append(sup)
+            samples_zmp.append((1.0 - u) * z0 + u * zmp_goal)
+            samples_yaw.append(
+                yaw0 if yaw_goal is None else yaw0 + u * (yaw_goal - yaw0)
+            )
+        zmp_cur = zmp_goal.copy()
+        if swing_side is not None:
+            feet[swing_side] = foot_dest.copy()
+        if yaw_goal is not None:
+            pelvis_yaw = yaw_goal
+
+    first_transfer_end = CURVED_APPROACH_TRANSFER_TICKS
+    count = len(progress)
+    for i, u_arc in enumerate(progress):
+        side = (first + i) % 2
+        stance_side = 1 - side
+        if i == count - 1 or (i == count - 2 and u_arc >= 1.0 - 1e-9):
+            xy = goal[4 + side, :2].copy()
+            angle = end_yaw
+        else:
+            s_val = float(u_arc) * arc_len
+            px = float(np.interp(s_val, arc, pts[:, 0]))
+            py = float(np.interp(s_val, arc, pts[:, 1]))
+            angle = float(np.interp(s_val, arc, yaws))
+            if i == 0:
+                angle = start_yaw + float(np.clip(angle - start_yaw, -0.40, 0.40))
+            w_i = (1.0 - float(u_arc)) * min(start_width, 0.22) + float(
+                u_arc
+            ) * stance_width
+            left = np.array([-np.sin(angle), np.cos(angle)])
+            xy = np.array([px, py]) + (0.5 - side) * w_i * left
+            outward = left if side == 0 else -left
+            gap = float((xy - feet[stance_side, :2]) @ outward)
+            min_gap = min(0.18, w_i)
+            if gap < min_gap:
+                xy = xy + (min_gap - gap) * outward
+
+        foot_dest = feet[side].copy()
+        foot_dest[:2] = xy
+        foot_dest[2] = (1.0 - float(u_arc)) * start[4 + side, 2] + float(u_arc) * goal[
+            4 + side, 2
+        ]
+        foot_dest[3:] = Rotation.from_euler("z", angle + toe_yaws[side]).as_quat(
+            scalar_first=True
+        )
+
+        travel = float(np.linalg.norm(xy - feet[side, :2]))
+        swing_ticks = int(round(20 * max(1.0, np.sqrt(travel / 0.32))))
+        if i >= count - 2:
+            speed = 0.78 if i == count - 2 else 0.32
+            swing_ticks = max(swing_ticks, int(np.ceil(50 * travel / speed)))
+
+        stance_yaw = foot_headings[stance_side]
+        zmp_offset = Rotation.from_euler("z", stance_yaw).apply(
+            [
+                PIVOT_FORWARD_BALANCE_M,
+                (2 * stance_side - 1) * PIVOT_SUPPORT_INSET_M,
+                0.0,
+            ]
+        )[:2]
+        zmp_goal = feet[stance_side, :2] + zmp_offset
+
+        foot_headings[side] = angle
+        root_goal = 0.5 * (foot_headings[0] + foot_headings[1])
+
+        add_phase(CURVED_APPROACH_TRANSFER_TICKS, zmp_goal)
+        add_phase(
+            swing_ticks,
+            zmp_goal,
+            swing_side=side,
+            foot_dest=foot_dest,
+            yaw_goal=root_goal,
+        )
+
+    settle_idx = len(samples_zmp)
+    add_phase(PIVOT_SETTLE_TICKS, goal[0, :2])
+    hold_idx = len(samples_zmp)
+    add_phase(20, goal[0, :2])
+
+    n = len(samples_zmp)
+    com_h = max(0.50, float(start[0, 2]) * 0.90)
+    pelvis_xy = _preview_com(
+        samples_zmp,
+        start[0, :2],
+        goal[0, :2],
+        com_h,
+        first_transfer_end,
+        settle_idx,
+        hold_idx,
+    )
+    yaw_arr = np.asarray(samples_yaw)
+    walk = np.repeat(start[None], n, axis=0)
+    walk[:, 0, :2] = pelvis_xy
+    delta_z = Rotation.from_euler("z", (yaw_arr - start_yaw)[:, None])
+    walk[:, 0, 3:] = (delta_z * rotation(start[0, 3:])).as_quat(scalar_first=True)
+    relative = start[1:4, :3] - start[0, :3]
+    for body in range(1, 4):
+        walk[:, body, :3] = walk[:, 0, :3] + delta_z.apply(relative[body - 1])
+        walk[:, body, 3:] = (delta_z * rotation(start[body, 3:])).as_quat(
+            scalar_first=True
+        )
+    walk[:, 4:] = np.asarray(samples_feet)
+    return walk, np.asarray(samples_support, dtype=bool)
+
+
 def _walk_leg(
     start, displacement, turn, *, stance_width=0.21, loaded=False, approach=False
 ):
@@ -261,7 +623,24 @@ def _walk_leg(
         )
     distance = np.linalg.norm(displacement)
     pivoting = distance < 1e-8 and abs(turn) > 0.01
+    if pivoting:
+        return _pivot_leg(start, goal, turn, stance_width=stance_width, loaded=loaded)
     start_yaw = _yaw(start[0])
+    if (
+        approach
+        and not loaded
+        and CURVED_APPROACH_MIN_DIST_M <= distance <= CURVED_APPROACH_MAX_DIST_M
+    ):
+        path_yaw = float(np.arctan2(displacement[1], displacement[0]))
+        start_err = abs(_angle_difference(start_yaw, path_yaw))
+        end_err = abs(_angle_difference(heading, path_yaw))
+        if (
+            max(start_err, end_err) > CURVED_APPROACH_MIN_ANGLE_RAD
+            and max(start_err, end_err) < CURVED_APPROACH_MAX_ANGLE_RAD
+        ):
+            return _curved_approach_leg(
+                start, goal, turn, stance_width=stance_width
+            )
     forward_axis = np.array([np.cos(start_yaw), np.sin(start_yaw)])
     # A departing foot must move mostly forward. At docking, reserve large
     # strides for stations approached from the front; a diagonal sidestep needs

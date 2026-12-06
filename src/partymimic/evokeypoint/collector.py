@@ -1047,7 +1047,24 @@ def collect(
                     gain = u * u * (3.0 - 2.0 * u)
                     ramp *= 1.0 - gain
                     path_error = target[f, 0, :2] - rows[-1]["actual"][0, :2]
-                    transit_velocity = np.clip(6.0 * path_error, -0.38, 0.38)
+                    nav_gain, nav_cap = 6.0, 0.38
+                    turn_start = carry_plan["turn_start"]
+                    straight_start = carry_plan["straight_start"]
+                    if (
+                        straight_start > turn_start
+                        and turn_start <= f <= straight_start
+                    ):
+                        # During an in-place pivot, soften planar tracking gain so
+                        # sinusoidal CoM sway lag does not push the planted foot
+                        # sideways across the lookahead window.
+                        edge = min(f - turn_start, straight_start - f)
+                        pw = np.clip(edge / 15.0, 0.0, 1.0)
+                        pw = pw * pw * (3.0 - 2.0 * pw)
+                        nav_gain = 6.0 - 3.0 * pw
+                        nav_cap = 0.38 - 0.20 * pw
+                    transit_velocity = np.clip(
+                        nav_gain * path_error, -nav_cap, nav_cap
+                    )
                     navigation_velocity += gain * (
                         transit_velocity - navigation_velocity
                     )

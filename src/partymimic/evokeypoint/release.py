@@ -288,6 +288,22 @@ def _parking_candidates(held_near_bin, bottom_above_rim):
                 next_frame = index + 20
 
 
+def _park_wrist_offset(projection, frame, wrist_offset):
+    """Preserve XY centering authority when vertical parking reach saturates local IK."""
+    offset = np.clip(wrist_offset, -0.22, 0.22)
+    maps = getattr(projection, "maps", None)
+    if not isinstance(maps, np.ndarray):
+        return offset
+    # Only intervene when the full offset strongly saturates FeasibleReference's
+    # 0.65 rad joint-step clamp (> 1.0 rad). Reachable low-table postures stay
+    # untouched; singular tall-standing postures cap Z so XY centering keeps authority.
+    if np.max(abs((maps[frame] @ offset)[6:])) <= 1.0:
+        return offset
+    offset = offset.copy()
+    offset[2] = np.clip(offset[2], -0.06, 0.06)
+    return offset
+
+
 def settled_release(
     scene,
     controller,
@@ -423,7 +439,7 @@ def settled_release(
                 previous_forecast = witnesses[f - 1][ticks]
             window, q = projection.window(
                 idx,
-                np.clip(wrist_offset, -0.22, 0.22),
+                _park_wrist_offset(projection, f, wrist_offset),
                 np.clip(2 * base_error, -0.18, 0.18),
                 previous_joints=previous_joints,
                 previous_forecast=previous_forecast,

@@ -4,6 +4,8 @@ import itertools
 
 import mujoco as mj
 import numpy as np
+from scipy.interpolate import BPoly
+from scipy.linalg import solve_banded
 from scipy.spatial.transform import Rotation
 
 from .ik import WholeBodyIK, rotation
@@ -20,6 +22,49 @@ def _blend(first, last, u):
     return np.r_[
         first[:3] + u * (last[:3] - first[:3]), attitude.as_quat(scalar_first=True)
     ]
+
+
+def _lipm_bvp(zmp, height, dt=0.02):
+    """Solve the discrete 2D linear inverted pendulum BVP c'' = (g/h)(c - z)."""
+    a = height / 9.81 / dt**2
+    n = len(zmp)
+    bands = np.zeros((3, n))
+    bands[0, 1:] = -a
+    bands[1] = 1.0 + 2.0 * a
+    bands[2, :-1] = -a
+    bands[1, [0, -1]] = 1.0
+    bands[0, 1] = 0.0
+    bands[2, -2] = 0.0
+    return solve_banded((1, 1), bands, zmp)
+
+
+def _preview_com(
+    zmp, initial_xy, final_xy, com_height, first_idx, settle_idx, hold_idx, dt=0.02
+):
+    """Preview CoM XY from a ZMP schedule with C2 zero-velocity/acceleration endpoints."""
+    z = np.asarray(zmp, dtype=float).copy()
+    z[0] = initial_xy
+    z[-1] = final_xy
+    xy = _lipm_bvp(z, com_height, dt)
+    first = min(max(2, int(first_idx)), len(xy) - 2)
+    v0 = (xy[first + 1] - xy[first - 1]) / (2 * dt)
+    a0 = (xy[first + 1] - 2 * xy[first] + xy[first - 1]) / dt**2
+    entry = BPoly.from_derivatives(
+        [0.0, first * dt],
+        [[initial_xy, np.zeros(2), np.zeros(2)], [xy[first], v0, a0]],
+    )
+    xy[: first + 1] = entry(np.arange(first + 1) * dt)
+    settle = min(max(first + 2, int(settle_idx)), len(xy) - 2)
+    hold = min(max(settle + 2, int(hold_idx)), len(xy) - 1)
+    v1 = (xy[settle] - xy[settle - 2]) / (2 * dt)
+    a1 = (xy[settle] - 2 * xy[settle - 1] + xy[settle - 2]) / dt**2
+    finish = BPoly.from_derivatives(
+        [0.0, (hold - settle) * dt],
+        [[xy[settle - 1], v1, a1], [final_xy, np.zeros(2), np.zeros(2)]],
+    )
+    xy[settle:hold] = finish(np.arange(1, hold - settle + 1) * dt)
+    xy[hold:] = final_xy
+    return xy
 
 
 def retarget_approach(

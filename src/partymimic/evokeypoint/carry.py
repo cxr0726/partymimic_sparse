@@ -12,6 +12,7 @@ from .stabilize import _footsteps, _smooth
 from .walking import _angle_difference, _walk_leg, _yaw
 
 LOADED_STANCE_WIDTH = 0.30
+LOADED_TURN_STANCE_WIDTH = 0.24
 TURN_TRACKING_RESERVE_M = 0.065
 CARTON_TURN_RESERVE_M = 0.025
 RETREAT_DISTANCE_M = 0.18
@@ -387,7 +388,11 @@ def insert_carry_walk(
             turn_poses, turn_support = pivot[None], np.ones((1, 2), dtype=bool)
         else:
             turn_poses, turn_support = _walk_leg(
-                pivot, np.zeros(2), turn, stance_width=LOADED_STANCE_WIDTH, loaded=True
+                pivot,
+                np.zeros(2),
+                turn,
+                stance_width=LOADED_TURN_STANCE_WIDTH,
+                loaded=True,
             )
             if cruise_height is not None:
                 # Preserve the planner's knee yield relative to the endpoints

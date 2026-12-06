@@ -25,24 +25,28 @@ class WalkClearanceTest(unittest.TestCase):
                     self.assertFalse(support[first, expected])
 
     def test_midrange_approach_passes_the_support_foot_before_docking(self):
-        from partymimic.evokeypoint.walking import planar_approach
+        from partymimic.evokeypoint.walking import _yaw, planar_approach
 
         start = np.zeros((6, 7))
         start[:, 3] = 1
         start[0, 2] = 0.76
         start[4:, :3] = [[-0.09, 0.12, 0.035], [-0.01, -0.12, 0.035]]
         # The approach runs slightly right; the operation needs a left-facing
-        # station. Leading with the trailing (left) foot avoids step-to shuffling.
+        # station. Leading with the trailing (left) foot avoids step-to shuffling,
+        # and each step advances forward along its own local curve heading.
         stand = {"xy": [0.86, -0.1], "yaw": np.deg2rad(26)}
         anchor = np.array([0, 0, 0, 1, 0, 0, 0])
         walk, support, goal = planar_approach(start, stand, anchor)
-        chord = goal[:2] / np.linalg.norm(goal[:2])
         frames, sides = np.nonzero(~support[:-1] & support[1:])
         self.assertEqual(sides[0], 0)
         self.assertLessEqual(len(frames), 6)
-        feet = walk[frames + 1, 4:6, :2]
-        progress = (feet[:, 0] - feet[:, 1]) @ chord * (1 - 2 * sides)
-        self.assertGreater(progress[:-1].min(), 0.10)
+        local_advances = []
+        for f, side in zip(frames[:-1], sides[:-1], strict=True):
+            yaw = _yaw(walk[f + 1, 4 + side])
+            fwd = np.array([np.cos(yaw), np.sin(yaw)])
+            step = walk[f + 1, 4 + side, :2] - walk[f + 1, 5 - side, :2]
+            local_advances.append(float(step @ fwd))
+        self.assertGreater(min(local_advances), 0.10)
         np.testing.assert_allclose(walk[-1, 0, :2], stand["xy"])
         self.assertTrue(support[-1].all())
 
@@ -142,7 +146,7 @@ class WalkClearanceTest(unittest.TestCase):
         start[4:, :3] = [[-0.035, 0.15, 0.035], [-0.035, -0.15, 0.035]]
         pivot, _ = _walk_leg(start, np.zeros(2), np.pi / 2, stance_width=0.30)
         np.testing.assert_allclose(pivot[[0, -1], 0, 2], start[0, 2])
-        self.assertAlmostEqual(pivot[:, 0, 2].min(), 0.735)
+        self.assertAlmostEqual(pivot[:, 0, 2].min(), 0.755)
         cruise, _ = _walk_leg(
             pivot[-1], np.array([0.0, 1.46]), 0.0, stance_width=0.30, loaded=True
         )
@@ -200,6 +204,7 @@ class WalkClearanceTest(unittest.TestCase):
                 np.testing.assert_allclose(feet, goal[4:, :2], atol=1e-10)
 
     def test_loaded_pivot_limits_lateral_sway_without_straightening_the_pickup(self):
+        from partymimic.evokeypoint.carry import LOADED_TURN_STANCE_WIDTH
         from partymimic.evokeypoint.walking import _walk_leg
 
         start = np.zeros((6, 7))
@@ -213,7 +218,11 @@ class WalkClearanceTest(unittest.TestCase):
         for turn in (-1.2, 1.2):
             with self.subTest(turn=turn):
                 walk, support = _walk_leg(
-                    start, np.zeros(2), turn, stance_width=0.30, loaded=True
+                    start,
+                    np.zeros(2),
+                    turn,
+                    stance_width=LOADED_TURN_STANCE_WIDTH,
+                    loaded=True,
                 )
                 angles = Rotation.from_quat(walk[:, 0, 3:], scalar_first=True).as_euler(
                     "xyz"
@@ -231,7 +240,7 @@ class WalkClearanceTest(unittest.TestCase):
                     np.testing.assert_allclose(ankle_change[planted], 0, atol=1e-12)
 
     def test_narrow_pivot_opens_about_feet_on_each_turn_direction(self):
-        from partymimic.evokeypoint.walking import _landing_progress, _walk_leg
+        from partymimic.evokeypoint.walking import _walk_leg, _yaw
 
         for sign in (-1, 1):
             with self.subTest(turn_sign=sign):
@@ -247,12 +256,38 @@ class WalkClearanceTest(unittest.TestCase):
                 walk, support = _walk_leg(start, np.zeros(2), turn, stance_width=0.30)
                 side = int(sign < 0)
                 frame = np.flatnonzero(~support[:-1, side] & support[1:, side])[0] + 1
-                u = _landing_progress(0, turn)[0]
-                left = np.array([-np.sin(turn * u), np.cos(turn * u)])
-                mid = (1 - u) * start[4:, 1].mean()
+                step_yaw = _yaw(walk[frame, 4 + side])
+                left = np.array([-np.sin(step_yaw), np.cos(step_yaw)])
+                # First landing opens cleanly outward from the planted foot.
                 self.assertGreaterEqual(
-                    sign * (walk[frame, 4 + side, :2] @ left - mid), 0.15 - 1e-9
+                    sign * ((walk[frame, 4 + side, :2] - start[5 - side, :2]) @ left),
+                    0.18 - 1e-9,
                 )
                 np.testing.assert_allclose(
                     walk[: frame + 1, 5 - side] - start[5 - side], 0, atol=1e-12
                 )
+
+    def test_pivot_uses_bisector_yaw_and_compact_step_count(self):
+        from partymimic.evokeypoint.walking import _angle_difference, _walk_leg, _yaw
+
+        start = np.zeros((6, 7))
+        start[:, 3] = 1
+        start[0, 2] = 0.77
+        start[4:, :3] = [[-0.035, 0.12, 0.035], [-0.035, -0.12, 0.035]]
+        turn = np.deg2rad(108)
+        walk, support = _walk_leg(start, np.zeros(2), turn, stance_width=0.24, loaded=True)
+        # 108 deg at 0.48 rad/step needs 5 steps (odd count supported), not 10.
+        lift_offs = support[:-1] & ~support[1:]
+        self.assertEqual(int(lift_offs.sum()), 5)
+        # During double-support transfer frames, pelvis yaw stays constant.
+        double = support[:-1].all(axis=1) & support[1:].all(axis=1)
+        yaws = np.array([_yaw(p) for p in walk[:, 0]])
+        np.testing.assert_allclose(np.diff(yaws)[double], 0.0, atol=1e-10)
+        # At every touchdown, pelvis yaw equals the bisector of both foot yaws.
+        touchdowns = np.flatnonzero((~support[:-1] & support[1:]).any(axis=1)) + 1
+        for f in touchdowns:
+            bisector = 0.5 * (_yaw(walk[f, 4]) + _yaw(walk[f, 5]))
+            self.assertAlmostEqual(_angle_difference(yaws[f], bisector), 0.0, places=9)
+        # C2 zero initial/final velocity & acceleration (quintic entry step < 1 mm).
+        np.testing.assert_allclose(walk[1, 0, :2] - walk[0, 0, :2], 0.0, atol=1e-3)
+        np.testing.assert_allclose(walk[-1, 0, :2] - walk[-2, 0, :2], 0.0, atol=1e-12)

@@ -192,6 +192,20 @@ class SettledReleaseTest(unittest.TestCase):
         self.assertEqual(trials[-1]["failed_checks"], ["release_in_bin"])
         landing.assert_called_once()
 
+    def test_park_wrist_offset_preserves_xy_when_vertical_reach_saturates(self):
+        from partymimic.evokeypoint.release import _park_wrist_offset
+
+        maps = np.zeros((2, 35, 3))
+        maps[0, 6, 0] = 2.0
+        maps[0, 6, 2] = 10.0
+        proj = Mock(maps=maps)
+        # Reachable offset stays untouched (including mild bounds <= 1.0 rad).
+        small = _park_wrist_offset(proj, 0, np.array([0.05, 0.0, -0.07]))
+        np.testing.assert_allclose(small, [0.05, 0.0, -0.07])
+        # Strongly saturated vertical offset caps Z to ±0.06 m without scaling XY.
+        sat = _park_wrist_offset(proj, 0, np.array([0.10, -0.04, -0.22]))
+        np.testing.assert_allclose(sat, [0.10, -0.04, -0.06])
+
 
 if __name__ == "__main__":
     unittest.main()
