@@ -40,6 +40,8 @@ class MeasuredDockingTest(unittest.TestCase):
         q = np.zeros((32, 36))
         q[:, 3] = 1.0
         q[:, 0] = 0.12
+        measured_q = q[0].copy()
+        measured_q[0] = 0.0
         stance = np.ones((len(cmd), 2), dtype=bool)
         hand = np.column_stack((np.arange(len(cmd)), np.zeros(len(cmd))))
         frames = {
@@ -53,7 +55,9 @@ class MeasuredDockingTest(unittest.TestCase):
         walk[:, :4, 0] += np.array([0.0, 0.07, 0.14])[:, None]
 
         class IK:
-            def solve(self, target, _stance, _qpos):
+            def solve(self, target, _stance, qpos):
+                # The translated source witness must not seed the physical IK.
+                np.testing.assert_array_equal(qpos, measured_q)
                 witness = np.zeros((len(target), 36))
                 witness[:, :7] = target[:, 0]
                 return target.copy(), witness
@@ -109,7 +113,7 @@ class MeasuredDockingTest(unittest.TestCase):
                 hand=hand,
                 frames=frames,
                 arrived_pose=cmd[4],
-                arrived_qpos=q[4],
+                arrived_qpos=measured_q,
                 dock_goal=[0.14, 0.0, 0.0],
                 table=np.zeros(7),
                 table_size=[0.8, 0.7, 0.1],

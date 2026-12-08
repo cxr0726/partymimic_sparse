@@ -260,8 +260,9 @@
     $$T^{\mathcal{W}}_{\mathcal{F}_{t_n}} = \begin{bmatrix} R_z(\psi_n) & \mathbf{o}_n \\ \mathbf{0}^\top & 1 \end{bmatrix}, \qquad \mathbf{o}_n = \begin{bmatrix} p^{\mathcal{W}}_{\text{meas}, x}(t_n) \\ p^{\mathcal{W}}_{\text{meas}, y}(t_n) \\ 0 \end{bmatrix}, \qquad R_z(\psi_n) = \operatorname{yaw\_mat}\!\big(R^{\mathcal{W}}_{\text{meas}}(t_n)\big)$$
   - **关键性质**：水平 $(x, y)$ 与偏航 $\psi$ 相对 $t_n$ 归零（天然 $\mathrm{SE}(2)$ 增量/平移偏航不变性），**同时严格保留世界系真实离地高度 $Z$ 与竖直重力方向**（杜绝脚踝钻地或悬空漂移！）。
 - **训练目标构造（DataLoader 即时投影，严格用 Commanded Reference 作监督）**：
-  - 读取落盘的 `cmd.ref_kp_pose_w[t_n : t_n+50]`，投影至 $\mathcal{F}_{t_n}$：
-    $$\mathbf{p}^{\mathcal{F}}_{j, k} = R_z(\psi_n)^\top\!\big(\mathbf{p}^{\mathcal{W}, \text{cmd}}_{t_n+j, k} - \mathbf{o}_n\big), \qquad R^{\mathcal{F}}_{j, k} = R_z(\psi_n)^\top R^{\mathcal{W}, \text{cmd}}_{t_n+j, k}$$
+  - 读取落盘的 `cmd.ref_kp_pose_w[t_n : t_n+50]`。实测位姿提供块的观测锚和航向。用块首命令骨盆定义块内公共 XY 平移 $\Delta_n=[p^{\mathcal W,\text{cmd}}_{t_n,\text{pelvis},xy}-o_{n,xy},\,0]$，并只移除这一个常量：
+    $$\mathbf{p}^{\mathcal{F}}_{j, k} = R_z(\psi_n)^\top\!\big(\mathbf{p}^{\mathcal{W}, \text{cmd}}_{t_n+j, k} - \mathbf{o}_n - \Delta_n\big), \qquad R^{\mathcal{F}}_{j, k} = R_z(\psi_n)^\top R^{\mathcal{W}, \text{cmd}}_{t_n+j, k}.$$
+    块首指令骨盆的 XY 标签为零。刚体速度前馈留下的累计世界平移不会成为监督目标。块内随时间变化的前馈、相对足步和世界 Z 都保留。每帧分别减去各自的指令骨盆或前馈曲线，会抹掉 Sparse5 需要的前瞻位移。原始实测数据和实际发送的命令世界位姿按 1.1 节保留。50 帧定长训练接口在尾块重复末帧，损失使用有效帧掩码。
   - 旋转转为连续 **6D 表示**（`mat_to_6d`，彻底避免 `HuScale` 四元数 $q \equiv -q$ 符号跳变），丢弃未使用的 Head 位置，按 `pelvis(3+6) + head(6) + [lw,rw,la,ra](4×9) + hand(2)` 打包为 **$\mathbf{A}_{t_n} \in \mathbb{R}^{50 \times 53}$**。
   - **严格区分 `HuScale` vs. `LocoMan` 教训**：`LocoMan` §5.3 用实测轨迹（Executed FK）监督 5 点 `ScaleBFM` 导致跨障从 80% 崩至 0%；我们必须对齐 `HuScale`，始终以**实测位姿建锚定系 $\mathcal{F}_{t_n}$ + 回滚补偿后的 Commanded Reference 作监督标签**，保证视觉对齐且无双重跟踪滞后！
 - **时域安全约束**：
@@ -270,6 +271,7 @@
 - **MVP 阶段仿真部署：无 RTC 同步串行 3 步 $\mathrm{SE}(3)$ 转换（100% 匹配 `PartyMimic DeploySparse5` 源码，对齐 `λ₀` SIMPLE / `IMPEL` / `LocoMan` / `HUMANO` 仿真主流做法）**：
   1. **Step ① 解码正交化**：每次重规划取当前观测同步推理（不传任何 `action_prefix`），对 $\hat{\mathbf{A}}_n \in \mathbb{R}^{50 \times 53}$ 中所有 6D 旋转做 Gram-Schmidt 正交化恢复合法 $\hat{R}^{\mathcal{F}}_{j, k} \in SO(3)$，拆出 2D 手部目标 $\hat{\mathbf{h}}_j \in [0, 1]^2$；
   2. **Step ② 抬升至公共系 $\mathcal{W}$ + 轻量跨块平滑**：左乘当前锚定位姿 $T^{\mathcal{W}}_{\mathcal{F}_{t_n}}$ 得 $\hat{\mathbf{p}}^{\mathcal{W}}_{j,k} = R_z(\psi_n)\hat{\mathbf{p}}^{\mathcal{F}}_{j,k} + \mathbf{o}_n$、$\hat{R}^{\mathcal{W}}_{j,k} = R_z(\psi_n)\hat{R}^{\mathcal{F}}_{j,k}$；仅在公共队列头部前 3–5 帧（60–100 ms）与上一块尾部残留做轻度余弦/SLERP 混合，**执行前 $T_{\text{exec}} = 15\text{–}20$ 步（0.3–0.4 s）后丢弃剩余步骤并触发下一次同步推理**（仿真暂停物理等待推理，零物理停顿间隙，最利于隔离并验证模块 1–3 核心增益）；
+     采用上述 53D 标签时，首块以当前实测骨盆 XY 初始化指令队列。以后每次换块，取上一块未执行队列中与新块起点**同一控制时刻**的指令骨盆，计算一次两者的 XY 差。先对新块全部帧和刚体施加这个相同的平移，再做重叠混合。指令队列的公共 XY 用于连续喂给 Sparse5。涉及桌面或物体的几何检查使用另存的物理观测。
   3. **Step ③ 50 Hz 滑窗切片喂入 `PartyMimic`**：每 20 ms 步进当前帧索引 $j$，切出连续 11 帧窗口 $[j, j+1, \dots, j+10]$，算出 $H_j = \operatorname{yaw\_mat}(\hat{R}^{\mathcal{W}}_{j, \text{pelvis}})$：
      - **510D `goal`**（$m = 1 \dots 10$）：$\mathbf{p}^{\text{goal}}_{j,m,k} = H_j^\top(\hat{\mathbf{p}}^{\mathcal{W}}_{j+m,k} - \hat{\mathbf{p}}^{\mathcal{W}}_{j,\text{pelvis}})$，$R^{\text{goal}}_{j,m,k} = H_j^\top \hat{R}^{\mathcal{W}}_{j+m,k}$；
      - **27D `kp_err`**：机器人当前实测 FK（自身骨盆偏航系）与参考第 $j$ 帧（$H_j^\top$ 偏航系）4 肢位姿与头部旋转误差；
@@ -277,7 +279,8 @@
 - **【二期 / 真机可选升级】异步 RTC 与显式关键点跨块坐标传输契约（留待 MVP 闭环跑通后接入）**：
   - **路线 R1（首选，零重训）：`Ψ₀` 风格 Test-Time RTC（VJP 伪逆引导）**：直接复用 MVP 期 `--no-rtc`（`--rtc_max_delay 0`）训出的无前缀权重，推理期在 10 步 Euler 去噪循环中仅增约 25 行 `torch.autograd.grad` 软掩码引导（核自 `Psi0/src/psi/models/psi0.py` L2181–2336），既消除真机 80–120 ms 推理停顿，又可避免 `Ψ₀` 实证指出的“朴素 GT Training-Time RTC 在失败恢复期盲目续写旧轨迹”缺陷；
   - **路线 R2（备选消融）：`HuScale §3.2` 风格 Training-Time RTC**：若开启训练期前缀条件，**切勿只用朴素 GT 前缀**，需配套实现 `HuScale` 的 **Previous Chunk Injection + Blended-Target 监督（如 `15 Fixed + 15 Blend + 20 GT`）+ 固定前缀边界条件下的 $L_{\text{temporal}}$**；
-  - **跨块坐标传输与零跳变不变量（R1/R2 共用）**：因显式 53D 关键点定义在各块局部水平系 $\mathcal{F}_{t_n}$（不同于 SONIC 隐空间可直接切片），开启 RTC 时需在 $t_{n+1}$ 用同一锁存水平位姿 $\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}}$ 将队列未执行前缀左乘 $(\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}})^{-1}$ 投影入新锚定系（手部 2D 不变），新块预测出炉后再左乘同一个 $\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}}$ 抬升回公共队列——恒满足 $\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}}(\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}})^{-1} \equiv I$；因此真机无需外部动捕或 SLAM，仅靠板载 **500 Hz 骨盆 IMU + 29-DoF 支撑脚 FK 短窗腿部里程计**（或叠加 ZED 2i VIO）提供 0.3–0.4 s 相对增量 $\Delta(x,y,\psi)$，即便有 0.5–1.5 cm 里程计误差，拼接点依然严格 $C^0/C^1$ 零跳变！
+  - **MVP 验收**。将同一已录制参考按 `50/15` 和 `50/20` 的预测/执行时域转换为 float32 53D 解码，跨块重基准并重新运行 Sparse5，分别检查数学等价与物理任务。只有两种时域都通过的参考进入这个动作数据接口。实际 VLA 预测误差、相机锚定和 RTC 保留单独评估。
+  - **跨块坐标传输与零跳变不变量（R1/R2 共用）**：因显式 53D 关键点定义在各块局部水平系 $\mathcal{F}_{t_n}$（不同于 SONIC 隐空间可直接切片），开启 RTC 时需在 $t_{n+1}$ 用同一锁存水平位姿 $\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}}$ 将队列未执行前缀左乘 $(\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}})^{-1}$ 投影入新锚定系（手部 2D 不变），新块预测出炉后再左乘同一个 $\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}}$ 抬升回公共队列——恒满足 $\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}}(\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}})^{-1} \equiv I$。这个恒等式保证同一段前缀的坐标往返一致。即使使用板载 IMU 与支撑脚 FK 进行短窗里程计，来自不同推理块的真实姿态与速度仍可能不同。训练与部署需共同采用同一 XY 约定，对齐同一时刻的公共平移后再混合，并实测接缝的位置、姿态和速度连续性。坐标往返本身只验证坐标变换。
 
 #### (3) 为什么砍掉 `DiffGR00T`（`arXiv:2611.32665`）世界模型梯度反传？与推理安全盾替代方案
 1. **砍掉 WM 梯度反传的原因**：

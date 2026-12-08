@@ -13,6 +13,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 MANIFEST = REPO / "manifests/humano_l9_module1_validation.json"
+PLAN_A_MODES = ("plan_a", "plan_a_rigid")
 LAYOUT_FIELDS = (
     "start_offset_xy",
     "start_yaw_deg",
@@ -83,6 +84,7 @@ def summarize(case, mode, report):
     return {
         "case": case["case"],
         "mode": mode,
+        "stratum": case.get("stratum"),
         "accepted": report["accepted"],
         "deterministic": report["deterministic"],
         "fk_passed": report["reference_certificate"]["passed"],
@@ -96,6 +98,7 @@ def summarize(case, mode, report):
         "wrist_candidates": [
             (v["method"], v["passed"]) for v in sliding.get("wrist_candidates", [])
         ],
+        "vla_replay": report.get("vla_replay"),
         "report": f"{mode}/{case['case']}/report.json",
     }
 
@@ -173,8 +176,10 @@ def run_case(case, mode, args, env):
             options = ["--mode", mode]
             if mode == "online" and args.record_online:
                 options.append("--record-online")
-            if mode == "plan_a":
+            if mode in PLAN_A_MODES and args.legacy_source is None:
                 options.append("--save-reference")
+                if args.vla_check:
+                    options.append("--vla-check")
                 if args.corrective_dock:
                     options.append("--corrective-dock")
             if args.foot_audit or (
@@ -205,6 +210,45 @@ def run_case(case, mode, args, env):
     return result
 
 
+def summarize_mode(items):
+    sliding_checks, strata, vla_variants = {}, {}, {}
+    vla = {"requested": 0, "evaluated": 0, "passed": 0, "variants": vla_variants}
+    for task in items:
+        for key, passed in task.get("sliding_window_checks", {}).items():
+            count = sliding_checks.setdefault(key, {"evaluated": 0, "passed": 0})
+            count["evaluated"] += 1
+            count["passed"] += int(passed)
+        if task.get("stratum"):
+            count = strata.setdefault(
+                task["stratum"], {"total": 0, "accepted": 0, "vla_passed": 0}
+            )
+            count["total"] += 1
+            count["accepted"] += int(task.get("accepted", False))
+            count["vla_passed"] += int(
+                (task.get("vla_replay") or {}).get("passed", False)
+            )
+        report = task.get("vla_replay")
+        if report is not None:
+            vla["requested"] += 1
+            vla["evaluated"] += int(report["evaluated"])
+            vla["passed"] += int(report["passed"])
+            for key, run in report["variants"].items():
+                count = vla_variants.setdefault(key, {"evaluated": 0, "passed": 0})
+                count["evaluated"] += 1
+                count["passed"] += int(run["passed"])
+    return {
+        "total": len(items),
+        "accepted": sum(task.get("accepted", False) for task in items),
+        "errors": sum("error" in task for task in items),
+        "sliding_window_checks": sliding_checks,
+        "online_baseline_matches": sum(
+            task.get("online_baseline_differences") == [] for task in items
+        ),
+        "strata": strata,
+        "vla_replay": vla,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=MANIFEST)
@@ -214,7 +258,7 @@ def main():
     parser.add_argument(
         "--modes",
         nargs="+",
-        choices=("online", "plan_a", "plan_b"),
+        choices=("online", *PLAN_A_MODES, "plan_b"),
         default=["plan_a", "plan_b"],
     )
     parser.add_argument("--workers", type=int, choices=range(1, 7), default=6)
@@ -241,6 +285,16 @@ def main():
     )
     parser.add_argument("--foot-audit", action="store_true")
     parser.add_argument(
+        "--vla-check",
+        action="store_true",
+        help="Replay Plan A using the VLA chunk handoff and command encoding.",
+    )
+    parser.add_argument(
+        "--legacy-source",
+        type=Path,
+        help="Path to an archived cb27584 src tree for the original online or Plan A evaluator.",
+    )
+    parser.add_argument(
         "--refine-wrist",
         action="store_true",
         help="Test offline Plan B wrist refinements.",
@@ -258,6 +312,18 @@ def main():
     args = parser.parse_args()
     if args.refine_dock and not args.refine_wrist:
         parser.error("--refine-dock requires --refine-wrist")
+    if args.legacy_source:
+        args.legacy_source = args.legacy_source.resolve()
+        if not (
+            args.legacy_source / "partymimic/evokeypoint/l9/collector.py"
+        ).is_file():
+            parser.error("--legacy-source must point to the archived src directory.")
+        if set(args.modes) - {"online", "plan_a"} or (
+            args.vla_check or args.corrective_dock or args.record_online
+        ):
+            parser.error(
+                "The archived collector supports only the original online and Plan A replays."
+            )
 
     try:
         cases = load_cases(args.manifest, args.case)
@@ -290,7 +356,7 @@ def main():
         (args.out / "plan_b_online").mkdir()
 
     env = os.environ.copy()
-    pythonpath = [str(REPO / "src")]
+    pythonpath = [str(args.legacy_source or REPO / "src")]
     if env.get("PYTHONPATH"):
         pythonpath.append(env["PYTHONPATH"])
     env["PYTHONPATH"] = os.pathsep.join(pythonpath)
@@ -311,27 +377,14 @@ def main():
             print(*label, item.get("error", item.get("accepted")), flush=True)
 
     tasks = [results[mode, case["case"]] for case, mode in jobs]
-    totals = {}
-    for mode in modes:
-        items = [task for task in tasks if task["mode"] == mode]
-        checks = {}
-        for task in items:
-            for key, passed in task.get("sliding_window_checks", {}).items():
-                count = checks.setdefault(key, {"evaluated": 0, "passed": 0})
-                count["evaluated"] += 1
-                count["passed"] += int(passed)
-        totals[mode] = {
-            "total": len(items),
-            "accepted": sum(task.get("accepted", False) for task in items),
-            "errors": sum("error" in task for task in items),
-            "sliding_window_checks": checks,
-            "online_baseline_matches": sum(
-                task.get("online_baseline_differences") == [] for task in items
-            ),
-        }
+    totals = {
+        mode: summarize_mode([task for task in tasks if task["mode"] == mode])
+        for mode in modes
+    }
     summary = {
         "wall_time_s": round(time.monotonic() - started, 2),
         "workers": args.workers,
+        "collector_source": str(args.legacy_source or REPO / "src"),
         "totals": totals,
         "tasks": tasks,
     }
