@@ -1,0 +1,316 @@
+"""Run the fixed L-9 rollout panel with up to six simulator subprocesses."""
+
+import argparse
+import gzip
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+MANIFEST = REPO / "manifests/humano_l9_module1_validation.json"
+LAYOUT_FIELDS = (
+    "start_offset_xy",
+    "start_yaw_deg",
+    "table_offset_xy",
+    "table_yaw_deg",
+    "basket_offset_xy",
+    "basket_yaw_deg",
+    "apple_offset_xy",
+)
+
+
+def layout_args(case):
+    args = ["--episode", str(case["episode"])]
+    if "seed" in case:
+        args += ["--seed", str(case["seed"]), "--randomize-scene"]
+    for name in LAYOUT_FIELDS:
+        if name in case:
+            value = case[name]
+            values = value if isinstance(value, list) else [value]
+            args += ["--" + name.replace("_", "-"), *map(str, values)]
+    return args
+
+
+def load_cases(path, selected):
+    cases = json.loads(path.read_text())
+    names = [case["case"] for case in cases]
+    if len(set(names)) != len(names) or any(
+        not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name) for name in names
+    ):
+        raise ValueError("Case names must be unique, safe directory names.")
+    if selected and set(selected) - set(names):
+        raise ValueError(f"Unknown cases: {sorted(set(selected) - set(names))}")
+    return [case for case in cases if not selected or case["case"] in selected]
+
+
+def compare_online(report, output, old_case):
+    old = json.loads((old_case / "report.json").read_text())
+    differences = [
+        key
+        for key, value in old.items()
+        if key not in ("elapsed_s", "accepted") and report.get(key) != value
+    ]
+    source_passed = (
+        report["replay"]["passed"]
+        and report["deterministic"]
+        and report["reference_certificate"]["passed"]
+        and report["interfoot_peak_200hz_N"] <= 1.0
+    )
+    if source_passed != old["accepted"]:
+        differences.append("online_accepted")
+    request = old_case / "foot_frames.csv.gz"
+    if request.is_file():
+        actual = output / request.name
+        if not actual.is_file() or gzip.decompress(
+            actual.read_bytes()
+        ) != gzip.decompress(request.read_bytes()):
+            differences.append(request.name)
+    return differences
+
+
+def summarize(case, mode, report):
+    sliding = report.get("sliding_window") or {}
+    checks = {
+        key: result["passed"]
+        for key, result in sliding.items()
+        if isinstance(result, dict) and "passed" in result
+    }
+    return {
+        "case": case["case"],
+        "mode": mode,
+        "accepted": report["accepted"],
+        "deterministic": report["deterministic"],
+        "fk_passed": report["reference_certificate"]["passed"],
+        "interfoot_peak_200hz_N": report["interfoot_peak_200hz_N"],
+        "failed_task_checks": [
+            key for key, passed in report["replay"]["checks"].items() if not passed
+        ],
+        "sliding_window_checks": checks,
+        "sliding_window_gate": sliding.get("gate_passed"),
+        "report": f"{mode}/{case['case']}/report.json",
+    }
+
+
+def collect(command, logfile, env, timeout):
+    with logfile.open("w") as log:
+        proc = subprocess.run(
+            command,
+            cwd=REPO,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            check=False,
+        )
+    if proc.returncode not in (0, 2):
+        raise RuntimeError(f"collector exit status {proc.returncode}: {logfile}")
+
+
+def run_case(case, mode, args, env):
+    name = case["case"]
+    folder = args.out / mode
+    output = folder / name
+    logfile = folder / (name + ".log")
+    command = [
+        sys.executable,
+        "-m",
+        "partymimic.evokeypoint.l9.collector",
+        "--data-root",
+        str(args.data_root),
+        "--onnx",
+        str(args.onnx),
+    ]
+    setup = [*command, *layout_args(case)]
+    started = time.monotonic()
+    result = {"case": name, "mode": mode}
+    try:
+        source = None
+        if mode == "plan_b":
+            source = (args.archive_root or args.out / "plan_b_online") / name
+            archive = source / "online_reference.npz"
+            if args.archive_root is None:
+                collect(
+                    [
+                        *setup,
+                        "--mode",
+                        "online",
+                        "--record-online",
+                        "--foot-audit",
+                        "--out",
+                        str(source),
+                    ],
+                    source.parent / (name + ".log"),
+                    env,
+                    args.timeout,
+                )
+            collect(
+                [
+                    *command,
+                    "--mode",
+                    mode,
+                    "--archive",
+                    str(archive),
+                    "--save-reference",
+                    "--out",
+                    str(output),
+                ],
+                logfile,
+                env,
+                args.timeout,
+            )
+        else:
+            options = ["--mode", mode]
+            if mode == "plan_a":
+                options.append("--save-reference")
+            if args.foot_audit or (
+                args.online_baseline is not None and mode == "online"
+            ):
+                options.append("--foot-audit")
+            collect(
+                [*setup, *options, "--out", str(output)], logfile, env, args.timeout
+            )
+        report = json.loads((output / "report.json").read_text())
+        result = summarize(case, mode, report)
+        if args.online_baseline is not None and mode in ("online", "plan_b"):
+            source = source or output
+            online_report = json.loads((source / "report.json").read_text())
+            result["online_baseline_differences"] = compare_online(
+                online_report, source, args.online_baseline / name
+            )
+    except (
+        OSError,
+        subprocess.TimeoutExpired,
+        RuntimeError,
+        ValueError,
+        KeyError,
+    ) as error:
+        result["error"] = str(error)
+        result["log"] = str(logfile.relative_to(args.out))
+    result["wall_time_s"] = round(time.monotonic() - started, 2)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, default=MANIFEST)
+    parser.add_argument(
+        "--case", action="append", help="Run one named case; repeat as needed."
+    )
+    parser.add_argument(
+        "--modes",
+        nargs="+",
+        choices=("online", "plan_a", "plan_b"),
+        default=["plan_a", "plan_b"],
+    )
+    parser.add_argument("--workers", type=int, choices=range(1, 7), default=6)
+    parser.add_argument(
+        "--timeout", type=float, default=300, help="Seconds per rollout."
+    )
+    parser.add_argument("--data-root", type=Path, default=REPO / "data/humano_l9")
+    parser.add_argument(
+        "--onnx", type=Path, default=REPO / "results/humano_a3/sparse5.onnx"
+    )
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--online-baseline", type=Path, help="Directory with historical case reports."
+    )
+    parser.add_argument("--foot-audit", action="store_true")
+    parser.add_argument(
+        "--archive-root",
+        type=Path,
+        help="Replay existing per-case online archives instead of recording them for Plan B.",
+    )
+    args = parser.parse_args()
+
+    try:
+        cases = load_cases(args.manifest, args.case)
+    except ValueError as error:
+        parser.error(str(error))
+    if not cases or args.timeout <= 0:
+        parser.error("At least one case and a positive timeout are required.")
+    args.data_root = args.data_root.resolve()
+    args.onnx = args.onnx.resolve()
+    args.out = args.out.resolve()
+    if not args.data_root.is_dir() or not args.onnx.is_file():
+        parser.error("The L-9 data directory and sparse5 ONNX must exist.")
+    if args.online_baseline:
+        args.online_baseline = args.online_baseline.resolve()
+    if args.archive_root:
+        args.archive_root = args.archive_root.resolve()
+        missing = [
+            x["case"]
+            for x in cases
+            if not (args.archive_root / x["case"] / "online_reference.npz").is_file()
+        ]
+        if "plan_b" in args.modes and missing:
+            parser.error(f"Online archives missing for: {', '.join(missing)}")
+    if args.out.exists():
+        parser.error(f"Output already exists: {args.out}")
+    modes = list(dict.fromkeys(args.modes))
+    for mode in modes:
+        (args.out / mode).mkdir(parents=True)
+    if "plan_b" in modes and args.archive_root is None:
+        (args.out / "plan_b_online").mkdir()
+
+    env = os.environ.copy()
+    pythonpath = [str(REPO / "src")]
+    if env.get("PYTHONPATH"):
+        pythonpath.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath)
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    env.setdefault("MUJOCO_GL", "egl")
+
+    jobs = [(case, mode) for case in cases for mode in modes]
+    started = time.monotonic()
+    results = {}
+    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+        futures = [
+            executor.submit(run_case, case, mode, args, env) for case, mode in jobs
+        ]
+        for job in as_completed(futures):
+            item = job.result()
+            label = (item["mode"], item["case"])
+            results[label] = item
+            print(*label, item.get("error", item.get("accepted")), flush=True)
+
+    tasks = [results[mode, case["case"]] for case, mode in jobs]
+    totals = {}
+    for mode in modes:
+        items = [task for task in tasks if task["mode"] == mode]
+        checks = {}
+        for task in items:
+            for key, passed in task.get("sliding_window_checks", {}).items():
+                count = checks.setdefault(key, {"evaluated": 0, "passed": 0})
+                count["evaluated"] += 1
+                count["passed"] += int(passed)
+        totals[mode] = {
+            "total": len(items),
+            "accepted": sum(task.get("accepted", False) for task in items),
+            "errors": sum("error" in task for task in items),
+            "sliding_window_checks": checks,
+            "online_baseline_matches": sum(
+                task.get("online_baseline_differences") == [] for task in items
+            ),
+        }
+    summary = {
+        "wall_time_s": round(time.monotonic() - started, 2),
+        "workers": args.workers,
+        "totals": totals,
+        "tasks": tasks,
+    }
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(totals, indent=2))
+    return int(
+        any(
+            "error" in task or task.get("online_baseline_differences") for task in tasks
+        )
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
