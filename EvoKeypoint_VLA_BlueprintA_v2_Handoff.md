@@ -1,8 +1,9 @@
-# `EvoKeypoint-VLA`（瘦身版蓝图 A v2.1）技术方案与工程交接文档
+# `EvoKeypoint-VLA`（瘦身版蓝图 A v2.3）技术方案与工程交接文档
 
 > **文档用途**：本文件汇总了前期多轮深度调研、源码核查与架构讨论的核心结论，可直接作为独立上下文提供给其他对话窗口或编程智能体（Coding Agent）用于代码原型开发与实验推进。
-> **v2.1 核心增量**：在 v2.0 基础上正式纳入**对象中心原子技能获取流水线（主线 S1：`HUMANO`/`HumanoidMimicGen` 1-Shot 关键帧提纯 + 备用 S2：`T3`/`T4` 几何参数化）**，并将 **FUSE（`OmniReset` 多阶段重置缓存 + `AlphaNIST` SGS 边界采样等）** 收录为第 5 节后续可选演进方向。
-> **目标平台**：Unitree G1（29-DoF 全身 + 双手简化 1-DoF 协同开合）｜**算力预算**：1–2× RTX 4090｜**仿真引擎**：纯 MuJoCo（`mjlab` / MuJoCo 3.3+）｜**底层控制器**：[`Roboparty/PartyMimic`](https://github.com/Roboparty/PartyMimic)（`--interface sparse5`）
+> **v2.3 核心增量**：在 v2.2 基础上正式敲定 **视觉分辨率、时域频率与两阶段 RTC 落地策略**：① 仿真头部相机统一落盘 **`640 × 480`（4:3）**，动作块统一锁定 **`50 步 @ 50 Hz × 53D`**（同时原生对齐 `PartyMimic DeploySparse5` 50 Hz 前瞻与 `λ₀-2B` 50 步预训练，并附 30 Hz 真机相机异步对齐方案）；② **MVP 阶段关闭 RTC、极简起步**：训练显式关闭 Training-Time RTC（`runner` 传 `"rtc": false` / `--no-rtc`，`engine` 传 `--rtc_max_delay 0`），仿真采用**无 RTC 同步串行执行**（每块执行前 15–20 步 + 3–5 帧轻量余弦/SLERP 混合）；③ **二期 / 真机预留平滑升级路径**：明确 **Test-Time VJP RTC（`Ψ₀` 风格，零重训）** 与 **`HuScale` 跨块坐标传输（$T\cdot T^{-1}\equiv I$ 零跳变不变量 + 短窗 IMU/FK 腿部里程计）** 完整契约。
+> **v2.2 既有基础**：① 首选 **`λ₀-2B`（`lambda0-midtrain-100k`）**（次选对照 `GR00T N1.7-3B`）与双路状态注入；② 面向 **2–4× 48 GB RTX 4090 训练 + 本机 RTX 4070 SUPER 12 GB 推理调试** 的两阶段单/多任务训练配方与参数冻结策略；③ **50 Hz 世界系原始数据落盘契约** 与 **50×53D 重力对齐水平锚定系 $\mathcal{F}_{t_n}$ $\leftrightarrow$ `PartyMimic sparse5`（10 帧骨盆偏航系）精确 $\mathrm{SE}(3)$ 转换规范**。
+> **目标平台**：Unitree G1（29-DoF 全身 + 双手简化 1-DoF 协同开合）｜**训练算力**：2–4× RTX 4090 (48 GB)｜**本机推理调试**：RTX 4070 SUPER (12 GB)｜**仿真引擎**：纯 MuJoCo（`mjlab` / MuJoCo 3.3+）｜**底层控制器**：[`Roboparty/PartyMimic`](https://github.com/Roboparty/PartyMimic)（`--interface sparse5`）
 
 ---
 
@@ -10,13 +11,13 @@
 
 在开始任何代码编写前，以下 4 条来自 `Roboparty/PartyMimic` 一手源码核查的硬事实必须严格遵守：
 
-1. **5 点关键点精确接口（核自 `src/partymimic/motion.py`）**
-   - 单帧参考维度：`SPARSE5_FRAME = 9 + 6 + 4 × 9 = 51`，所有量均表达在**当前参考帧 $f$ 的骨盆偏航系 `yaw_mat(root_R[f])`** 下：
+1. **5 点关键点精确接口（核自 `src/partymimic/motion.py` & `tools/export_deploy_onnx.py` `DeploySparse5`）**
+   - 单帧参考维度：`SPARSE5_FRAME = 9 + 6 + 4 × 9 = 51`，底层 `goal` 将未来 10 帧（$f+1 \dots f+10$）均表达在**当前参考帧 $f$ 的骨盆偏航系 `yaw_mat(root_R[f])`** 下：
      - **Pelvis（9D）**：位置 3D + 旋转 6D
-     - **Head / `torso_link`（6D）**：旋转 6D
+     - **Head / `torso_link`（6D）**：旋转 6D（注：`sparse5` 的 `goal` 与 `kp_err` 均不使用 Head 位置）
      - **左腕、右腕、左踝、右踝（4 × 9D = 36D）**：各自位置 3D + 旋转 6D
-   - 控制频率与前瞻窗口：**50 Hz**，输入未来 **10 帧** 参考窗口；策略观测中包含 `SPARSE5_ERR = 27` 的 FK 误差块。
-   - **VLA 联合动作空间（53D）**：`51D sparse5` + `2D 手部 1-DoF 协同开合`（对齐 `LocoMan` / `RoboHome` 的闭链/平行夹爪简化，避免多指灵巧手维度灾难）。
+   - 控制频率与前瞻窗口：**50 Hz**，每步输入当前及未来共 **11 帧**关键点（$f \dots f+10$，算出 510D `goal`），同时策略观测中包含 **27D `SPARSE5_ERR`（`kp_err`）** 与 **6D `rel`（`R_robot^T @ R_ref(f)`）**。
+   - **VLA 联合动作空间（`50 步 @ 50 Hz × 53D`）**：每帧 `51D sparse5` + `2D 手部 1-DoF 协同开合`（对齐 `LocoMan` / `RoboHome` 的闭链/平行夹爪简化），**整个 50 帧块统一表达在预测时刻 $t_n$ 冻结的重力对齐水平锚定系 $\mathcal{F}_{t_n}$ 下**，再经 3 步精确 $\mathrm{SE}(3)$ 转换送入 50 Hz `DeploySparse5`（详见 1.2.2 节）。
 
 2. **开源训练脚本边界与负载机制（2026-12-03 commit `6b71c95` 最新核查）**
    - `train.py` **现已全量开源**：`--interface sparse5`、`--terrain`、`--wrist_payload 2.0`、`--act_lag 1,4`、`--kp_skip`、`--kp_aux`、`--init`、`--dr_torsion`，以及最新开源的 **`--grip`（`src/partymimic/grip.py`）与内置 3D 负载估计器 `pi.est`（`load_est = [F/50N, N/50N, v_rel]`）**。
@@ -34,7 +35,7 @@
 
 ---
 
-## 1. 瘦身版蓝图 A v2.1（`EvoKeypoint-VLA`）完整方法论
+## 1. 瘦身版蓝图 A v2.3（`EvoKeypoint-VLA`）完整方法论
 
 > 在保留顶会级创新辨识度的前提下，剔除高风险低收益模块（如 DiffGR00T WM 梯度反传），划分为 **MVP 核心闭环**、**Phase-2/3 冲顶加分项** 与 **第 5 节后续可选扩展（FUSE 系列）**。
 
@@ -53,24 +54,28 @@
   [二期可选] 感知门控 (HITCH: 不可见自动插 Scan)  ◄── MVP 框架搭建期暂不启用（Bypass），直接进下一步
        │
        ▼
-  Step 5：50 Hz 五次多项式/SLERP 插值 + 约束浮动基 WB-IK (mink / HITCH) ──► FK 导出 51D sparse5 + 2D Hand
+  Step 5：50 Hz 五次多项式/SLERP 插值 + 约束浮动基 WB-IK (mink / HITCH) ──► 世界系 6 关键点参考 + 2D Hand
        │
        ▼
   Step 6：MuJoCo 状态回滚末端补偿 (RoboHome: mj_getState/mj_setState, 1–3 轮)
-       │   ├─► 确定性开环重放校验通过 ──► 干净示范集 D_s + MuJoCo GT 6 点接触标签
+       │   ├─► 确定性开环重放校验通过 ──► 50 Hz 世界系 W 落盘 (cmd.ref_kp_pose_w + obs.meas_pose_w + GT 6点接触标签)
        │   └─► [可选 Phase-2] 回滚失败/成功配对 + 毫米级微扰 ──► AAPT VLM 预训练
        ▼
-[模块 2：执行对齐策略与推理安全盾]  ◄── [阶段 C · 部署控制：纯视觉 VLA -> PartyMimic，S1/关键帧库零在线开销]
-  VLA (冻结 DINOv3 / VLM + IMPEL 6 点参与度先验 + Flow-Matching 53D Delta 动作头)
-    • 训练期：HuScale Previous Chunk Injection + Blended-Target + 一/二阶平滑正则
-    • 推理期：零梯度 Best-of-N 物理安全盾 (冻结 PartyMimic WorldModel + Critic, 1–2 ms)
+[模块 2：执行对齐策略、精确坐标桥接与推理安全盾]  ◄── [阶段 C · 部署控制：纯视觉 VLA -> PartyMimic，S1/WB-IK 零在线开销]
+  VLA (首选 λ₀-2B [lambda0-midtrain-100k] / 次选对照 GR00T N1.7-3B + 双路状态注入 + IMPEL 6 点先验)
+    • 输出契约：50 步 @ 50 Hz × 53D 块统一表达在 t_n 实测水平位姿锚定的重力对齐系 F_{t_n}（保留世界 Z 真值 + 6D 连续旋转）
+    • 训练配方：阶段 A 单任务 --freeze_vlm 快跑 → 阶段 B 5–8 任务联合 (freeze_steps 后 vlm_lr_coef=0.1)
+               MVP 期关闭 RTC (--no-rtc / --rtc_max_delay 0)，仅保留一/二阶时序平滑正则（RTC 留作二期/真机升级）
+    • 推理期：MVP 仿真采用无 RTC 同步串行执行前 15–20 步 + 3–5 帧轻量混合，经 3 步 SE(3) 转换喂入 50 Hz DeploySparse5
+             + 零梯度 Best-of-N 物理安全盾 (冻结 PartyMimic WorldModel + Critic, 1–2 ms)
+             [二期/真机可选：25 行 Ψ₀ Test-Time VJP RTC 或 HuScale 跨块传输 + 短窗腿部里程计]
        │
        ▼
 [模块 3：在线 State-Fork 恢复与闭环后训练]
   部署监测失败 t_f ──► MuJoCo Ring-Buffer State-Fork (原地/微回退)
-                   ──► 查表读取静态 skills/*.json + 实时物体位姿重解 WB-IK 自救 + Jump-Free Delta Handover (C^1)
+                   ──► 查表读取静态 skills/*.json + 实时物体位姿重解 WB-IK 自救 + Jump-Free C^1 边界粘合
                    ──► 纠错集 D_corr + 原始失败集 D_f
-                   ──► Phase 1: Sim-OPD (RAPID)
+                   ──► Phase 1: Sim-OPD (RAPID, 切回 --freeze_vlm, ρ=0.3 防遗忘)
                    ──► Phase 2: AFIL 负向失败排斥头 (DAG-VLA 双流匹配头)
                    ──► Phase 3 (可选): Chunk-Level IQL + AWR (真实 MuJoCo 接触奖励)
                    ──► [后续可选演进见 §5]: FUSE (OmniReset 多阶段重置缓存 + AlphaNIST SGS 边界采样)
@@ -175,7 +180,7 @@
      - 自碰撞与膝部/躯干对桌沿防碰撞距离约束；
      - 质心（CoM）平面投影落入支撑多边形内部；
      - **姿态先验**：优先屈膝深蹲（Squat-over-Stoop）而非大幅前倾弯腰，保持头部相机视角稳定。
-   - **输出转换**：IK 解出 50 Hz 无穿模关节轨迹 $(p_t, R_t, q_t)$ → 经正运动学（FK）转换至帧局部骨盆偏航系，导出 **51D `sparse5` + 2D Hand**。
+   - **输出转换**：IK 解出 50 Hz 无穿模关节轨迹 $(p_t, R_t, q_t)$ → 经正运动学（FK）导出**MuJoCo 世界系 $\mathcal{W}$ 下的 6 关键点参考位姿 `cmd.ref_kp_pose_w` + 2D Hand**，运行时实时切 11 帧窗口交给 `PartyMimic DeploySparse5` 计算 510D `goal` 与 27D `kp_err`。
    - **强烈推荐的底层适配**：拿到合成的 IK 与行走参考轨迹后，用 `PartyMimic --init <base_ckpt>` 在仿真中做 **5–10 分钟轻量微调**（`HITCH` 实证此举可将合成 IK 参考的跟踪成功率从 27.9% 直接拉升至 97.9%）。
 3. **MuJoCo 状态回滚末端补偿（源自 `RoboHome arXiv:2611.37700`）**：
    - 底层 RL 跟踪器跟踪参考手部位置时通常存在 2–5 cm 稳态/动态偏差，直接抓取易碰倒或抓空。
@@ -186,12 +191,26 @@
      4. 若 $\|\Delta p\| > 1.2\text{ cm}$ 或检测到物体倾倒/滑落/非预期碰撞，调用 `mj_setState` 回滚至快照，按反向补偿更新指令目标：
         $$p_{\text{cmd}}^{(k+1)} \leftarrow p_{\text{cmd}}^{(k)} - \alpha\,(p_{\text{actual}}^{(k)} - p^*), \quad \alpha \in [0.6, 0.8]$$
         重新解 IK 并执行（通常 1–3 轮收敛）；
-     5. 整条轨迹完成后，从初始状态做一次**确定性开环重放校验（Deterministic Replay Check）**，确认所有目标谓词满足且无穿模/掉落，将**补偿后的 `sparse5` 指令序列**存为 VLA 训练标签 $\mathcal{D}_s$。
+     5. 整条轨迹完成后，从初始状态做一次**确定性开环重放校验（Deterministic Replay Check）**，确认所有目标谓词满足且无穿模/掉落，将**回滚补偿后的世界系 Commanded Reference** 按下方统一落盘 Schema 写入 $\mathcal{D}_s$。
+4. **原始示范数据落盘契约（50 Hz MuJoCo 世界系 $\mathcal{W}$ Schema — 严禁在原始文件里写死单一锚定系！）**：
+   - 采集落盘时全部保存为 **MuJoCo 世界系 $\mathcal{W}$** 的原始同步时间序列（Parquet + MP4），让 DataLoader 能在任意滑动起点 $t_n$ 零重采即时投影至锚定系 $\mathcal{F}_{t_n}$（并自由消融骨盆锚定 vs. 相机锚定）：
+
+| 字段名 | Shape / Dtype | 坐标系 | 含义与用途（严格区分“实测锚点”与“指令标签”） |
+| :--- | :---: | :---: | :--- |
+| `obs.rgb_ego` | `(T, 480, 640, 3)` uint8 (MP4) | 头部相机 | 50 Hz 第一人称 RGB（**仿真落盘统一 `640 × 480` 4:3**；MuJoCo `fovy=65°–72°`，向下俯仰 `25°–35°`） |
+| `obs.proprio` | `(T, 34)` float32 | 机器人本体 | 29 身体关节角 $q$ + 2 手部实测开合 + 3 投影重力 $g_b$ |
+| **`obs.meas_pelvis_pose_w`** | `(T, 7)` float32 (`xyz+wxyz`) | **MuJoCo 世界系 $\mathcal{W}$** | **机器人实测骨盆位姿**——构建训练锚定系 $\mathcal{F}^{\text{pelvis}}_{t_n}$ 的唯一基准 |
+| **`obs.meas_cam_pose_w`** | `(T, 7)` float32 (`xyz+wxyz`) | **MuJoCo 世界系 $\mathcal{W}$** | **实测头部相机位姿**——切换 `HuScale` 风格相机锚定系 $\mathcal{F}^{\text{cam}}_{t_n}$ 时使用 |
+| `obs.meas_kp_pose_w` | `(T, 6, 7)` float32 | **MuJoCo 世界系 $\mathcal{W}$** | 6 关键点实测 FK 位姿（仅作诊断/消融，**绝不作 VLA 动作标签**，避开 `LocoMan` ScaleBFM 双重滞后掉点坑） |
+| **`cmd.ref_kp_pose_w`** ⭐ | `(T, 6, 7)` float32 (`xyz+wxyz`) | **MuJoCo 世界系 $\mathcal{W}$** | **回滚补偿后实际下发给 `PartyMimic` 的 Commanded Reference 6 关键点世界位姿**（顺序：`pelvis, head, l_wrist, r_wrist, l_ankle, r_ankle`） |
+| **`cmd.hand_action`** ⭐ | `(T, 2)` float32 (`[0,1]^2`) | 标量指令 | 下发给左右手 1-DoF 夹爪的目标开合度 |
+| `label.impel_engagement` | `(T, 6)` float32 (`[0,1]^6`) | 无坐标 | MuJoCo GT 自动打标的 6 通道参与度与接触标签 |
+   - *（相机分辨率与跨底座预处理契约：① 阶段 1 `T1`–`T5` 仿真统一渲染落盘 **`640 × 480`（4:3）**，对齐 `λ₀` 真机导出 / `HumanoidMimicGen` / G1 D435i，兼顾垂直视野看清 `T3` 脚踏与 `T4` 跨障横杆；② 喂给 `λ₀-2B`（`Qwen3.5-2B` 空间网格 `patch 16 × merge 2 = 32`）时，`640 × 480` 恰好被 32 整除、零重采样直出 **300 visual tokens**（若阶段 B 多任务 4090 想降显存/提速，可在训练与推理**两端同时**限 `image_max_pixels=196608` 等比缩为 **`512 × 384` = 192 tokens**，与官方 `448×448` 196 tokens 预算等价且无拉伸畸变）；喂给 `GR00T N1.7` 自动按最短边 256 缩为 `341 × 256`；③ 阶段 2 切入 `HUMANO` 官方评测时沿用其原生 `640 × 360`（经 `Qwen3.5` 32 倍对齐为 `640 × 352` = 220 tokens），严禁训练与部署采用不同长宽比；④ 未来迁移至 30 Hz 真机相机时，遵循 `λ₀`/`ζ₀` 范式保持 50 Hz 动作主时钟并按最近帧异步匹配 RGB，可在 DataLoader 中对图像索引叠加 0–2 帧（0–40 ms）随机延迟抖动增广。）*
 
 #### (3) `IMPEL`（`arXiv:2611.37025`）6 点参与度先验（MVP 核心必做）
 - **扩展 6 通道**：在原论文 5 通道（`Torso, Arms, Wrists, Hands, Base`）基础上新增第 6 通道 **`Feet/Ankles`**，精准对应 `sparse5` 的双脚踝自由度（用于踩踏板、跨障碍、重心切换）。
 - **零人工自动标注**：在 MuJoCo 采集阶段直接依据各部位 GT 接触力（如足底法向力、手掌接触力）与运动速率阈值自动生成每帧 6D 二值/连续参与度标签 $e_t \in [0,1]^6$。
-- **网络注入**：VLA 主干外挂 6 层轻量 Transformer 预测未来窗口的参与度隐特征 $H_t^{\text{eng}}$，经**零初始化（Zero-Init）交叉注意力**注入 Flow-Matching 动作头，联合损失：
+- **网络注入**：外挂轻量 Transformer 预测未来窗口参与度隐特征 $H_t^{\text{eng}}$（在 `λ₀` 中可缩宽至 `d=768` 对齐动作专家，经其原生 `auxiliary_features` 零初始化门控通道或每 4 层交叉注意力注入），联合损失：
   $$\mathcal{L}_{\text{VLA}} = \mathcal{L}_{\text{FM}} + 0.1\,\mathcal{L}_{\text{eng}}$$
   （原论文在 Unitree G1 真机上实证带来 **+14.4%** 成功率提升）。
 
@@ -204,24 +223,72 @@
 
 ---
 
-### 1.2 模块 2：重构后的执行对齐与物理安全过滤
+### 1.2 模块 2：VLA 基座选型、训练/冻结配方、精确坐标桥接与物理安全过滤
 
-#### 为什么砍掉 `DiffGR00T`（`arXiv:2611.32665`）世界模型梯度反传？
-1. **物理盲区致命**：`PartyMimic`（及同类本体世界模型）**完全不含物体状态与接触动力学**，在抓取、搬箱、拉抽屉任务中反传梯度会盲目牺牲手部接触精度去换取空载平衡。
-2. **模型偏差与梯度投机**：实测本体世界模型 32 步推演收益相关性仅约 0.689，直接通过梯度反传优化 VLA 极易发生 `ObjMimic (arXiv:2611.39343)` 指出的“接触梯度投机（Gradient Exploitation）”。
-3. **显存与训练稳定性代价极高**，且并非必要——`HuScale` 不使用任何 WM 梯度反传，仅靠干净参考与时序正则即实现仿真 78.1%、真机 Unitree G1 8/10 成功率。
+#### (1) VLA 基座选型、状态注入与两阶段冻结/训练配方（面向 2–4× 48 GB 4090 + 4070 SUPER 12 GB）
 
-#### 瘦身版 v2.1 替代方案（轻量、稳定、零反传风险）
-1. **训练期平滑对齐**：
-   - 采用 `HuScale` 的 **上一动作块注入（Previous Chunk Injection）** + **边界混合目标（Blended-Target）** + 动作块一阶/二阶时间导数正则项，保证 50 Hz 下发序列无高频抖动；
-   - 可选叠加 `ALV (arXiv:2611.37854)` 的动作流形预训练。
-2. **推理期零梯度 Best-of-$N$ 物理安全盾（Zero-Gradient Physical Safety Shield）**：
-   - 推理时利用 Flow-Matching 策略并行采样 $N = 4\text{–}8$ 条候选 53D 动作块；
-   - 将候选块送入**冻结的 `PartyMimic WorldModel + Critic`**，在 GPU 上做单次批量前向想象推演 16–32 步（实测仅需 **1–2 ms**）；
-   - 按组合打分择优执行：
+- **主干选型结论（经 `λ₀`/`GR00T N1.7`/`Ψ₀`/`π₀.₅`/`IMPEL`/`ζ₀`/`LocoMan` 源码与论文全景核查）**：
+  1. **首选主干：`λ₀-2B`（[`LambdaHumanoid/openlambda`](https://github.com/LambdaHumanoid/openlambda)，Apache-2.0，无商业门控）**
+     - **结构与显存优势**：`Qwen3.5-2B`（~2.0B）+ 24 层 `LayerwiseActionExpert`（`d=768`，仅 **~170M**）$\approx$ **2.2B**；BF16 推理实测仅占 **~5.0 GB**（本机 **RTX 4070 SUPER 12 GB** 可与纯 MuJoCo + `PartyMimic` + 安全盾轻松共存，剩 5–6 GB 裕量）；
+     - **与蓝图天然契合**：自带 500h `HumanVerse` G1 全身预训练、原生 `HeterogeneousActionSpace.extend_specs()`（~15 行代码即可无损新增 `id=6`: `robot_partymimic_sparse5` 53D 契约）、原生 `num_actions=50 @ 50 Hz` 动作时域、原生 `action_expert_noise_samples=4`（1 次 VLM 前向训 4 份噪声）、原生 `HumanoEpisodeHandler`、以及 2026-12-03 新增的 `--freeze_vlm`（commit `091cee9`）；原生 RTC `action_prefix` 在 MVP 期显式关闭，留作二期按需开启；
+     - **⚠️ 起点权重与 RTC 默认值铁律**：① 必须从通用 Stage II 底座 **`lambda-humanoid/lambda0-midtrain-100k`** 初始化，**严禁**从已过拟合至 HUMANO/SONIC 78D 的 `lambda0-humano-checkpoints` 开始微调；② 注意 `openlambda` 的 `runner.py`（`lambda0 train`）默认 `rtc=True`（即 `rtc_max_delay=8`），**MVP 阶段务必在配置中显式设 `"rtc": false` / CLI 传 `--no-rtc`（直调 `engine.py` 传 `--rtc_max_delay 0`）**，先跑纯净无前缀流匹配微调！
+     - **状态注入改造（双路注入）**：核查 `openlambda` 源码，官方 ckpt 默认 `state_conditioning_mode="discrete_vlm"`（效仿 `π₀.₅` 将状态离散为 256 档数字拼入 VLM 文本，并将动作专家连续 `encoded_proprio` 置零）。对新增的 `id=6` 动作头，建议保留 VLM 文本离散状态（沿用 G1 原生关节+重力布局以兼容预训练），**同时移除 `modeling_lambda0.py` 中的连续状态清零分支**，让连续浮点状态同步送入可训练的 `action_encoders["6"]`，彻底消除冻结 VLM 时的状态量化瓶颈。
+  2. **次选底座对照（论文底座无关消融）：`GR00T N1.7-3B`（[`NVIDIA/Isaac-GR00T`](https://github.com/NVIDIA/Isaac-GR00T)）**
+     - 在 `IMPEL`、`ζ₀`、`LocoMan`、`HuScale` 中人形表现一致大幅领先 `π₀.₅`（+15–20 pp），本体状态原生走 `action_head` 连续 `CategorySpecificMLP`（不拼 VLM 文本）；
+     - **显存避坑**：推理务必显式全模型转纯 BF16（`model.to(device, dtype=torch.bfloat16)`，单相机约 **6.4–7.5 GB**，4070 SUPER 可跑；切忌学 `ζ₀` 默认把 1.5B DiT 留成 FP32 + 3 路 640×480 导致飙至 **12.07 GiB** OOM）；若用 `GR00T N1.7` 训练，务必冻结 VLM 并借鉴 `ζ₀` 做 VLM 视觉特征缓存（`feature_cache`）提速 3–5×。
+
+- **单任务 vs. 多任务联合 & 参数冻结两阶段配方（规避 `Ψ₀.₁` 100h / `LocoMan` 121 任务 32×A100 算力陷阱）**：
+
+| 阶段 | 训练方式与数据量 | 参数冻结与 RTC 策略（对应 `openlambda` 4 参数组） | GPU 与超参配方（48 GB 4090） | 显存 & 耗时（估） |
+| :--- | :--- | :--- | :--- | :---: |
+| **阶段 A：原型验证 & 模块消融**（Week 1–4） | **单任务独立微调**（对齐 `IMPEL`/`CHAMP`/`WB-WAM`）：`T1`–`T5` 各 **150–200 条** | **❄️ `--freeze_vlm`**（冻 2B VLM）+ **`--no-rtc`（`--rtc_max_delay 0`）** + 冻旧头 `id=0..5`（`--trainable_action_space_ids 6`）；<br>**🔥 全训** `action_expert` (170M) + `conditioning` + 新 `action_heads["6"]` + `IMPEL` | **1× 4090 / 任务**（4 卡并行跑 4 任务）；`micro_bs=8–16` × `noise_samples=4`，`lr=1e-4`，20k–30k 步 | **~14–22 GB / 卡**<br>**~2–4 小时 / 任务** |
+| **阶段 B：论文主实验冲顶**（Week 5+） | **5–8 任务轻量多任务联合**（对齐 `ζ₀` HumanoidArena 7 任务 700 条甜点）：`T1`–`T5` 或 `HUMANO` 精选 6–8 任务，共 **750–1,600 条** | **🟡 先冻后微解冻 VLM**（对齐官方 SIMPLE 90% `released_midtrain100k.train.json`）：**`--no-rtc`（`--rtc_max_delay 0`）**；前 `freeze_steps=2000–3000` 步冻 VLM 热身新头，之后放开 VLM 设 **`vlm_lr_coef=0.1` (`1e-5`)**（或仅开 VLM LoRA `r=16`）对齐 MuJoCo 渲染域；其余同上 | **4× 4090 DDP**；`gradient_checkpointing=true`，`bf16`，`micro_bs=4 × 4卡 × accum=2`（有效 `bs=32`，×4 噪声=128），40k–50k 步 | **~30–40 GB / 卡**<br>**~8–14 小时** |
+| **阶段 C：模块 3 闭环后训练**（`Sim-OPD + AFIL`） | 与阶段 A/B 对齐，每任务 50–100 条自救/失败段，混入 **$\rho=0.3$ 原始示范** | **❄️ 切回 `--freeze_vlm`**（防少量在线样本洗坏 VLM 泛化）+ **`--no-rtc`**，仅增量微调 `action_expert` + `action_heads["6"]` + `IMPEL` + `AFIL` 负向头 | **1–2× 4090**；`lr=3e-5`，5k–10k 步 / 轮（迭代 2–3 轮） | **~16–24 GB / 卡**<br>**~1–2 小时 / 轮** |
+
+> **顶会实验避坑预警**：`LocoMan` Table 6 实证即使 121 任务 + 32× A100 联合微调，端到端 VLA 的未见组合泛化仍 $\le 5\%$。因此切勿指望 5–8 任务联合 SFT 自动涌现未见长时程组合，我们的核心壁垒应牢牢锚定在 **模块 1 原子技能组合生成 + 模块 2 显式 53D 关键点/IMPEL 对齐 + 模块 3 `State-Fork + Sim-OPD + AFIL` 闭环进化**。
+
+#### (2) `50 步 @ 50 Hz × 53D` VLA 输出契约 $\leftrightarrow$ `PartyMimic sparse5`（10 帧骨盆偏航系）精确 $\mathrm{SE}(3)$ 转换与两阶段部署规范
+
+- **为什么坚持 `50 步 @ 50 Hz`（而不是 30 Hz）？**
+  1. **原生对齐 `PartyMimic DeploySparse5`**：底层控制器运行于 50 Hz 且每步需未来 10 帧滑窗，50 Hz 输出可零重采样直喂，避免 30→50 Hz 插值引入相位滞后；
+  2. **原生对齐 `λ₀-2B`（`lambda0-midtrain-100k`）预训练先验**：`λ₀` 的 Stage II/III 全量训练均采用 `50 步 @ 50 Hz = 1.0 s`（与 `IMPEL`/`LocoMan`/`HuScale`/`HUMANO`/`ζ₀` 真机一致）；
+  3. **兼容未来真机 30 Hz 相机**：对齐 `λ₀` 与 `ζ₀` 真机工程实践，真机以 **50 Hz 动作/本体为主时钟**，异步抓取时间戳最近的 30 Hz RGB 帧（容差 $\le 60\text{–}80\text{ ms}$）；准备 Sim-to-Real 时只需在仿真 DataLoader 中可选加入 1–2 帧（20–40 ms）随机视觉延迟抖动增广即可无缝弥合。
+- **为什么不能让 VLA 直接输出逐帧骨盆系 510D 或帧间差分？**
+  - 逐帧独立骨盆系丢失帧间骨盆水平位移/偏航演化，无法在两次 VLA 推理间隙（15–20 个 50 Hz 步）内滚动切出每步 $f$ 所需的未来 10 帧窗口；而帧间增量积分 50 步会产生二次误差漂移导致双脚悬空/穿地。
+- **统一重力对齐水平锚定系 $\mathcal{F}_{t_n}$（整合 `HuScale §3.2` + `LocoMan §5.3`）**：
+  - 在每次 VLA 预测时刻 $t_n$（每 $T_{\text{exec}} = 15\text{–}20$ 步 = 0.3–0.4 s 重规划一次），用 **$t_n$ 时刻机器人实测水平位姿**（默认取实测骨盆 `meas_pelvis_pose_w[t_n]`；若任务含大角度扭腰 $\pm 30^\circ\text{–}45^\circ$ 可切换实测相机 `meas_cam_pose_w[t_n]`）构建冻结锚定系：
+    $$T^{\mathcal{W}}_{\mathcal{F}_{t_n}} = \begin{bmatrix} R_z(\psi_n) & \mathbf{o}_n \\ \mathbf{0}^\top & 1 \end{bmatrix}, \qquad \mathbf{o}_n = \begin{bmatrix} p^{\mathcal{W}}_{\text{meas}, x}(t_n) \\ p^{\mathcal{W}}_{\text{meas}, y}(t_n) \\ 0 \end{bmatrix}, \qquad R_z(\psi_n) = \operatorname{yaw\_mat}\!\big(R^{\mathcal{W}}_{\text{meas}}(t_n)\big)$$
+  - **关键性质**：水平 $(x, y)$ 与偏航 $\psi$ 相对 $t_n$ 归零（天然 $\mathrm{SE}(2)$ 增量/平移偏航不变性），**同时严格保留世界系真实离地高度 $Z$ 与竖直重力方向**（杜绝脚踝钻地或悬空漂移！）。
+- **训练目标构造（DataLoader 即时投影，严格用 Commanded Reference 作监督）**：
+  - 读取落盘的 `cmd.ref_kp_pose_w[t_n : t_n+50]`，投影至 $\mathcal{F}_{t_n}$：
+    $$\mathbf{p}^{\mathcal{F}}_{j, k} = R_z(\psi_n)^\top\!\big(\mathbf{p}^{\mathcal{W}, \text{cmd}}_{t_n+j, k} - \mathbf{o}_n\big), \qquad R^{\mathcal{F}}_{j, k} = R_z(\psi_n)^\top R^{\mathcal{W}, \text{cmd}}_{t_n+j, k}$$
+  - 旋转转为连续 **6D 表示**（`mat_to_6d`，彻底避免 `HuScale` 四元数 $q \equiv -q$ 符号跳变），丢弃未使用的 Head 位置，按 `pelvis(3+6) + head(6) + [lw,rw,la,ra](4×9) + hand(2)` 打包为 **$\mathbf{A}_{t_n} \in \mathbb{R}^{50 \times 53}$**。
+  - **严格区分 `HuScale` vs. `LocoMan` 教训**：`LocoMan` §5.3 用实测轨迹（Executed FK）监督 5 点 `ScaleBFM` 导致跨障从 80% 崩至 0%；我们必须对齐 `HuScale`，始终以**实测位姿建锚定系 $\mathcal{F}_{t_n}$ + 回滚补偿后的 Commanded Reference 作监督标签**，保证视觉对齐且无双重跟踪滞后！
+- **时域安全约束**：
+  - **MVP 同步无 RTC 模式**：$H_{\text{VLA}} = 50 \ge T_{\text{exec}}\,(15\text{–}20) + K_{\text{PartyMimic}}\,(10) = 25\text{–}30$（余量 20–25 帧 = 0.40–0.50 s）；
+  - **二期异步 RTC 模式**：$H_{\text{VLA}} = 50 \ge d_{\text{RTC}}\,(5\text{–}8) + T_{\text{exec}}\,(15\text{–}20) + K_{\text{PartyMimic}}\,(10) = 30\text{–}38$（留 12–20 帧抗抖动余量）。
+- **MVP 阶段仿真部署：无 RTC 同步串行 3 步 $\mathrm{SE}(3)$ 转换（100% 匹配 `PartyMimic DeploySparse5` 源码，对齐 `λ₀` SIMPLE / `IMPEL` / `LocoMan` / `HUMANO` 仿真主流做法）**：
+  1. **Step ① 解码正交化**：每次重规划取当前观测同步推理（不传任何 `action_prefix`），对 $\hat{\mathbf{A}}_n \in \mathbb{R}^{50 \times 53}$ 中所有 6D 旋转做 Gram-Schmidt 正交化恢复合法 $\hat{R}^{\mathcal{F}}_{j, k} \in SO(3)$，拆出 2D 手部目标 $\hat{\mathbf{h}}_j \in [0, 1]^2$；
+  2. **Step ② 抬升至公共系 $\mathcal{W}$ + 轻量跨块平滑**：左乘当前锚定位姿 $T^{\mathcal{W}}_{\mathcal{F}_{t_n}}$ 得 $\hat{\mathbf{p}}^{\mathcal{W}}_{j,k} = R_z(\psi_n)\hat{\mathbf{p}}^{\mathcal{F}}_{j,k} + \mathbf{o}_n$、$\hat{R}^{\mathcal{W}}_{j,k} = R_z(\psi_n)\hat{R}^{\mathcal{F}}_{j,k}$；仅在公共队列头部前 3–5 帧（60–100 ms）与上一块尾部残留做轻度余弦/SLERP 混合，**执行前 $T_{\text{exec}} = 15\text{–}20$ 步（0.3–0.4 s）后丢弃剩余步骤并触发下一次同步推理**（仿真暂停物理等待推理，零物理停顿间隙，最利于隔离并验证模块 1–3 核心增益）；
+  3. **Step ③ 50 Hz 滑窗切片喂入 `PartyMimic`**：每 20 ms 步进当前帧索引 $j$，切出连续 11 帧窗口 $[j, j+1, \dots, j+10]$，算出 $H_j = \operatorname{yaw\_mat}(\hat{R}^{\mathcal{W}}_{j, \text{pelvis}})$：
+     - **510D `goal`**（$m = 1 \dots 10$）：$\mathbf{p}^{\text{goal}}_{j,m,k} = H_j^\top(\hat{\mathbf{p}}^{\mathcal{W}}_{j+m,k} - \hat{\mathbf{p}}^{\mathcal{W}}_{j,\text{pelvis}})$，$R^{\text{goal}}_{j,m,k} = H_j^\top \hat{R}^{\mathcal{W}}_{j+m,k}$；
+     - **27D `kp_err`**：机器人当前实测 FK（自身骨盆偏航系）与参考第 $j$ 帧（$H_j^\top$ 偏航系）4 肢位姿与头部旋转误差；
+     - **6D `rel`**：$\operatorname{mat\_to\_6d}\big(R_{\text{robot}}(\text{now})^\top \hat{R}^{\mathcal{W}}_{j, \text{pelvis}}\big)$。
+- **【二期 / 真机可选升级】异步 RTC 与显式关键点跨块坐标传输契约（留待 MVP 闭环跑通后接入）**：
+  - **路线 R1（首选，零重训）：`Ψ₀` 风格 Test-Time RTC（VJP 伪逆引导）**：直接复用 MVP 期 `--no-rtc`（`--rtc_max_delay 0`）训出的无前缀权重，推理期在 10 步 Euler 去噪循环中仅增约 25 行 `torch.autograd.grad` 软掩码引导（核自 `Psi0/src/psi/models/psi0.py` L2181–2336），既消除真机 80–120 ms 推理停顿，又可避免 `Ψ₀` 实证指出的“朴素 GT Training-Time RTC 在失败恢复期盲目续写旧轨迹”缺陷；
+  - **路线 R2（备选消融）：`HuScale §3.2` 风格 Training-Time RTC**：若开启训练期前缀条件，**切勿只用朴素 GT 前缀**，需配套实现 `HuScale` 的 **Previous Chunk Injection + Blended-Target 监督（如 `15 Fixed + 15 Blend + 20 GT`）+ 固定前缀边界条件下的 $L_{\text{temporal}}$**；
+  - **跨块坐标传输与零跳变不变量（R1/R2 共用）**：因显式 53D 关键点定义在各块局部水平系 $\mathcal{F}_{t_n}$（不同于 SONIC 隐空间可直接切片），开启 RTC 时需在 $t_{n+1}$ 用同一锁存水平位姿 $\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}}$ 将队列未执行前缀左乘 $(\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}})^{-1}$ 投影入新锚定系（手部 2D 不变），新块预测出炉后再左乘同一个 $\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}}$ 抬升回公共队列——恒满足 $\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}}(\widetilde{T}^{\mathcal{W}}_{\mathcal{F}_{t_{n+1}}})^{-1} \equiv I$；因此真机无需外部动捕或 SLAM，仅靠板载 **500 Hz 骨盆 IMU + 29-DoF 支撑脚 FK 短窗腿部里程计**（或叠加 ZED 2i VIO）提供 0.3–0.4 s 相对增量 $\Delta(x,y,\psi)$，即便有 0.5–1.5 cm 里程计误差，拼接点依然严格 $C^0/C^1$ 零跳变！
+
+#### (3) 为什么砍掉 `DiffGR00T`（`arXiv:2611.32665`）世界模型梯度反传？与推理安全盾替代方案
+1. **砍掉 WM 梯度反传的原因**：
+   - **物理盲区致命**：`PartyMimic`（及同类本体世界模型）**完全不含物体状态与接触动力学**，在抓取、搬箱、拉抽屉任务中反传梯度会盲目牺牲手部接触精度去换取空载平衡；
+   - **模型偏差与梯度投机**：实测本体世界模型 32 步推演收益相关性仅约 0.689，直接通过梯度反传优化 VLA 极易发生 `ObjMimic (arXiv:2611.39343)` 指出的“接触梯度投机（Gradient Exploitation）”；
+   - **性价比低**：`HuScale` 不使用任何 WM 梯度反传，仅靠干净参考与时序正则即实现仿真 78.1%、真机 Unitree G1 8/10 成功率。
+2. **训练期平滑对齐 + 推理期零梯度 Best-of-$N$ 物理安全盾**：
+   - **训练期（MVP）**：关闭 RTC（`--no-rtc` / `--rtc_max_delay 0`）保持流匹配训练纯净高效，仅保留动作块一/二阶时间导数正则项保证 50 Hz 下发序列无高频抖动（RTC 留作二期/真机按需叠加）；
+   - **推理期安全盾（1–2 ms）**：并行采样 $N = 4\text{–}8$ 条候选 53D 动作块，经上述 3 步转换为 `sparse5` 窗口后送入**冻结的 `PartyMimic WorldModel + Critic`** 做批量前向想象推演 16–32 步，按组合打分择优执行：
      $$J(\mathbf{a}^{(i)}) = V_{\text{critic}}(\hat{s}_{t+H}^{(i)}) - \lambda_1 \bar{e}_{\text{track}}^{(i)} - \lambda_2 \bar{\tau}_{\text{knee/ankle}}^{(i)}$$
-   - **优势**：零梯度反传、不破坏预训练 VLM 权重、彻底免疫世界模型梯度投机，同时精准拦截会导致双足摔倒或膝关节过载的危险动作块。
-3. **真正的“本体 + 物体”执行对齐**由模块 3 的真实 MuJoCo 仿真闭环 Chunk-IQL 无偏完成。
+     零梯度反传、不破坏预训练 VLM 权重，精准拦截会导致双足摔倒或膝/踝过载的危险动作块；真正的“本体 + 物体”执行对齐由模块 3 的真实 MuJoCo 闭环后训练无偏完成。
 
 ---
 
@@ -233,12 +300,12 @@
   - 当失败监测器（箱子滑脱/倾倒、抓取空抓、躯干倾斜角超限、超时停滞）在时刻 $t_f$ 触发时：
     - 优先尝试**原地分叉（$t_{\text{fork}} = t_f$）**或**微回退（$t_{\text{fork}} = t_f - \Delta t$，恢复至滑脱前 0.2–0.5 s）**；
     - 唤起**读取实时偏移后物体位姿的在线 WB-IK 规划器**（而非盲目重播旧轨迹！），动态规划自救轨迹完成剩余子阶段；
-    - 将成功自救片段写入纠错数据集 $\mathcal{D}_{\text{corr}}$，并将触发失败前的原始错误片段写入负样本集 $\mathcal{D}_f$。
-- **Jump-Free Delta Handover（源自 `RAPID arXiv:2611.41658` Eqs. 4 & 10）**：
-  - 双足机器人在 VLA 与在线规划器切换瞬间，绝对参考跳变会立刻诱发跟踪器失稳。
+    - 将成功自救片段（同为 50 Hz 世界系 `cmd.ref_kp_pose_w` Schema）写入纠错数据集 $\mathcal{D}_{\text{corr}}$，并将触发失败前的原始错误片段写入负样本集 $\mathcal{D}_f$。
+- **Jump-Free $C^1$ Handover（对齐 `RAPID arXiv:2611.41658` Eqs. 4 & 10 与 1.2.2 节锚定系）**：
+  - 双足机器人在 VLA 与在线规划器切换瞬间，参考轨迹跳变会立刻诱发 `PartyMimic` 跟踪器失稳。
   - **实现方法**：
-    1. 动作块统一采用**相对块首执行参考的增量表征**：$\mathbf{a}_{t+k} = \mathbf{u}_{t+k} \ominus \mathbf{u}_{t-1}$（旋转用群差/局部相对旋转）；
-    2. 接管点 $t_{\text{takeover}}$ 与交还点 $t_{\text{release}}$ 强制执行 $C^1$ 边界连续匹配（位置 $\mathbf{u}$ 与一阶差分速度 $\dot{\mathbf{u}}$ 在 0.1–0.2 s 过渡窗内三次埃尔米特/余弦混合）。
+    1. VLA 块与 WB-IK 自救段均统一输出至 50 Hz 公共世界系参考队列（VLA 自身已在 $\mathcal{F}_{t_n}$ 具备水平 $\mathrm{SE}(2)$ 相对不变性与世界 $Z$ 锚定）；
+    2. 接管点 $t_{\text{takeover}}$ 与交还点 $t_{\text{release}}$ 在公共参考队列上强制执行 $C^1$ 边界连续匹配（位置 $\mathbf{p}$ 与一阶差分速度 $\dot{\mathbf{p}}$ 采用三次埃尔米特/余弦混合，旋转采用 $\mathrm{SO}(3)$ SLERP 过渡，窗宽 0.1–0.2 s）。
 
 #### (2) 三阶段阶梯式闭环后训练栈
 - **Phase 1（核心必做）— Sim-OPD 在线策略蒸馏（`RAPID` Eqs. 7–9）**：
@@ -291,34 +358,36 @@
 
 ### 2.3 关键视觉/动作工程共识与建议仓库结构
 
-- **视觉编码与动作表征（参考 `FetchMan arXiv:2608.17027` 实证）**：
-  - 使用**冻结的 `DINOv3`**（或强空间几何 VLM 主干）+ **Delta 动作表征**（`FetchMan` 在真机 G1 上实证零样本成功率 73.3%，而换用 SigLIP 或绝对动作直接跌至 0%）。
+- **视觉编码与动作表征共识**：
+  - 主线采用 **`λ₀-2B`（`lambda0-midtrain-100k`，`Qwen3.5-2B` + 170M 逐层动作专家）** + **重力对齐水平锚定系 $\mathcal{F}_{t_n}$ 下的 50×53D 连续 6D 关键点表征**（水平 XY/Yaw 相对 $t_n$ 归零、严格保留世界 $Z$ 高度真值，兼得 `FetchMan` 相对平移不变性与 `HuScale`/`LocoMan` 脚底触地防漂移优势）；次选底座对照为纯 BF16 推理的 `GR00T N1.7-3B`。
+  - 本机 **RTX 4070 SUPER（12 GB）本地推理调试红线**：仿真头部相机统一渲染 **`640 × 480`（4:3）**，跑 `λ₀-2B` BF16（~5 GB；原图直进 300 tokens，或与训练一致缩至 `512 × 384` 192 tokens）+ 纯 MuJoCo + `PartyMimic`（~1 GB）完全充裕；若调试 `GR00T N1.7-3B`，务必强制 `model.to(device, dtype=torch.bfloat16)` + 单路 `640 × 480` 输入（其官方 Processor 自动按最短边 256 缩为 `341 × 256`）+ 纯 MuJoCo（**严禁**同时启动 Isaac Sim 渲染）。
 - **建议原型代码目录 (`evokeypoint_vla/`)**：
   ```text
   evokeypoint_vla/
   ├── controllers/
-  │   ├── partymimic_sparse5_wbc.py   # PartyMimic sparse5 推理封装 + 51D 坐标转换
+  │   ├── partymimic_sparse5_wbc.py   # PartyMimic sparse5 推理封装 + 50×53D -> DeploySparse5 3步 SE(3) 桥接
   │   └── humano_wbc_adapter.py       # [阶段 2] 接入 HUMANO WholeBodyController
   ├── skills/                           # [离线产出] S1/S2 提纯与解析生成的静态稀疏关键帧 JSON 库
   ├── planner/
   │   ├── wb_ik_mink.py               # 50 Hz 约束浮动基全身 IK (mink / HITCH)
   │   ├── footstep_walk_gen.py        # W1 行走原语 (落脚点 + 摆线抬脚 + 骨盆侧移 + T4 跨栏)
-  │   ├── motionbricks_walk_gen.py    # [可选 W2] NVlabs/motionbricks -> FK sparse5
+  │   ├── motionbricks_walk_gen.py    # [可选 W2] NVlabs/motionbricks -> FK 世界系关键点
   │   ├── perception_gate.py          # [MVP 搭建期暂不启用，二期接入] HITCH 视野可见性检测 + 自动插 Scan
   │   └── atomic_skills.py            # 统一 HuScale 稀疏关键帧协议 + S2 几何参数化 (T3/T4/铰接弧)
   ├── data_engine/
   │   ├── hum_to_obj_skill.py         # [离线一次性] 主线 S1 Step 1–3: FK切段 + 锚定局部系 + 事件锚点 & SE(3) RDP
-  │   ├── rollback_collector.py       # [仿真批量] S1 Step 4–6: 扰动增广 + 50 Hz WB-IK + mj_getState/setState 补偿
+  │   ├── rollback_collector.py       # [仿真批量] S1 Step 4–6: 扰动增广 + WB-IK + mj_getState/setState 补偿 -> 50Hz世界系落盘
+  │   ├── anchor_chunk_dataset.py     # DataLoader: 实测位姿建 F_{t_n} + 投影 cmd.ref_kp_pose_w -> 50×53D (MVP 无 RTC; 预留视觉延迟增广与二期 RTC 钩子)
   │   ├── engagement_labeler.py       # IMPEL 6 点接触/运动 GT 自动打标器
   │   └── aapt_nearmiss_gen.py        # [Phase-2] 毫米级近失误接触评估数据构造
   ├── envs/
   │   └── mjlab_golden_tasks.py       # T1–T5 黄金原型任务环境 (MuJoCo-Warp / MuJoCo)
   ├── policy/
-  │   ├── vla_flow_matching.py        # DINOv3/VLM + IMPEL 6 点注入 + DAG-VLA 双流匹配头 (AFIL)
+  │   ├── lambda0_sparse5_vla.py      # λ₀-2B (id=6 53D扩展 + 双路状态注入 + --no-rtc + IMPEL 6点 + AFIL 负向头; 二期预留 Test-Time VJP RTC)
   │   └── wm_safety_shield.py         # 冻结 PartyMimic WorldModel + Critic Best-of-N 过滤器
   └── post_train/
-      ├── state_fork_runner.py        # Ring-Buffer State-Fork + Jump-Free Delta Handover
-      ├── sim_opd_trainer.py          # Phase 1: Sim-OPD + Phase 2: AFIL
+      ├── state_fork_runner.py        # Ring-Buffer State-Fork + Jump-Free C^1 边界粘合
+      ├── sim_opd_trainer.py          # Phase 1: Sim-OPD (--freeze_vlm, ρ=0.3) + Phase 2: AFIL
       ├── chunk_iql_trainer.py        # [Phase-3] Chunk-Level IQL + AWR
       └── omnireset_sgs_sampler.py    # [后续可选 §5] FUSE: OmniReset 多阶段重置池 + AlphaNIST SGS 边界采样
   ```
@@ -412,7 +481,7 @@
 
 ## 5. 后续可尝试的演进方向（FUSE 启发的可选后训练与评测扩展）
 
-> **定位说明**：本节源自对 Flexion **`FUSE`**（[官方技术博客](https://flexion.ai/news/fuse-a-new-post-training-paradigm-for-robot-learning)，2026-12）及其核心方法论文 **`OmniReset`（`arXiv:2603.15789`）**、**`AlphaNIST`（`arXiv:2610.13354`）** 的深度拆解。**均不阻塞 MVP v2.1 主闭环**，留作跑通 `T1`–`T5` 基线后的高潜力二期迭代或论文冲顶消融点。
+> **定位说明**：本节源自对 Flexion **`FUSE`**（[官方技术博客](https://flexion.ai/news/fuse-a-new-post-training-paradigm-for-robot-learning)，2026-12）及其核心方法论文 **`OmniReset`（`arXiv:2603.15789`）**、**`AlphaNIST`（`arXiv:2610.13354`）** 的深度拆解。**均不阻塞 MVP v2.3 主闭环**，留作跑通 `T1`–`T5` 基线后的高潜力二期迭代或论文冲顶消融点。
 
 1. **优先尝试 1（最高 ROI）：模块 3 `State-Fork` 升级 — `OmniReset` 多阶段重置缓存 + `AlphaNIST` SGS 能力边界采样**
    - **痛点**：长时程任务（`T2` 开抽屉放物、`T5` 两段货架转运、`HUMANO` Long-Horizon）在在线闭环采错时，若每次都从 $t = 0$ 从头走起，大量 4090 算力会浪费在已经熟练的前半段行走上，导致后半段精细接触失败样本极度稀疏。
@@ -446,16 +515,17 @@
      ```bash
      bash scripts/train.sh logs/g1_sparse5 --robot g1mj --interface sparse5 --motion_dir data/motions/g1_mix --seed 0
      ```
-   - 封装 `controllers/partymimic_sparse5_wbc.py`，把 HITCH IK/行走输出经 FK 转为 51D `sparse5`（`src/partymimic/motion.py` 同款坐标变换），再用少量合成轨迹做 5–10 min `--init` 微调将跟踪成功率拉升至 $>95\%$。
-3. **Day 3–Week 2（拼接 `T1`–`T5` 微沙盒 + 离线 S1/S2 技能库构建 + 回滚补偿数据采集）**：
+   - 封装 `controllers/partymimic_sparse5_wbc.py`（实现 `50×53D` 锚定系块 → `DeploySparse5` 11 帧滑窗 3 步 $\mathrm{SE}(3)$ 转换），把 HITCH IK/行走输出经 FK 导出世界系 6 关键点参考，再用少量合成轨迹做 5–10 min `--init` 微调将跟踪成功率拉升至 $>95\%$。
+3. **Day 3–Week 2（拼接 `T1`–`T5` 微沙盒 + 离线 S1/S2 技能库构建 + 回滚补偿世界系落盘）**：
    - 从 `NVlabs/humanoidmimicgen` 抽 `T1`/`T5` XML，从 `HUMANO`/`BiGym2` 抽 `T2` 抽屉 XML，手写 50 行 `T3` 脚踏桶 MJCF 与 `T4` 横杆，组装 `envs/mjlab_golden_tasks.py`（带 MuJoCo GT 6 通道接触检测）；
    - **主线 S1（离线一次性）**：编写 `data_engine/hum_to_obj_skill.py`，从 `HUMANO`/`HumanoidMimicGen` 1–3 条 Parquet 示范经 `mj_forward` + 滞回动静切段 + 锚定局部系 + Step 3（去抖 + 物理事件锚点 + $\mathrm{SE}(3)$ RDP），离线提纯出 `T1`/`T2`/`T5` 的静态 `skills/*.json`；
    - **备用 S2（离线一次性）**：在 `planner/atomic_skills.py` 中用几何解析参数化生成 `T3`（脚踏桶）与 `T4`（跨栏）的同 Schema 静态 `skills/*.json`；
-   - 实现 `data_engine/rollback_collector.py`（读取静态 `skills/*.json` + 非接触关键帧微扰增广 + 50 Hz 五次/SLERP & WB-IK + `mj_getState/mj_setState` 1–3 轮末端补偿 + 开环重放校验；**框架搭建期先 Bypass `perception_gate`**），每任务批量合成 100–200 条干净轨迹 $\mathcal{D}_s$。
-4. **Week 3–4（VLA 基线 + 安全盾 + 闭环自救提点 + `HUMANO` 主实验）**：
-   - 训练基线 `EvoKeypoint-VLA`（冻结 `DINOv3` + `IMPEL` 6 点先验 + Flow-Matching 53D Delta 动作头 + `HuScale` 时序正则）；
+   - 实现 `data_engine/rollback_collector.py`（读取静态 `skills/*.json` + 非接触关键帧微扰增广 + 50 Hz 五次/SLERP & WB-IK + `mj_getState/mj_setState` 1–3 轮末端补偿 + 开环重放校验；**框架搭建期先 Bypass `perception_gate`**），每任务批量合成 150–200 条干净轨迹，按 **1.1 节 50 Hz 世界系 $\mathcal{W}$ Schema** 落盘 `cmd.ref_kp_pose_w` + `obs.meas_pelvis_pose_w` + `obs.meas_cam_pose_w` + GT 6 通道接触标签。
+4. **Week 3–4（`λ₀-2B` 无 RTC 极简闭环微调 + 安全盾 + 闭环自救提点 + `HUMANO` 主实验）**：
+   - 基于 `LambdaHumanoid/openlambda` 与 **`lambda-humanoid/lambda0-midtrain-100k`**，通过 `extend_specs()` 新增 `id=6` (`robot_partymimic_sparse5`, 50 步 @ 50 Hz × 53D) + 开启双路状态注入 + 挂接 `IMPEL` 6 点先验；**MVP 期统一关闭训练期 RTC（`runner` 传 `"rtc": false` / `--no-rtc`，`engine` 传 `--rtc_max_delay 0`）**，仅保留一/二阶时序平滑正则；
+   - **阶段 A 快跑**：在 4× 48 GB 4090 上并行单任务微调 `T1`–`T5`（`--freeze_vlm --no-rtc --trainable_action_space_ids 6`，2–4 h/任务），在本机 4070 SUPER (12 GB) 上拉回 BF16 权重（~5 GB）联调纯 MuJoCo **无 RTC 同步串行闭环**（每块预测 50 步、执行前 $T_{\text{exec}}=15\text{–}20$ 步 + 3–5 帧世界系余弦/SLERP 混合）；
+   - **阶段 B 主表**：合并 5–8 任务（750–1,600 条）在 4× 4090 上联合训练（`--no-rtc`，`freeze_steps=2000` 后放开 VLM `vlm_lr_coef=0.1` 或 LoRA），并在 1–2 个任务补 `GR00T N1.7-3B` 纯 BF16 底座无关对照；
    - 接入冻结 `PartyMimic WorldModel + Critic` 零梯度 Best-of-$N$ 安全盾验证防跌倒收益；
-   - 启动 `state_fork_runner.py` 采集在线失败与恢复数据，依次验证 **Phase 1 `Sim-OPD`** 与 **Phase 2 `AFIL` 负向排斥头**；
+   - 启动 `state_fork_runner.py` 采集在线失败与恢复数据，**切回 `--freeze_vlm --no-rtc`** 依次验证 **Phase 1 `Sim-OPD`**（$\rho=0.3$）与 **Phase 2 `AFIL` 负向排斥头**；
    - 编写 ~150 行 `humano_wbc_adapter.py` 切入 `HUMANO` + `HUMANO-Plus` 刷顶会主实验表；
-   - **可选二期加分项**：在大随机化/长时程场景按需打开 `perception_gate.py`（自动插 `Scan` 消除因果混淆），并在 §5 框架下接入 `OmniReset` 多阶段重置缓存 + `AlphaNIST` SGS 边界采样验证后训练加速与 OOD 增益。
-
+   - **可选二期 / 真机演进项**：① 在大随机化/长时程场景按需打开 `perception_gate.py`（自动插 `Scan` 消除因果混淆）；② 在 §5 框架下接入 `OmniReset` 多阶段重置缓存 + `AlphaNIST` SGS 边界采样验证后训练加速与 OOD 增益；③ **真机异步部署升级**：直接基于无前缀权重接入 **~25 行 `Ψ₀` 风格 Test-Time VJP RTC**（或二期消融 `HuScale` Previous Chunk Injection + Blended-Target），配合 `T · T⁻¹ = I` 锚定系坐标传输、50 Hz 动作主时钟 + 30 Hz 异步相机对齐与短窗 IMU+FK 腿部里程计完成零停顿闭环。

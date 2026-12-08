@@ -1,0 +1,328 @@
+"""Unit tests for the isolated HUMANO L-9 task subpackage."""
+
+import json
+import unittest
+from importlib.util import find_spec
+from pathlib import Path
+
+import mujoco as mj
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+DATA_ROOT = Path("data/humano_l9")
+HAS_L9_ASSETS = (
+    DATA_ROOT / "resources/objects/rigid/apple/apple_001/original/output_mjcf"
+).exists()
+HAS_L9_DEMO = (
+    DATA_ROOT
+    / "train/long/G1WholebodyLongGroundBasketToTableAppleToBasketTeleop/data/chunk-000/episode_000002.parquet"
+).exists()
+
+
+@unittest.skipUnless(find_spec("osqp"), "requires the humano-a3 extra")
+class L9PlanningTest(unittest.TestCase):
+    def _dummy_pose(self, xy=(0.0, 0.0), yaw=0.0):
+        rot = Rotation.from_euler("z", yaw)
+        pose = np.zeros((6, 7))
+        pose[:, 3:] = rot.as_quat(scalar_first=True)
+        local = np.array(
+            [
+                [0.0, 0.0, 0.78],
+                [0.0, 0.0, 1.05],
+                [0.12, 0.22, 0.85],
+                [0.12, -0.22, 0.85],
+                [0.0, 0.11, 0.035],
+                [0.0, -0.11, 0.035],
+            ]
+        )
+        pose[:, :3] = rot.apply(local) + np.array([xy[0], xy[1], 0.0])
+        return pose
+
+    def test_plan_approach_noop_when_already_at_station(self):
+        from partymimic.evokeypoint.l9.collector import _plan_approach_to_station
+
+        anchor = np.array([-0.62, 0.0, 0.095, 1.0, 0.0, 0.0, 0.0])
+        stand = {"xy": [-0.31, 0.0], "yaw": 0.0, "xy_tol": 0.08, "yaw_tol_deg": 12.0}
+        start = self._dummy_pose(xy=(-0.93, 0.0), yaw=0.0)
+        walk, stance, goal = _plan_approach_to_station(start, stand, anchor)
+        self.assertEqual(len(walk), 1)
+        self.assertTrue(stance.all())
+        np.testing.assert_allclose(goal[:2], [-0.93, 0.0])
+
+    def test_plan_approach_large_yaw_prepivots_and_reaches_goal(self):
+        from partymimic.evokeypoint.l9.collector import _plan_approach_to_station
+        from partymimic.evokeypoint.walking import _angle_difference, _yaw
+
+        anchor = np.array([-0.62, 0.0, 0.095, 1.0, 0.0, 0.0, 0.0])
+        stand = {"xy": [-0.31, 0.0], "yaw": 0.0, "xy_tol": 0.08, "yaw_tol_deg": 12.0}
+        for yaw_deg in (-65.0, 0.0, 65.0):
+            with self.subTest(yaw_deg=yaw_deg):
+                start = self._dummy_pose(xy=(-1.55, 0.25), yaw=np.deg2rad(yaw_deg))
+                walk, stance, goal = _plan_approach_to_station(start, stand, anchor)
+                self.assertGreater(len(walk), 40)
+                self.assertTrue(stance[-1].all())
+                np.testing.assert_allclose(walk[-1, 0, :2], goal[:2], atol=1e-5)
+                self.assertLess(
+                    abs(_angle_difference(_yaw(walk[-1, 0]), goal[2])), 1e-4
+                )
+
+    def test_sample_random_spawn_deterministic_and_clears_basket(self):
+        from partymimic.evokeypoint.l9.collector import _sample_random_spawn
+
+        base_root = np.array([-0.93, 0.0, 0.78, 1.0, 0.0, 0.0, 0.0])
+        basket_xy = np.array([-0.62, 0.0])
+        a = _sample_random_spawn(np.random.default_rng(42), base_root, basket_xy)
+        b = _sample_random_spawn(np.random.default_rng(42), base_root, basket_xy)
+        self.assertEqual(a, b)
+        for seed in range(25):
+            dxy, dyaw = _sample_random_spawn(
+                np.random.default_rng(seed), base_root, basket_xy
+            )
+            spawn_xy = base_root[:2] + np.asarray(dxy)
+            self.assertGreaterEqual(np.linalg.norm(spawn_xy - basket_xy), 0.45)
+            self.assertLessEqual(abs(dyaw), 45.0)
+
+    def test_wrist_compensation_smooth_and_bounded(self):
+        from partymimic.evokeypoint.l9.collector import _apply_wrist_compensation
+
+        target = np.zeros((100, 6, 7))
+        _apply_wrist_compensation(
+            target, body_idx=3, error_xyz=np.array([0.5, 0.0, 0.0]),
+            grasp_frame=50, start_frame=20, end_frame=80,
+        )
+        np.testing.assert_allclose(target[20, 3, :3], 0.0)
+        np.testing.assert_allclose(target[80, 3, :3], 0.0)
+        np.testing.assert_allclose(target[50, 3, :3], [-0.8 * 0.12, 0.0, 0.0])
+        np.testing.assert_allclose(target[:, 2, :3], 0.0)
+
+    def test_se2_transform_preserves_z_and_relative_distances(self):
+        from partymimic.evokeypoint.l9.collector import _transform_poses_se2
+
+        src = np.array([0.32, 0.02, 0.30, 1.0, 0.0, 0.0, 0.0])
+        rot_q = Rotation.from_euler("z", np.deg2rad(20.0)).as_quat(scalar_first=True)
+        dst = np.array([0.62, -0.18, 0.30, *rot_q])
+        poses = np.stack([self._dummy_pose((-0.4, 0.0), 0.1), self._dummy_pose((-0.3, 0.1), 0.2)])
+        moved = _transform_poses_se2(poses, src, dst)
+        np.testing.assert_allclose(moved[..., 2], poses[..., 2], atol=1e-12)
+        for t in range(len(poses)):
+            d0 = np.linalg.norm(poses[t, 2, :3] - poses[t, 0, :3])
+            d1 = np.linalg.norm(moved[t, 2, :3] - moved[t, 0, :3])
+            self.assertAlmostEqual(d0, d1, places=6)
+
+    def test_sample_random_scene_guarantees_table_basket_clearance(self):
+        from partymimic.evokeypoint.l9.collector import _sample_random_scene
+
+        demo_anchors = {
+            "table": np.array([0.32, 0.02, 0.30, 1.0, 0.0, 0.0, 0.0]),
+            "basket": np.array([-0.62, 0.0, 0.095, 1.0, 0.0, 0.0, 0.0]),
+            "apple": np.array([-0.20, -0.18, 0.381, 1.0, 0.0, 0.0, 0.0]),
+        }
+        table_size = np.array([1.25, 0.79, 0.10])
+        for seed in range(30):
+            s = _sample_random_scene(np.random.default_rng(seed), demo_anchors, table_size)
+            t_pos = demo_anchors["table"][:3] + np.r_[s["table_offset_xy"], 0.0]
+            t_rot = Rotation.from_euler("z", np.deg2rad(s["table_yaw_deg"])).as_matrix()
+            b_pos = demo_anchors["basket"][:3] + np.r_[s["basket_offset_xy"], 0.0]
+            b_loc_x = float((t_rot.T @ (b_pos - t_pos))[0])
+            # Basket rim radius 0.22 m + table half-length 0.625 m -> clear of front edge
+            self.assertLess(b_loc_x, -(table_size[0] / 2.0 + 0.22 + 0.10))
+
+    def test_build_lift_to_carry_pins_feet_and_clears_legs(self):
+        from partymimic.evokeypoint.l9.collector import _build_lift_to_carry
+        from partymimic.evokeypoint.skill import compose, inverse
+
+        start = self._dummy_pose(xy=(-0.9, 0.0), yaw=0.05)
+        w1 = self._dummy_pose(xy=(-0.4, 0.0), yaw=0.0)
+        w1[2, :3] = [-0.20, 0.10, 0.82]  # deliberately too close/low to test corridor clamp
+        seg, carry = _build_lift_to_carry(start, w1, b_hand=0, n_ticks=20)
+        self.assertEqual(seg.shape, (20, 6, 7))
+        np.testing.assert_allclose(seg[:, 4:6, :2], np.repeat(start[None, 4:6, :2], 20, axis=0), atol=1e-9)
+        np.testing.assert_allclose(carry[4:6, 2], 0.034, atol=1e-9)
+        bw_loc = compose(inverse(carry[0]), carry[2])
+        self.assertGreaterEqual(bw_loc[2], 0.149)
+        self.assertGreaterEqual(bw_loc[1], 0.219)
+
+    def test_join_carry_to_place_trims_static_tail_and_stays_short(self):
+        from partymimic.evokeypoint.l9.collector import _join_carry_to_place
+
+        step_pose = self._dummy_pose(xy=(-0.6, 0.0), yaw=0.0)
+        end_pose = self._dummy_pose(xy=(-0.45, 0.0), yaw=0.0)
+        # 20 moving frames + 20 identical static hold frames (matching _walk_leg tail)
+        walk = np.concatenate(
+            [
+                np.repeat(step_pose[None], 20, axis=0),
+                np.repeat(end_pose[None], 20, axis=0),
+            ]
+        )
+        walk[:20, 4:6, 0] += np.linspace(-0.15, 0.0, 20)[:, None]
+        w_st = np.ones((40, 2), dtype=bool)
+        t_poses = np.repeat(end_pose[None], 30, axis=0)
+        t_st = np.ones((30, 2), dtype=bool)
+        poses, support, arr_idx, table_rel = _join_carry_to_place(walk, w_st, t_poses, t_st)
+        # 20 identical frames have 19 zero diffs -> 13 frames trimmed (40-13=27, arr_idx=26)
+        self.assertEqual(arr_idx, 26)
+        self.assertEqual(table_rel - arr_idx, 24)
+        self.assertTrue(support[arr_idx:table_rel].all())
+
+    def test_normalize_table_stage_posture_squares_split_lunge_on_ground(self):
+        from partymimic.evokeypoint.l9.collector import _normalize_table_stage_posture
+        from partymimic.evokeypoint.skill import compose, inverse
+
+        table_act = np.array([0.47, 0.02, 0.30, 1.0, 0.0, 0.0, 0.0])
+        table_size = np.array([1.25, 0.79, 0.10])
+        base = self._dummy_pose(xy=(-0.45, 0.0), yaw=0.15)
+        base[4, :3] = [-0.65, 0.16, 0.034]
+        base[5, :3] = [-0.43, -0.12, 0.034]  # 22 cm split-lunge!
+        base[2, :3] = [-0.20, 0.25, 1.05]  # floating idle left hand (+27 cm above pelvis)
+        poses = np.repeat(base[None], 120, axis=0)
+        stance = np.ones((120, 2), dtype=bool)
+        hand = np.zeros((120, 2), dtype=float)
+        out_p, out_s, _, _ = _normalize_table_stage_posture(
+            poses, stance, hand, table_act, table_size, b_rel_rel=10, a_grasp_rel=90, a_hand=1
+        )
+        # Feet must be square (side-by-side) AND on the ground (z=0.034, NOT table z=0.334!)
+        self.assertAlmostEqual(float(out_p[90, 4, 0]), float(out_p[90, 5, 0]), places=5)
+        self.assertAlmostEqual(float(out_p[90, 4, 2]), 0.034, places=5)
+        self.assertAlmostEqual(float(out_p[90, 5, 2]), 0.034, places=5)
+        self.assertTrue(out_s.all())
+        # Floating idle left wrist relaxed down near waist height
+        lw_loc = compose(inverse(out_p[-1, 0]), out_p[-1, 2])
+        self.assertLess(float(lw_loc[2]), 0.08)
+
+
+@unittest.skipUnless(
+    find_spec("osqp") and HAS_L9_ASSETS and HAS_L9_DEMO,
+    "requires L-9 assets and episode_000002.parquet",
+)
+class L9SceneAndSkillTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from partymimic.evokeypoint.l9.demo import TASK, extract_l9_skill
+
+        pq = (
+            DATA_ROOT
+            / f"train/long/{TASK}/data/chunk-000/episode_000002.parquet"
+        )
+        cls.skill = extract_l9_skill(pq)
+
+    def test_skill_extraction_distills_sparse_keyframes_with_exact_hand_edges(self):
+        from partymimic.evokeypoint.l9.demo import expand_l9_keyframes
+
+        self.assertEqual(self.skill["schema_version"], 2)
+        stages = self.skill["stages"]
+        self.assertEqual(stages["basket_hand"], 0)
+        self.assertEqual(stages["apple_hand"], 1)
+        self.assertLess(stages["basket_grasp"], stages["basket_release"])
+        self.assertLess(stages["basket_release"], stages["apple_grasp"])
+        self.assertLess(stages["apple_grasp"], stages["apple_release"])
+        counts = self.skill["keyframe_counts"]
+        self.assertLess(counts["total"], 80)
+        t_anc = np.asarray(self.skill["initial"]["anchors"]["table"], dtype=float)
+        p_1c, h_1c = expand_l9_keyframes(
+            self.skill["keyframes"]["stage1c_place"]["items"], t_anc
+        )
+        br_rel = stages["basket_release"] - stages["place_onset"]
+        self.assertGreater(h_1c[br_rel - 1, 0], 0.9)
+        self.assertLess(h_1c[br_rel, 0], 0.1)
+        self.assertEqual(p_1c.shape[1:], (6, 7))
+
+    def test_scene_predicates_and_bimanual_projection(self):
+        from partymimic.evokeypoint.l9.collector import BimanualFeasibleReference
+        from partymimic.evokeypoint.l9.scene import BASKET_PLACE_XY, L9Scene
+        from partymimic.evokeypoint.stabilize import WalkingIK
+
+        init = self.skill["initial"]
+        anchors = {k: np.asarray(v, dtype=float) for k, v in init["anchors"].items()}
+        scene = L9Scene(DATA_ROOT, anchors, table_size=init["scene"]["table_size"])
+        scene.reset(
+            np.asarray(init["root_pose"], dtype=float),
+            init["joint_pos"],
+            init["hand"],
+        )
+        # Initial state: basket is on ground, apple is on table -> both predicates False
+        self.assertFalse(scene.basket_on_table())
+        self.assertFalse(scene.apple_in_basket())
+
+        # Move basket onto the table center -> basket_on_table True, apple_in_basket False
+        scene.data.qpos[scene.basket_qadr : scene.basket_qadr + 3] = [
+            BASKET_PLACE_XY[0],
+            BASKET_PLACE_XY[1],
+            scene.table_top_z + 0.095,
+        ]
+        scene.data.qpos[scene.basket_qadr + 3 : scene.basket_qadr + 7] = [1, 0, 0, 0]
+        mj.mj_forward(scene.model, scene.data)
+        self.assertTrue(scene.basket_on_table())
+        self.assertFalse(scene.apple_in_basket())
+
+        # Place apple inside the basket cavity touching its floor -> both predicates True
+        scene.data.qpos[scene.apple_qadr : scene.apple_qadr + 3] = [
+            BASKET_PLACE_XY[0] - 0.08,
+            BASKET_PLACE_XY[1],
+            scene.table_top_z + 0.04,
+        ]
+        mj.mj_forward(scene.model, scene.data)
+        self.assertTrue(scene.apple_in_basket())
+
+        # Move basket outside placement radius -> basket_on_table False
+        scene.data.qpos[scene.basket_qadr : scene.basket_qadr + 2] = [0.60, 0.02]
+        mj.mj_forward(scene.model, scene.data)
+        self.assertFalse(scene.basket_on_table())
+
+        # Randomized shifted & rotated table moves the valid basket_on_table zone with it
+        rot_q = Rotation.from_euler("z", np.deg2rad(18.0)).as_quat(scalar_first=True)
+        rand_anchors = dict(anchors)
+        rand_anchors["table"] = np.array([0.65, 0.25, 0.30, *rot_q])
+        rscene = L9Scene(DATA_ROOT, rand_anchors, table_size=init["scene"]["table_size"])
+        rscene.reset(
+            np.asarray(init["root_pose"], dtype=float),
+            init["joint_pos"],
+            init["hand"],
+        )
+        rscene.data.qpos[rscene.basket_qadr : rscene.basket_qadr + 3] = [
+            rscene.basket_place_xy[0],
+            rscene.basket_place_xy[1],
+            rscene.table_top_z + 0.095,
+        ]
+        rscene.data.qpos[rscene.basket_qadr + 3 : rscene.basket_qadr + 7] = rot_q
+        mj.mj_forward(rscene.model, rscene.data)
+        self.assertTrue(rscene.basket_on_table())
+
+        # BimanualFeasibleReference shifts left and right wrists independently
+        from partymimic.evokeypoint.l9.collector import _blend_ik_seam
+        from partymimic.evokeypoint.l9.demo import expand_l9_keyframes
+
+        scene.reset(
+            np.asarray(init["root_pose"], dtype=float),
+            init["joint_pos"],
+            init["hand"],
+        )
+        p_lift, _ = expand_l9_keyframes(
+            self.skill["keyframes"]["stage1a_lift"]["items"], anchors["basket"]
+        )
+        poses = p_lift[:10]
+        stance = np.ones((10, 2), dtype=bool)
+        ik = WalkingIK(scene.model, low_reach=False)
+        q0 = scene.data.qpos.copy()
+        feas, q = ik.solve(poses, stance, q0)
+        # _blend_ik_seam starts bit-for-bit at q_prev and stays FK-certified
+        q_prev = q[0].copy()
+        q_prev[7:] += 0.05
+        b_fk, b_q = _blend_ik_seam(ik, q_prev, q, feas, q0, n_blend=6)
+        np.testing.assert_allclose(b_q[0], q_prev, atol=1e-12)
+        np.testing.assert_allclose(b_q[6:], q[6:], atol=1e-12)
+        proj = BimanualFeasibleReference(ik, q, feas, q0)
+        p0, _ = proj.window(np.arange(5), [np.zeros(3), np.zeros(3)], np.zeros(2))
+        pL, _ = proj.window(
+            np.arange(5), [np.array([0.0, 0.0, 0.04]), np.zeros(3)], np.zeros(2)
+        )
+        pR, _ = proj.window(
+            np.arange(5), [np.zeros(3), np.array([0.0, 0.0, 0.04])], np.zeros(2)
+        )
+        self.assertGreater(pL[0, 2, 2] - p0[0, 2, 2], 0.015)
+        self.assertGreater(pR[0, 3, 2] - p0[0, 3, 2], 0.015)
+        self.assertLess(abs(pL[0, 3, 2] - p0[0, 3, 2]), 0.01)
+        self.assertLess(abs(pR[0, 2, 2] - p0[0, 2, 2]), 0.01)
+
+
+if __name__ == "__main__":
+    unittest.main()
