@@ -54,7 +54,7 @@ def compare_online(report, output, old_case):
     differences = [
         key
         for key, value in old.items()
-        if key not in ("elapsed_s", "accepted") and report.get(key) != value
+        if key not in ("elapsed_s", "timing_s", "accepted") and report.get(key) != value
     ]
     source_passed = (
         report["replay"]["passed"]

@@ -4,7 +4,7 @@ import numpy as np
 
 from ..ik import rotation
 from ..skill import _interpolate
-from ..vla_chunk import CHUNK_FRAMES, decode_chunk, encode_chunk, rebase_chunk
+from ..vla_chunk import CHUNK_FRAMES, decode_queued_chunk, encode_chunk
 
 _POSITION_BODIES = [0, 2, 3, 4, 5]
 
@@ -32,19 +32,22 @@ def vla_command_steps(cmd, hand, measure_pelvis, *, execute, future, blend, audi
         hands = hand[start:stop]
         measured = measure_pelvis()
         labels = encode_chunk(raw, hands, measured).astype(np.float32)
-        queue, decoded_hands = decode_chunk(labels, measured)
+        old_overlap = None if old_queue is None else old_queue[execute:]
+        queue, decoded_hands = decode_queued_chunk(
+            labels,
+            measured,
+            previous_pose=None if old_overlap is None else old_overlap[0],
+        )
         audit["chunks"] += 1
         audit["max_raw_label_bias_m"] = max(
             audit["max_raw_label_bias_m"],
             float(np.linalg.norm(raw[0, 0, :2] - measured[:2])),
         )
-        if old_queue is not None:
-            old_overlap = old_queue[execute:]
+        if old_overlap is not None:
             audit["max_unrebased_seam_m"] = max(
                 audit["max_unrebased_seam_m"],
-                float(np.linalg.norm(queue[0, 0, :2] - old_overlap[0, 0, :2])),
+                float(np.linalg.norm(measured[:2] - old_overlap[0, 0, :2])),
             )
-            queue = rebase_chunk(queue, old_overlap[0])
             overlap = min(blend, len(old_overlap), len(queue))
             if overlap >= 2:
                 t = np.linspace(0, np.pi, overlap)

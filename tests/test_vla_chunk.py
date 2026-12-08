@@ -4,7 +4,12 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
-from partymimic.evokeypoint.vla_chunk import decode_chunk, encode_chunk, rebase_chunk
+from partymimic.evokeypoint.vla_chunk import (
+    decode_chunk,
+    decode_queued_chunk,
+    encode_chunk,
+    rebase_chunk,
+)
 from partymimic.rotations import mat_to_6d
 
 
@@ -88,6 +93,23 @@ class ChunkActionTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "outside"):
             rebase_chunk(current, previous[15], frame=-1)
+
+    def test_predicted_first_frame_xy_bias_never_enters_the_queue(self):
+        poses, hand = example(50)
+        anchor = measured(0.0, 0.0, -0.6)
+        clean = encode_chunk(poses, hand, anchor)
+        noisy = clean.copy()
+        position_cols = np.r_[0:2, 15:17, 24:26, 33:35, 42:44]
+        noisy[:, position_cols] += np.tile([0.014, -0.009], 5)
+
+        for previous in (None, poses[5]):
+            expected, _ = decode_queued_chunk(clean, anchor, previous_pose=previous)
+            queued, resulting_hand = decode_queued_chunk(
+                noisy, anchor, previous_pose=previous
+            )
+            np.testing.assert_allclose(queued, expected, atol=1e-15)
+            np.testing.assert_array_equal(queued[0, 0, :2], expected[0, 0, :2])
+            np.testing.assert_array_equal(resulting_hand, hand)
 
     def test_orthogonalize_predictions_and_reject_undefined_rotations(self):
         poses, hand = example(2)

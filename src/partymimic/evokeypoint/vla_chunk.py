@@ -43,8 +43,8 @@ def encode_chunk(cmd, hand, measured_pelvis, *, yaw_anchor=None):
     """Encode a chunk with latched measured yaw and one discarded XY translation.
 
     An optional x-forward heading pose can supply yaw. Raw camera optical
-    poses need conversion to that convention. Position still uses the pelvis. The discarded XY is the first commanded
-    pelvis minus this origin, making the first pelvis XY zero in the label.
+    poses need conversion to that convention. The horizontal origin is the
+    first commanded pelvis, so its XY is exactly zero in the label.
     """
     poses = _pose_sequence(cmd)
     hands = np.asarray(hand, dtype=float)
@@ -138,6 +138,24 @@ def rebase_chunk(cmd, previous_pose, *, frame=0):
         raise ValueError("Shared frame is outside the incoming chunk")
     poses[..., :2] += previous[0, :2] - poses[frame, 0, :2]
     return poses
+
+
+def decode_queued_chunk(
+    labels, measured_pelvis, *, previous_pose=None, yaw_anchor=None
+):
+    """Place one de-normalized prediction in the continuous Sparse5 queue.
+
+    The first chunk uses the provided horizontal origin, which can be virtual
+    when global XY is unavailable. Subsequent chunks use the prior command at
+    the same control tick. Both paths remove the predicted first pelvis XY as
+    one shared translation, preserving every inter-frame displacement.
+    """
+    poses, hands = decode_chunk(labels, measured_pelvis, yaw_anchor=yaw_anchor)
+    if previous_pose is None:
+        poses[..., :2] += np.asarray(measured_pelvis, dtype=float)[:2] - poses[0, 0, :2]
+    else:
+        poses = rebase_chunk(poses, previous_pose)
+    return poses, hands
 
 
 class ReplayChunkSource:

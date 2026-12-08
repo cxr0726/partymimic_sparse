@@ -2193,6 +2193,7 @@ def collect_l9(
         for name, (a, b) in spans.items()
         if b > a
     }
+    raw_finished = time.perf_counter()
     if foot_audit:
         write_foot_frames(
             out / "foot_frames.csv.gz",
@@ -2306,6 +2307,7 @@ def collect_l9(
             teacher_indices=np.asarray(teacher_index_log),
         )
         report["online_archive"] = "online_reference.npz"
+    vla_started = time.perf_counter()
     vla_summary = None
     if vla_check:
         vla_summary = {"evaluated": False, "passed": False, "variants": {}}
@@ -2322,9 +2324,18 @@ def collect_l9(
                 scene, controller, initial_state, cmd_1d, hand, evaluate_roundtrip
             )
         report["vla_replay"] = vla_summary
+    vla_finished = time.perf_counter()
     if accepted and save_reference:
         _save_accepted_reference(out, cmd_1d, q_1d, hand, replay_rows, vla_summary=vla_summary)
         report["reference_1d"] = "reference_1d.npz"
+    export_finished = time.perf_counter()
+    report["timing_s"] = {
+        "generation_and_raw_verification": round(raw_finished - t_start, 3),
+        "diagnostics_and_online_archive": round(vla_started - raw_finished, 3),
+        "vla_oracle": round(vla_finished - vla_started, 3) if vla_check and accepted else None,
+        "reference_export": round(export_finished - vla_finished, 3) if accepted and save_reference else None,
+        "total_before_report": round(export_finished - t_start, 3),
+    }
     (out / "report.json").write_text(json.dumps(report, indent=2))
     return report
 
