@@ -537,6 +537,149 @@ def _blend_ik_seam(ik: WalkingIK, q_prev, tail_q, tail_fk, qpos0, n_blend: int =
     return out_fk, out_q
 
 
+def _apply_rigid_ff_shift(feasible, ik_state, a, b, extra_xy):
+    """Apply an open-loop rigid XY velocity-feedforward integral over walking leg [a, b].
+
+    Translates all 6 bodies of `feasible[a:]` and the floating-base XY of `ik_state[a:]`
+    identically by `s(t) * extra_xy` (0 -> 1 along path [a, b], constant 1.0 after b).
+    Because rigid XY translation preserves all 29 joint angles and MuJoCo FK exactly
+    (0.0 m FK error), it boosts walking velocity cleanly with zero gait distortion, zero
+    yaw twist, and zero per-tick closed-loop feedback.
+    """
+    extra_xy = np.asarray(extra_xy, dtype=float)
+    if b <= a or float(np.linalg.norm(extra_xy)) < 1e-6:
+        return
+    path = np.linalg.norm(np.diff(feasible[a : b + 1, 0, :2], axis=0), axis=1)
+    cum = np.r_[0.0, np.cumsum(path)]
+    if cum[-1] < 1e-6:
+        return
+    s_leg = cum / cum[-1]
+    n_tail = len(feasible) - a
+    s_all = np.ones(n_tail, dtype=float)
+    s_all[: b - a + 1] = s_leg
+    shift = s_all[:, None] * extra_xy
+    feasible[a:, :, :2] += shift[:, None, :]
+    ik_state[a:, :2] += shift
+
+
+def reconstruct_plan_b_1d(windows, witnesses, nav_vels):
+    """Integrate per-tick nav_vel carrot into a single FK-certified 1D sequence cmd_int."""
+    windows = np.asarray(windows, dtype=float)
+    witnesses = np.asarray(witnesses, dtype=float)
+    nav_vels = np.asarray(nav_vels, dtype=float)
+    T = len(windows)
+    cum_xy = np.zeros((T, 2), dtype=float)
+    if T > 1:
+        cum_xy[1:] = np.cumsum(0.02 * nav_vels[:-1], axis=0)
+    cmd_int = windows[:, 0].copy()
+    cmd_int[:, :, :2] += cum_xy[:, None, :]
+    q_int = witnesses[:, 0].copy()
+    q_int[:, :2] += cum_xy
+    return cmd_int, q_int, cum_xy
+
+
+def _fk_certificate_1d(scene: L9Scene, cmd_seq, q_seq):
+    """Verify every frame of a 1D command sequence matches MuJoCo FK of its witness q_seq."""
+    m = scene.model
+    d = mj.MjData(m)
+    max_pos = 0.0
+    max_rot = 0.0
+    for p, s in zip(cmd_seq, q_seq, strict=True):
+        d.qpos[scene.root_qadr : scene.root_qadr + 7] = s[:7]
+        d.qpos[scene.q_indices] = s[7:]
+        mj.mj_kinematics(m, d)
+        pos_err = float(np.linalg.norm(d.xpos[scene.body_ids] - p[:, :3], axis=1).max())
+        r_err = float(
+            (rotation(d.xquat[scene.body_ids]) * rotation(p[:, 3:]).inv()).magnitude().max()
+        )
+        max_pos = max(max_pos, pos_err)
+        max_rot = max(max_rot, r_err)
+    return {
+        "passed": bool(max_pos < 1e-6 and max_rot < 1e-5),
+        "max_pos_err_m": max_pos,
+        "max_rot_err_rad": max_rot,
+        "frames_checked": len(cmd_seq),
+    }
+
+
+def _replay_sliding_window_1d(
+    scene: L9Scene,
+    controller: Sparse5Controller,
+    initial_state,
+    cmd_seq,
+    hand,
+    *,
+    foot_audit: bool = False,
+):
+    """Pure open-loop 1D sliding-window replay: feeds cmd_seq[f : f+11] with zero feedback."""
+    scene.restore(initial_state)
+    controller.reset()
+    T = len(hand)
+    rows = []
+    actions = []
+    foot_forces = np.zeros((T, 4))
+    wrench = np.empty(6)
+    sole_sensor = SoleMeasurements(scene) if foot_audit else None
+    sole_measurements = []
+
+    def obs_substep(cur_scene, substep):
+        foot_forces[f_rep, substep] = interfoot_force(cur_scene, wrench)
+
+    for f_rep in range(T):
+        rows.append(_observe(scene))
+        if foot_audit:
+            sole_measurements.append(sole_sensor.measure(scene))
+        idx = np.minimum(f_rep + np.arange(FUTURE + 1), T - 1)
+        action = controller.act(cmd_seq[idx])
+        actions.append(action.copy())
+        scene.step(action, hand[f_rep], substep_observer=obs_substep)
+    rows.append(_observe(scene))
+    return rows, actions, foot_forces, sole_measurements
+
+
+def _replay_chunked_local_integral(
+    scene: L9Scene,
+    controller: Sparse5Controller,
+    initial_state,
+    cmd0,
+    nav_vels,
+    hand,
+    *,
+    chunk_horizon: int = 50,
+    chunk_exec: int = 15,
+):
+    """Simulate exact VLA deployment: 50-step chunks with chunk-local nav_vel integral."""
+    scene.restore(initial_state)
+    controller.reset()
+    T = len(hand)
+    rows = []
+    foot_forces = np.zeros((T, 4))
+    wrench = np.empty(6)
+
+    def obs_substep(cur_scene, substep):
+        foot_forces[f_rep, substep] = interfoot_force(cur_scene, wrench)
+
+    chunk_start = 0
+    chunk_cmd = None
+    for f_rep in range(T):
+        rows.append(_observe(scene))
+        if chunk_cmd is None or (f_rep - chunk_start) >= chunk_exec:
+            chunk_start = f_rep
+            end_c = min(T, chunk_start + chunk_horizon)
+            L = end_c - chunk_start
+            loc_cum = np.zeros((L, 2), dtype=float)
+            if L > 1:
+                loc_cum[1:] = np.cumsum(0.02 * nav_vels[chunk_start : end_c - 1], axis=0)
+            chunk_cmd = cmd0[chunk_start:end_c].copy()
+            chunk_cmd[:, :, :2] += loc_cum[:, None, :]
+        j = f_rep - chunk_start
+        idx = np.minimum(j + np.arange(FUTURE + 1), len(chunk_cmd) - 1)
+        action = controller.act(chunk_cmd[idx])
+        scene.step(action, hand[f_rep], substep_observer=obs_substep)
+    rows.append(_observe(scene))
+    return rows, foot_forces
+
+
 def _observe(scene: L9Scene):
     c = scene.contacts()
     b_ok = scene.basket_on_table(c)
@@ -698,10 +841,25 @@ def collect_l9(
     seed: int | None = None,
     randomize_scene: bool = False,
     rounds: int = 2,
+    mode: str = "online",
+    standing_nav_vel: bool = True,
+    ff_gain: float = 1.25,
+    ff_carry_gain: float = 1.35,
     foot_audit: bool = True,
     video: bool = False,
 ):
-    """Run closed-loop 5-stage L-9 rollout with robot/table/object randomization and full audit."""
+    """Run closed-loop 5-stage L-9 rollout with robot/table/object randomization and full audit.
+
+    Modes:
+      - "online": existing per-tick nav_vel + wrist_fb rollout with full-packet replay.
+      - "plan_a": RoboHome-style pure 1D open-loop reference (nav_vel=0, wrist_fb=0,
+                  feedforward walk gain + rollback goal/wrist compensation + pure 1D
+                  sliding-window replay acceptance gate).
+      - "plan_b": online-feedback rollout + exact 1D nav_vel cumulative integral
+                  (B1 full-episode 1D replay & B2 50-step chunked local-integral replay).
+    """
+    if mode not in ("online", "plan_a", "plan_b"):
+        raise ValueError(f"Unsupported L-9 mode: {mode}")
     t_start = time.perf_counter()
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -960,18 +1118,45 @@ def collect_l9(
     best_score = None
     attempt_logs = []
     working_target = target.copy()
+    plan_a_extra0 = (
+        (float(ff_gain) - 1.0) * (np.asarray(goal0[:2], dtype=float) - target[0, 0, :2])
+        if (mode == "plan_a" and has_approach)
+        else np.zeros(2, dtype=float)
+    )
+    plan_a_extra1 = (
+        (float(ff_carry_gain) - 1.0)
+        * (np.asarray(carry_goal[:2], dtype=float) - target[carry_start, 0, :2])
+        if (mode == "plan_a" and has_carry_walk)
+        else np.zeros(2, dtype=float)
+    )
+    reg_cap_1, reg_cap_2 = (0.08, 0.10) if mode == "plan_a" else (0.055, 0.070)
+    cached_base_ik = None
 
     for attempt in range(rounds + 1):
         scene.restore(initial_state)
         controller.reset()
         iter_target = working_target.copy()
-        feasible, ik_state = ik.solve(iter_target, stance, qpos0)
-        projection = BimanualFeasibleReference(ik, ik_state, feasible, qpos0)
+        if cached_base_ik is None:
+            cached_base_ik = ik.solve(iter_target, stance, qpos0)
+        feasible, ik_state = cached_base_ik[0].copy(), cached_base_ik[1].copy()
+        if mode == "plan_a":
+            lead0 = plan_a_extra0.copy()
+            lead1 = plan_a_extra0 + plan_a_extra1
+            if has_approach:
+                _apply_rigid_ff_shift(feasible, ik_state, 0, arrival_frame, plan_a_extra0)
+            if has_carry_walk:
+                _apply_rigid_ff_shift(feasible, ik_state, carry_start, carry_arr, plan_a_extra1)
+            projection = None
+        else:
+            lead0 = np.zeros(2, dtype=float)
+            lead1 = np.zeros(2, dtype=float)
+            projection = BimanualFeasibleReference(ik, ik_state, feasible, qpos0)
 
         rows = []
         actions = []
         windows = []
         witnesses = []
+        nav_log = []
         wrist_fb = [np.zeros(3), np.zeros(3)]
         handoff0_done = False
         carry_handoff_done = False
@@ -991,7 +1176,7 @@ def collect_l9(
                 delta_xy = row["actual"][0, :2] - iter_target[f, 0, :2]
                 dnorm = float(np.linalg.norm(delta_xy))
                 if dnorm > 0.005:
-                    delta_xy = delta_xy * min(1.0, 0.055 / dnorm)
+                    delta_xy = delta_xy * min(1.0, reg_cap_1 / dnorm)
                     t_rem = np.arange(f, n_frames)
                     weight = np.ones(len(t_rem), dtype=float)
                     if has_carry_walk:
@@ -1009,18 +1194,27 @@ def collect_l9(
                     shift = weight[:, None] * delta_xy
                     for k in (0, 1, 4, 5):
                         iter_target[f:, k, :2] += shift
-                    q_prev = witnesses[-1][0] if witnesses else None
+                    q_prev = witnesses[-1][0].copy() if witnesses else None
                     q_seed = qpos0.copy()
                     if q_prev is not None:
+                        q_prev[:2] -= lead0
                         q_seed[ik.root_q : ik.root_q + 7] = q_prev[:7]
                         q_seed[ik.qidx] = q_prev[7:]
                     else:
                         q_seed = scene.data.qpos.copy()
                     tail_fk, tail_q = ik.solve(iter_target[f:], stance[f:], q_seed)
                     tail_fk, tail_q = _blend_ik_seam(ik, q_prev, tail_q, tail_fk, qpos0, n_blend=20)
+                    if mode == "plan_a":
+                        tail_fk[:, :, :2] += lead0
+                        tail_q[:, :2] += lead0
+                        if has_carry_walk:
+                            _apply_rigid_ff_shift(
+                                tail_fk, tail_q, carry_start - f, carry_arr - f, plan_a_extra1
+                            )
                     feasible = np.concatenate((feasible[:f], tail_fk))
                     ik_state = np.concatenate((ik_state[:f], tail_q))
-                    projection = BimanualFeasibleReference(ik, ik_state, feasible, qpos0)
+                    if projection is not None:
+                        projection = BimanualFeasibleReference(ik, ik_state, feasible, qpos0)
 
             # Registration 2: C2-continuous table-docking handoff!
             # Pin the double-support table-phase feet to the EXACT physical landed feet,
@@ -1033,7 +1227,7 @@ def collect_l9(
                 delta_xy = actual_pose[0, :2] - iter_target[f, 0, :2]
                 dnorm = float(np.linalg.norm(delta_xy))
                 if dnorm > 0.005:
-                    delta_xy = delta_xy * min(1.0, 0.070 / dnorm)
+                    delta_xy = delta_xy * min(1.0, reg_cap_2 / dnorm)
                     iter_target[f:, 0, :2] += delta_xy
                     iter_target[f:, 1, :2] += delta_xy
                 for fk in (4, 5):
@@ -1043,18 +1237,23 @@ def collect_l9(
                         scalar_first=True
                     )
                     iter_target[f:, fk] = landed_f
-                q_prev = witnesses[-1][0] if witnesses else None
+                q_prev = witnesses[-1][0].copy() if witnesses else None
                 q_seed = qpos0.copy()
                 if q_prev is not None:
+                    q_prev[:2] -= lead1
                     q_seed[ik.root_q : ik.root_q + 7] = q_prev[:7]
                     q_seed[ik.qidx] = q_prev[7:]
                 else:
                     q_seed = scene.data.qpos.copy()
                 tail_fk, tail_q = ik.solve(iter_target[f:], stance[f:], q_seed)
                 tail_fk, tail_q = _blend_ik_seam(ik, q_prev, tail_q, tail_fk, qpos0, n_blend=24)
+                if mode == "plan_a":
+                    tail_fk[:, :, :2] += lead1
+                    tail_q[:, :2] += lead1
                 feasible = np.concatenate((feasible[:f], tail_fk))
                 ik_state = np.concatenate((ik_state[:f], tail_q))
-                projection = BimanualFeasibleReference(ik, ik_state, feasible, qpos0)
+                if projection is not None:
+                    projection = BimanualFeasibleReference(ik, ik_state, feasible, qpos0)
 
             # Inter-stage dynamic retargeting: after basket settles on randomized table,
             # retarget Stage-2 apple grasp to ACTUAL randomized apple XY AND drop to ACTUAL
@@ -1130,24 +1329,32 @@ def collect_l9(
                         iter_target[sel_tr, a_body, 2] += z_boost * bell + end_lift
                         iter_target[t_idx > t_end_f, a_body, 2] += 0.025
 
-                q_prev = witnesses[-1][0] if witnesses else None
+                q_prev = witnesses[-1][0].copy() if witnesses else None
                 q_seed = qpos0.copy()
                 if q_prev is not None:
+                    q_prev[:2] -= lead1
                     q_seed[ik.root_q : ik.root_q + 7] = q_prev[:7]
                     q_seed[ik.qidx] = q_prev[7:]
                 else:
                     q_seed = scene.data.qpos.copy()
                 tail_fk, tail_q = ik.solve(iter_target[f:], stance[f:], q_seed)
                 tail_fk, tail_q = _blend_ik_seam(ik, q_prev, tail_q, tail_fk, qpos0, n_blend=16)
+                if mode == "plan_a":
+                    tail_fk[:, :, :2] += lead1
+                    tail_q[:, :2] += lead1
                 feasible = np.concatenate((feasible[:f], tail_fk))
                 ik_state = np.concatenate((ik_state[:f], tail_q))
-                projection = BimanualFeasibleReference(ik, ik_state, feasible, qpos0)
+                if projection is not None:
+                    projection = BimanualFeasibleReference(ik, ik_state, feasible, qpos0)
 
             # Determine active walking vs standing manipulation mode.
             in_approach = has_approach and f <= arrival_frame
             in_carry_walk = has_carry_walk and carry_start <= f <= carry_arr
             walking = in_approach or in_carry_walk
-            if in_approach:
+            if mode == "plan_a":
+                # Pure 1D sliding window: never clamp lookahead mid-episode.
+                end = n_frames - 1
+            elif in_approach:
                 end = arrival_frame
             elif in_carry_walk and f < carry_arr - 8:
                 # Only clamp lookahead during stepping; release the clamp on final deceleration
@@ -1209,19 +1416,43 @@ def collect_l9(
                 wrist_fb[0] *= 0.8
                 wrist_fb[1] *= 0.8
 
-            window, joint_window = projection.window(
-                indices,
-                w_offsets,
-                nav_vel,
-                previous_joints=witnesses[-1][0, 7:] if witnesses else None,
-            )
+            if mode == "plan_a":
+                # RoboHome-style pure open-loop reference: no hidden per-tick lookahead feedback.
+                nav_vel = np.zeros(2)
+                nav_log.append(nav_vel)
+                window = feasible[indices].copy()
+                joint_window = ik_state[indices].copy()
+            else:
+                if mode == "plan_b" and not standing_nav_vel and not walking:
+                    nav_vel = np.zeros(2)
+                nav_log.append(np.asarray(nav_vel, dtype=float).copy())
+                window, joint_window = projection.window(
+                    indices,
+                    w_offsets,
+                    nav_vel,
+                    previous_joints=witnesses[-1][0, 7:] if witnesses else None,
+                )
             windows.append(window)
             witnesses.append(joint_window)
             action = controller.act(window)
             actions.append(action.copy())
             scene.step(action, hand[f])
 
-        rows.append(_observe(scene))
+        if mode == "plan_a":
+            # Acceptance rows come from the pure 1D sliding-window replay (VLA deployment path).
+            cmd_seq = np.asarray(windows)[:, 0]
+            q_seq = np.asarray(witnesses)[:, 0]
+            T_a = len(cmd_seq)
+            rows, actions, _, _ = _replay_sliding_window_1d(
+                scene, controller, initial_state, cmd_seq, hand[:T_a]
+            )
+            idx_mat = np.minimum(
+                np.arange(T_a)[:, None] + np.arange(FUTURE + 1)[None, :], T_a - 1
+            )
+            windows = list(cmd_seq[idx_mat])
+            witnesses = list(q_seq[idx_mat])
+        else:
+            rows.append(_observe(scene))
         arr_info = arrival(rows[arrival_frame]["actual"][0], goal0, stand)
         carry_arr_info = arrival(rows[carry_arr]["actual"][0], carry_goal, dock_stand)
         audit = _evaluate_l9(
@@ -1258,6 +1489,9 @@ def collect_l9(
             iter_target,
             apple_shift_xy,
             basket_shift_xy,
+            nav_log,
+            plan_a_extra0.copy(),
+            plan_a_extra1.copy(),
         )
         score = (
             int(audit["passed"]),
@@ -1269,14 +1503,53 @@ def collect_l9(
             best_score = score
         if audit["passed"] or attempt == rounds:
             break
+        if mode == "plan_a":
+            # RoboHome-style decoupled rollback: adjust open-loop rigid velocity feedforward
+            # and wrist targets, then re-execute pure 1D sliding-window replay.
+            prev_applied = np.zeros(2, dtype=float)
+            if has_approach:
+                err0 = rows[arrival_frame]["actual"][0, :2] - np.asarray(goal0[:2], dtype=float)
+                if not arr_info["passed"] or float(np.linalg.norm(err0)) > 0.045:
+                    new_e0 = plan_a_extra0 - 2.1 * err0
+                    n0 = float(np.linalg.norm(new_e0))
+                    clamped0 = new_e0 * min(1.0, 0.70 / max(n0, 1e-9))
+                    prev_applied = clamped0 - plan_a_extra0
+                    plan_a_extra0 = clamped0
+            if has_carry_walk:
+                err1 = (
+                    rows[carry_arr]["actual"][0, :2]
+                    - np.asarray(carry_goal[:2], dtype=float)
+                    + 0.45 * prev_applied
+                )
+                if not carry_arr_info["passed"] or float(np.linalg.norm(err1)) > 0.055:
+                    new_e1 = plan_a_extra1 - 2.1 * err1
+                    n1 = float(np.linalg.norm(new_e1))
+                    plan_a_extra1 = new_e1 * min(1.0, 0.75 / max(n1, 1e-9))
+            if arr_info["passed"] and (
+                not audit["checks"]["basket_lifted"] or not audit["checks"]["basket_on_table"]
+            ):
+                _apply_wrist_compensation(
+                    working_target, b_body, b_err, b_grasp, manip_start + 15, carry_start
+                )
+                cached_base_ik = None
+            if carry_arr_info["passed"] and (
+                not audit["checks"]["apple_lifted"] or not audit["checks"]["apple_in_basket"]
+            ):
+                _apply_wrist_compensation(
+                    working_target, a_body, a_err, a_grasp, basket_settle_frame + 5, a_rel
+                )
+                cached_base_ik = None
+            continue
         if not audit["checks"]["basket_lifted"] or not audit["checks"]["basket_on_table"]:
             _apply_wrist_compensation(
                 working_target, b_body, b_err, b_grasp, manip_start + 15, carry_start
             )
+            cached_base_ik = None
         if not audit["checks"]["apple_lifted"] or not audit["checks"]["apple_in_basket"]:
             _apply_wrist_compensation(
                 working_target, a_body, a_err, a_grasp, basket_settle_frame + 5, a_rel
             )
+            cached_base_ik = None
 
     (
         audit,
@@ -1289,6 +1562,9 @@ def collect_l9(
         final_target,
         apple_shift_xy,
         basket_shift_xy,
+        final_nav_log,
+        best_extra0,
+        best_extra1,
     ) = best_result
 
     # Deterministic replay + 200 Hz interfoot & foot-audit verification
@@ -1335,7 +1611,86 @@ def collect_l9(
         manip_start,
         (carry_start, carry_arr),
     )
-    fk_cert = _fk_certificate(scene, windows, witnesses)
+    if mode == "plan_a":
+        cmd_1d = np.asarray(windows)[:, 0]
+        q_1d = np.asarray(witnesses)[:, 0]
+        fk_cert = _fk_certificate_1d(scene, cmd_1d, q_1d)
+        sliding = {
+            "mode": "plan_a",
+            "pure_1d_open_loop": True,
+            "plan_a_extras_xy_m": [
+                best_extra0.tolist(),
+                best_extra1.tolist(),
+            ],
+            "fk_certificate_1d": fk_cert,
+            "gate_passed": bool(
+                replay_audit["passed"]
+                and deterministic
+                and fk_cert["passed"]
+                and float(foot_forces.max(initial=0.0)) <= 1.0
+            ),
+        }
+    else:
+        fk_cert = _fk_certificate(scene, windows, witnesses)
+        sliding = None
+    if mode == "plan_b":
+        T_all = len(actions)
+        nav_arr = np.asarray(final_nav_log, dtype=float)
+        cmd_int, q_int, cum_xy = reconstruct_plan_b_1d(windows, witnesses, nav_arr)
+        fk_1d = _fk_certificate_1d(scene, cmd_int, q_int)
+        args_eval = (
+            stages,
+            anchors["basket"][:3],
+            anchors["apple"][:3],
+            manip_start,
+            (carry_start, carry_arr),
+        )
+        rows_b1, actions_b1, ff_b1, _ = _replay_sliding_window_1d(
+            scene, controller, initial_state, cmd_int, hand[:T_all]
+        )
+        aud_b1 = _evaluate_l9(
+            rows_b1,
+            arrival(rows_b1[arrival_frame]["actual"][0], goal0, stand),
+            arrival(rows_b1[carry_arr]["actual"][0], carry_goal, dock_stand),
+            *args_eval,
+        )
+        rows_b2, ff_b2 = _replay_chunked_local_integral(
+            scene,
+            controller,
+            initial_state,
+            np.asarray(windows)[:, 0],
+            nav_arr,
+            hand[:T_all],
+        )
+        aud_b2 = _evaluate_l9(
+            rows_b2,
+            arrival(rows_b2[arrival_frame]["actual"][0], goal0, stand),
+            arrival(rows_b2[carry_arr]["actual"][0], carry_goal, dock_stand),
+            *args_eval,
+        )
+        sliding = {
+            "mode": "plan_b",
+            "integrated_nav_total_xy_m": cum_xy[-1].tolist(),
+            "integrated_nav_peak_abs_xy_m": float(np.abs(cum_xy).max()),
+            "fk_certificate_1d": fk_1d,
+            "b1_full_episode_1d": {
+                "passed": bool(aud_b1["passed"] and ff_b1.max(initial=0.0) <= 1.0),
+                "failed_checks": [k for k, v in aud_b1["checks"].items() if not v],
+                "hold_ticks": aud_b1["max_success_hold_ticks"],
+                "interfoot_peak_200hz_N": float(ff_b1.max(initial=0.0)),
+            },
+            "b2_chunked_local_integral": {
+                "passed": bool(aud_b2["passed"] and ff_b2.max(initial=0.0) <= 1.0),
+                "failed_checks": [k for k, v in aud_b2["checks"].items() if not v],
+                "hold_ticks": aud_b2["max_success_hold_ticks"],
+                "interfoot_peak_200hz_N": float(ff_b2.max(initial=0.0)),
+                "chunk_horizon": 50,
+                "chunk_exec": 15,
+            },
+            "gate_passed": bool(
+                aud_b2["passed"] and ff_b2.max(initial=0.0) <= 1.0 and fk_1d["passed"]
+            ),
+        }
 
     actual_arr = np.stack([r["actual"] for r in replay_rows])
     ground_arr = np.stack([r["foot_ground_N"] for r in replay_rows])
@@ -1367,6 +1722,8 @@ def collect_l9(
         )
 
     if video:
+        if mode == "plan_b":
+            _render_video(scene, actions_b1, hand, initial_state, out / "replay_b1_1d.mp4")
         _render_video(scene, actions, hand, initial_state, out / "replay.mp4")
 
     accepted = bool(
@@ -1375,8 +1732,12 @@ def collect_l9(
         and fk_cert["passed"]
         and float(foot_forces.max(initial=0.0)) <= 1.0
     )
+    if sliding is not None:
+        accepted = bool(accepted and sliding["gate_passed"])
     report = {
         "task": TASK,
+        "mode": mode,
+        "sliding_window": sliding,
         "episode_index": skill["provenance"]["episode_index"],
         "instruction": skill["provenance"]["instruction"],
         "accepted": accepted,
@@ -1454,6 +1815,17 @@ def main():
         help="Randomize robot spawn + table + ground basket + apple jointly using --seed.",
     )
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument(
+        "--mode",
+        choices=("online", "plan_a", "plan_b"),
+        default="online",
+        help="online: live-feedback packets; plan_a: pure 1D open-loop; plan_b: nav_vel integral.",
+    )
+    parser.add_argument(
+        "--no-standing-nav-vel",
+        action="store_true",
+        help="In plan_b mode, zero nav_vel during standing manipulation phases.",
+    )
     parser.add_argument("--video", action="store_true")
     parser.add_argument("--foot-audit", action="store_true")
     args = parser.parse_args()
@@ -1481,6 +1853,8 @@ def main():
         seed=args.seed,
         randomize_scene=args.randomize_scene,
         rounds=args.rounds,
+        mode=args.mode,
+        standing_nav_vel=not args.no_standing_nav_vel,
         foot_audit=args.foot_audit,
         video=args.video,
     )
