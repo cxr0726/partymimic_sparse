@@ -81,10 +81,46 @@ class SlidingReferenceTest(unittest.TestCase):
             for original, archived in zip((cmd, q, nav, hand), trace[:4], strict=True):
                 np.testing.assert_array_equal(original, archived)
             self.assertEqual(metadata, trace.metadata)
+            self.assertIsNone(trace.teacher_windows)
+            self.assertIsNone(trace.teacher_indices)
 
             with self.assertRaisesRegex(ValueError, "navigation velocity"):
                 save_online_reference(path, cmd, q, nav[:-1], hand, metadata)
             np.testing.assert_array_equal(load_online_reference(path).nav_vel, nav)
-            np.savez(path, version=2)
+            np.savez(path, version=99)
             with self.assertRaisesRegex(ValueError, "archive version"):
                 load_online_reference(path)
+
+    def test_teacher_archive_keeps_actual_clamped_preview_indices(self):
+        cmd, q, nav, hand = self.sample(20)
+        indices = sliding_indices(len(cmd))
+        indices[:6] = np.minimum(indices[:6], 7)
+        teacher = cmd[indices]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "online.npz"
+            save_online_reference(
+                path,
+                cmd,
+                q,
+                nav,
+                hand,
+                {},
+                teacher_windows=teacher,
+                teacher_indices=indices,
+            )
+            trace = load_online_reference(path)
+            np.testing.assert_array_equal(trace.teacher_windows, teacher)
+            np.testing.assert_array_equal(trace.teacher_indices, indices)
+
+            teacher[0, 0, 0, 0] += 0.01
+            with self.assertRaisesRegex(ValueError, "current frames"):
+                save_online_reference(
+                    path,
+                    cmd,
+                    q,
+                    nav,
+                    hand,
+                    {},
+                    teacher_windows=teacher,
+                    teacher_indices=indices,
+                )

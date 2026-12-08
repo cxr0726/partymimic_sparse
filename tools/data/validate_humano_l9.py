@@ -92,6 +92,10 @@ def summarize(case, mode, report):
         ],
         "sliding_window_checks": checks,
         "sliding_window_gate": sliding.get("gate_passed"),
+        "selected_method": sliding.get("selected_method"),
+        "wrist_candidates": [
+            (v["method"], v["passed"]) for v in sliding.get("wrist_candidates", [])
+        ],
         "report": f"{mode}/{case['case']}/report.json",
     }
 
@@ -156,6 +160,8 @@ def run_case(case, mode, args, env):
                     "--archive",
                     str(archive),
                     "--save-reference",
+                    *(["--refine-wrist"] if args.refine_wrist else []),
+                    *(["--refine-dock"] if args.refine_dock else []),
                     "--out",
                     str(output),
                 ],
@@ -165,8 +171,12 @@ def run_case(case, mode, args, env):
             )
         else:
             options = ["--mode", mode]
+            if mode == "online" and args.record_online:
+                options.append("--record-online")
             if mode == "plan_a":
                 options.append("--save-reference")
+                if args.corrective_dock:
+                    options.append("--corrective-dock")
             if args.foot_audit or (
                 args.online_baseline is not None and mode == "online"
             ):
@@ -219,13 +229,35 @@ def main():
     parser.add_argument(
         "--online-baseline", type=Path, help="Directory with historical case reports."
     )
+    parser.add_argument(
+        "--refine-dock",
+        action="store_true",
+        help="Also recover docking error with measured offline grasp adjustment.",
+    )
+    parser.add_argument(
+        "--corrective-dock",
+        action="store_true",
+        help="Try offline measured-stance correction in Plan A.",
+    )
     parser.add_argument("--foot-audit", action="store_true")
+    parser.add_argument(
+        "--refine-wrist",
+        action="store_true",
+        help="Test offline Plan B wrist refinements.",
+    )
+    parser.add_argument(
+        "--record-online",
+        action="store_true",
+        help="Archive online commands for offline reuse.",
+    )
     parser.add_argument(
         "--archive-root",
         type=Path,
         help="Replay existing per-case online archives instead of recording them for Plan B.",
     )
     args = parser.parse_args()
+    if args.refine_dock and not args.refine_wrist:
+        parser.error("--refine-dock requires --refine-wrist")
 
     try:
         cases = load_cases(args.manifest, args.case)

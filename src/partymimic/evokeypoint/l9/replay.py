@@ -16,6 +16,8 @@ class OnlineReference(NamedTuple):
     nav_vel: np.ndarray
     hand: np.ndarray
     metadata: dict
+    teacher_windows: np.ndarray | None = None
+    teacher_indices: np.ndarray | None = None
 
 
 def sliding_indices(length, future=10):
@@ -84,7 +86,35 @@ def chunked_navigation_windows(
     return packets, witnesses
 
 
-def save_online_reference(path, cmd0, witness0, nav_vel, hand, metadata):
+def _teacher_packets(length, windows, indices):
+    if windows is None and indices is None:
+        return {}
+    packets = _array(windows, (length, 11, 6, 7), "teacher windows")
+    frame_ids = np.asarray(indices)
+    timeline = sliding_indices(length)
+    if (
+        frame_ids.shape != timeline.shape
+        or not np.issubdtype(frame_ids.dtype, np.integer)
+        or not np.array_equal(frame_ids[:, 0], timeline[:, 0])
+        or np.any(frame_ids < timeline[:, :1])
+        or np.any(frame_ids > timeline)
+        or np.any(np.diff(frame_ids, axis=1) < 0)
+    ):
+        raise ValueError("Expected valid teacher indices for each 11-frame packet")
+    return {"teacher_windows": packets, "teacher_indices": frame_ids}
+
+
+def save_online_reference(
+    path,
+    cmd0,
+    witness0,
+    nav_vel,
+    hand,
+    metadata,
+    *,
+    teacher_windows=None,
+    teacher_indices=None,
+):
     """Atomically save the selected online rollout's inputs for independent replay."""
     path = Path(path)
     poses = _poses(cmd0)
@@ -92,6 +122,9 @@ def save_online_reference(path, cmd0, witness0, nav_vel, hand, metadata):
     witness = _array(witness0, (length, 36), "FK witnesses")
     velocity = _array(nav_vel, (length, 2), "world XY navigation velocity")
     hands = _array(hand, (length, 2), "hand commands")
+    teacher = _teacher_packets(length, teacher_windows, teacher_indices)
+    if teacher and not np.array_equal(teacher["teacher_windows"][:, 0], poses):
+        raise ValueError("Teacher current frames differ from the archived command")
     if not isinstance(metadata, dict):
         raise TypeError("Expected a metadata object")
     payload = json.dumps(metadata, sort_keys=True, allow_nan=False)
@@ -99,12 +132,13 @@ def save_online_reference(path, cmd0, witness0, nav_vel, hand, metadata):
         archive = Path(staging) / "reference.npz"
         np.savez_compressed(
             archive,
-            version=1,
+            version=2 if teacher else 1,
             cmd0=poses,
             witness0=witness,
             nav_vel=velocity,
             hand=hands,
             metadata=payload,
+            **teacher,
         )
         archive.replace(path)
 
@@ -112,17 +146,28 @@ def save_online_reference(path, cmd0, witness0, nav_vel, hand, metadata):
 def load_online_reference(path):
     """Read a versioned, pickle-free reference archive and validate its frame clock."""
     with np.load(path, allow_pickle=False) as archive:
-        if archive["version"].item() != 1:
+        version = archive["version"].item()
+        if version not in (1, 2):
             raise ValueError("Unsupported online reference archive version")
         metadata = json.loads(archive["metadata"].item())
         if not isinstance(metadata, dict):
             raise TypeError("Expected a metadata object")
         poses = _poses(archive["cmd0"])
         length = len(poses)
+        teacher = (
+            _teacher_packets(
+                length, archive["teacher_windows"], archive["teacher_indices"]
+            )
+            if version == 2
+            else {}
+        )
+        if teacher and not np.array_equal(teacher["teacher_windows"][:, 0], poses):
+            raise ValueError("Teacher current frames differ from the archived command")
         return OnlineReference(
             poses,
             _array(archive["witness0"], (length, 36), "FK witnesses"),
             _array(archive["nav_vel"], (length, 2), "world XY navigation velocity"),
             _array(archive["hand"], (length, 2), "hand commands"),
             metadata,
+            **teacher,
         )

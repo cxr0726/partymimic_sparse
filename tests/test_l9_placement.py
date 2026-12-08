@@ -1,0 +1,74 @@
+"""Bakes a bounded pre-release correction only when replay confirms a held apple."""
+
+import unittest
+
+import numpy as np
+
+from partymimic.evokeypoint.l9.placement import (
+    apple_grasp_offsets,
+    apple_release_offsets,
+    wrist_phase_ids,
+)
+
+
+class OfflinePlacementTest(unittest.TestCase):
+    def test_release_moves_apple_towards_pocket_and_preserves_other_wrist(self):
+        release = 45
+        # Basket x faces world y. Local (-0.104, -0.025, 0.116) -> world.
+        root2 = np.sqrt(0.5)
+        basket = np.array([0, 0, 0, root2, 0, 0, root2])
+        rows = [
+            {
+                "apple": np.array([0.025, -0.104, 0.116, 1, 0, 0, 0]),
+                "basket": basket,
+                "basket_on_table": True,
+                "apple_right_N": 6.0,
+            }
+            for _ in range(80)
+        ]
+        offsets, report = apple_release_offsets(rows, release, 1)
+        np.testing.assert_allclose(
+            report["requested_apple_delta_basket_m"], [0.038, 0, -0.011]
+        )
+        np.testing.assert_allclose(offsets[release, 1], [0, 0.038, -0.011], atol=1e-9)
+        np.testing.assert_array_equal(offsets[:, 0], 0)
+        np.testing.assert_array_equal(offsets[: release - 29], 0)
+        np.testing.assert_array_equal(offsets[release + 21 :], 0)
+        for row in rows:
+            row["apple_right_N"] = 0.0
+        self.assertIsNone(apple_release_offsets(rows, release, 1))
+
+    def test_grasp_removes_common_scene_translation(self):
+        actual = np.zeros((6, 7))
+        posed = actual.copy()
+        posed[3, :3] = [1.08, 0.98, 1.0]
+        teacher = [{"actual": posed, "apple": np.ones(7)} for _ in range(100)]
+        replay = [{"actual": actual, "apple": np.zeros(7)} for _ in range(100)]
+        offsets, delta = apple_grasp_offsets(teacher, replay, 44, 1)
+        np.testing.assert_allclose(delta, [0.08, -0.02, 0])
+        np.testing.assert_allclose(offsets[44, 1], delta)
+        np.testing.assert_array_equal(offsets[:, 0], 0.0)
+        np.testing.assert_array_equal(offsets[:12], 0.0)
+        np.testing.assert_array_equal(offsets[96:], 0.0)
+
+    def test_phases_split_apple_and_basket_operations_on_same_side(self):
+        phases = wrist_phase_ids(
+            105,
+            {
+                "manip_start_frame": 10,
+                "carry_start_frame": 35,
+                "carry_arrival_frame": 52,
+            },
+            {"basket_release": 61, "basket_settle": 72, "apple_release": 88},
+            0,
+            0,
+        )
+        np.testing.assert_array_equal(phases[10:35, 0], 1)
+        np.testing.assert_array_equal(phases[35:53], 0)
+        np.testing.assert_array_equal(phases[53:72, 0], 2)
+        np.testing.assert_array_equal(phases[72:104, 0], 3)
+        np.testing.assert_array_equal(phases[:, 1], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

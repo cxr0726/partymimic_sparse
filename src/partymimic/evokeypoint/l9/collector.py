@@ -642,7 +642,14 @@ def _fk_certificate_1d(scene: L9Scene, cmd_seq, q_seq):
 
 
 def _replay_packets(
-    scene, controller, initial_state, packets, hand, *, foot_audit=False
+    scene,
+    controller,
+    initial_state,
+    packets,
+    hand,
+    *,
+    foot_audit=False,
+    snapshot_frame=None,
 ):
     """Replay a frozen packet sequence. Recompute motor commands from policy observations."""
     scene.restore(initial_state)
@@ -657,6 +664,8 @@ def _replay_packets(
 
     for frame, (packet, hands) in enumerate(zip(packets, hand, strict=True)):
         rows.append(_observe(scene))
+        if frame == snapshot_frame:
+            rows[-1]["qpos"] = scene.data.qpos.copy()
         if sensor is not None:
             soles.append(sensor.measure(scene))
         action = controller.act(packet)
@@ -830,12 +839,15 @@ def collect_l9(
     mode: str = "online",
     record_online: bool = False,
     save_reference: bool = False,
+    corrective_dock: bool = False,
     foot_audit: bool = True,
     video: bool = False,
 ):
     """Generate L-9 feedback packets or select a certified open-loop sequence."""
     if mode not in ("online", "plan_a"):
         raise ValueError(f"Unsupported L-9 collection mode: {mode}")
+    if corrective_dock and mode != "plan_a":
+        raise ValueError("A corrective dock candidate requires mode=plan_a")
     if record_online and mode != "online":
         raise ValueError("Online capture requires mode=online")
     open_loop = mode != "online"
@@ -1164,6 +1176,8 @@ def collect_l9(
 
     best_result = None
     best_score = None
+    dock_seed = None
+    dock_seed_score = None
     attempt_logs = []
     working_target = target.copy()
     stations_xy = np.zeros((2, 2))
@@ -1249,6 +1263,7 @@ def collect_l9(
         windows = []
         witnesses = []
         nav_log = []
+        teacher_index_log = []
         wrist_fb = [np.zeros(3), np.zeros(3)]
         handoff0_done = False
         carry_handoff_done = False
@@ -1524,6 +1539,7 @@ def collect_l9(
 
                 if record_online:
                     nav_log.append(nav_vel.copy())
+                    teacher_index_log.append(indices.copy())
                 window, joint_window = projection.window(
                     indices,
                     w_offsets,
@@ -1543,7 +1559,12 @@ def collect_l9(
             windows = sliding_windows(cmd_seq, FUTURE)
             witnesses = q_seq
             rows, actions, candidate_forces, _ = _replay_packets(
-                scene, controller, initial_state, windows, hand
+                scene,
+                controller,
+                initial_state,
+                windows,
+                hand,
+                snapshot_frame=carry_arr if corrective_dock else None,
             )
             candidate_peak = float(candidate_forces.max(initial=0.0))
             candidate_fk = _fk_certificate_1d(scene, cmd_seq, q_seq)
@@ -1622,6 +1643,7 @@ def collect_l9(
             apple_shift_xy,
             basket_shift_xy,
             nav_log,
+            teacher_index_log,
             timing,
             stations_xy.copy(),
             wrist_delta.copy(),
@@ -1632,6 +1654,22 @@ def collect_l9(
             sum(int(v) for v in audit["checks"].values()),
             audit["max_success_hold_ticks"],
         )
+        checks = audit["checks"]
+        if (
+            corrective_dock
+            and has_carry_walk
+            and (
+                checks["arrived_at_stance"]
+                and checks["basket_lifted"]
+                and not checks["arrived_at_table"]
+                and checks["standing"]
+            )
+        ):
+            # Preserve the best early starting point, before more drastic gait
+            # changes. If early stages fail, later candidates may still qualify.
+            docking_score = (attempt < 2, *score)
+            if dock_seed is None or docking_score > dock_seed_score:
+                dock_seed, dock_seed_score = cand, docking_score
         if best_result is None or score > best_score:
             best_result = cand
             best_score = score
@@ -1720,6 +1758,140 @@ def collect_l9(
             )
             cached_base_ik = None
 
+    corrective_audits = []
+    corrective_diagnostics = None
+    if dock_seed is not None and not best_score[0]:
+        from .docking import try_measured_docking
+
+        (
+            _,
+            _,
+            _,
+            seed_rows,
+            _,
+            seed_windows,
+            seed_witness,
+            seed_target,
+            seed_apple_shift,
+            seed_basket_shift,
+            seed_nav,
+            seed_teacher_indices,
+            seed_timeline,
+            seed_stations,
+            seed_wrists,
+            seed_gait,
+        ) = dock_seed
+        source = _Timeline(*seed_timeline)
+        frames = {
+            "carry_arrival_frame": source.carry_arr,
+            "basket_release_frame": source.b_rel,
+            "apple_grasp_frame": source.a_grasp,
+            "apple_release_frame": source.a_rel,
+            "basket_settle_frame": source.basket_settle_frame,
+        }
+
+        def audit_docking(cmd, witness, hand, frames):
+            packets = sliding_windows(cmd, FUTURE)
+            result, motors, forces, _ = _replay_packets(
+                scene, controller, initial_state, packets, hand
+            )
+            d = frames["carry_arrival_frame"]
+            arr = arrival(result[source.arrival_frame]["actual"][0], goal0, stand)
+            dock = arrival(result[d]["actual"][0], carry_goal, dock_stand)
+            task = _evaluate_l9(
+                result,
+                arr,
+                dock,
+                stages,
+                anchors["basket"][:3],
+                anchors["apple"][:3],
+                source.manip_start,
+                (source.carry_start, d),
+            )
+            fk = _fk_certificate_1d(scene, cmd, witness)
+            peak = float(forces.max(initial=0))
+            passed = bool(
+                task["passed"]
+                and fk["passed"]
+                and peak <= 1.0
+                and task["peak_robot_table_N"] <= 1.0
+            )
+            corrective_audits.append(
+                {
+                    "passed": passed,
+                    "table_arrival": dock,
+                    "failed_checks": [
+                        name for name, ok in task["checks"].items() if not ok
+                    ],
+                    "interfoot_peak_N": peak,
+                    "peak_robot_table_N": task["peak_robot_table_N"],
+                    "fk_passed": fk["passed"],
+                }
+            )
+            return {
+                "rows": result,
+                "actions": motors,
+                "task": task,
+                "arrival": dock,
+                "approach_arrival": arr,
+                "interfoot_peak_N": peak,
+                "fk_passed": fk["passed"],
+            }
+
+        arrived = seed_rows[source.carry_arr]
+        adjusted = try_measured_docking(
+            ik=ik,
+            qpos0=qpos0,
+            cmd=seed_windows[:, 0],
+            witness=seed_witness,
+            target=seed_target,
+            stance=source.stance,
+            hand=source.hand,
+            frames=frames,
+            arrived_pose=arrived["actual"],
+            arrived_qpos=arrived["qpos"],
+            dock_goal=carry_goal,
+            table=table_act,
+            table_size=table_size,
+            basket_body=b_body,
+            apple_body=a_body,
+            join_to_place=_join_carry_to_place,
+            blend_seam=_blend_ik_seam,
+            audit_candidate=audit_docking,
+        )
+        if adjusted is not None:
+            shifted = adjusted.frames
+            new_timing = source._replace(
+                target=adjusted.target,
+                stance=adjusted.stance,
+                hand=adjusted.hand,
+                carry_arr=shifted["carry_arrival_frame"],
+                b_rel=shifted["basket_release_frame"],
+                a_grasp=shifted["apple_grasp_frame"],
+                a_rel=shifted["apple_release_frame"],
+                basket_settle_frame=shifted["basket_settle_frame"],
+            )
+            result = adjusted.audit
+            best_result = (
+                result["task"],
+                result["approach_arrival"],
+                result["arrival"],
+                result["rows"],
+                result["actions"],
+                sliding_windows(adjusted.cmd, FUTURE),
+                adjusted.witness,
+                adjusted.target,
+                seed_apple_shift,
+                seed_basket_shift,
+                seed_nav,
+                seed_teacher_indices,
+                new_timing,
+                seed_stations,
+                seed_wrists,
+                seed_gait,
+            )
+            corrective_diagnostics = adjusted.diagnostics
+
     (
         audit,
         arr_info,
@@ -1732,6 +1904,7 @@ def collect_l9(
         apple_shift_xy,
         basket_shift_xy,
         final_nav_log,
+        teacher_index_log,
         timing,
         selected_stations,
         selected_wrists,
@@ -1806,6 +1979,12 @@ def collect_l9(
                 and float(foot_forces.max(initial=0.0)) <= 1.0
             ),
         }
+        if corrective_dock:
+            sliding["measured_docking"] = {
+                "used": corrective_diagnostics is not None,
+                "selected": corrective_diagnostics,
+                "candidates": corrective_audits,
+            }
     else:
         fk_cert = _fk_certificate(scene, windows, witnesses)
         sliding = None
@@ -1921,6 +2100,13 @@ def collect_l9(
             "dock_stand": dock_stand,
             "stages": {"basket_hand": b_hand, "apple_hand": a_hand},
             "timing": report["spawn"],
+            "events": {
+                "basket_grasp": b_grasp,
+                "basket_release": b_rel,
+                "basket_settle": basket_settle_frame,
+                "apple_grasp": a_grasp,
+                "apple_release": a_rel,
+            },
         }
         save_online_reference(
             out / "online_reference.npz",
@@ -1929,6 +2115,8 @@ def collect_l9(
             np.asarray(final_nav_log),
             hand,
             metadata,
+            teacher_windows=np.asarray(windows),
+            teacher_indices=np.asarray(teacher_index_log),
         )
         report["online_archive"] = "online_reference.npz"
     if accepted and save_reference:
@@ -1957,8 +2145,215 @@ def _save_accepted_reference(out, cmd, witness, hand, rows):
     )
 
 
+def _same_replay(first, repeat):
+    rows, actions, forces = first
+    other_rows, other_actions, other_forces = repeat
+    return (
+        np.array_equal(actions, other_actions)
+        and np.array_equal(forces, other_forces)
+        and all(
+            np.array_equal(left[key], right[key])
+            for left, right in zip(rows, other_rows, strict=True)
+            for key in ("actual", "apple", "basket")
+        )
+    )
+
+
+def _wrist_replay_candidate(scene, audit, kind, cmd, witness, diagnostics):
+    fk = _fk_certificate_1d(scene, cmd, witness)
+    record, rows, actions, forces = audit(sliding_windows(cmd, FUTURE), fk)
+    record.update(
+        method=kind,
+        fk_certificate=fk,
+        diagnostics=diagnostics,
+        final_10_apple_in_basket=sum(r["apple_in_basket"] for r in rows[-10:]),
+    )
+    return record, rows, actions, forces, cmd, witness
+
+
+def _refine_archive_wrist(scene, archive, audit, baseline):
+    from .distill import distill_wrist_reference, project_wrist_offsets
+    from .placement import apple_release_offsets, wrist_phase_ids
+
+    cmd, witness = baseline[-2:]
+    info = archive.metadata
+    variants = []
+    events = info.get("events")
+    if events is not None and archive.teacher_windows is not None:
+        phases = wrist_phase_ids(
+            len(cmd),
+            info["timing"],
+            events,
+            info["stages"]["basket_hand"],
+            info["stages"]["apple_hand"],
+        )
+        projected, joints, diagnostics = distill_wrist_reference(
+            scene,
+            cmd,
+            witness,
+            archive.teacher_windows,
+            archive.teacher_indices,
+            phases,
+        )
+        variants.append(
+            _wrist_replay_candidate(
+                scene, audit, "teacher_wrist_consensus", projected, joints, diagnostics
+            )
+        )
+    if baseline[0]["passed"] or any(item[0]["passed"] for item in variants):
+        return variants
+
+    # Target the observed pre-release apple pose only after successful walking,
+    # basket placement and apple lift. Try the measured correction on a frozen
+    # candidate and retain the original B1 trajectory if the predicate fails.
+    parents = [baseline, *variants]
+    release = None if events is None else events["apple_release"]
+    side = info["stages"]["apple_hand"]
+    if release is None:
+        grip = archive.hand[:, side] >= 0.5
+        openings = np.flatnonzero(grip[:-1] & ~grip[1:]) + 1
+        if not len(openings):
+            return variants
+        release = int(openings[-1])
+    for parent in parents:
+        record, rows, _, _, parent_cmd, parent_witness = parent
+        checks = record["replay"]["checks"]
+        if not all(
+            checks[k]
+            for k in (
+                "arrived_at_stance",
+                "arrived_at_table",
+                "basket_on_table",
+                "apple_lifted",
+            )
+        ):
+            continue
+        correction = apple_release_offsets(rows, release, side)
+        if correction is None:
+            continue
+        offsets, diagnostics = correction
+        for gain in (1.0, 0.65, 1.3):
+            poses, joints = project_wrist_offsets(
+                scene, parent_cmd, parent_witness, offsets * gain
+            )
+            item = _wrist_replay_candidate(
+                scene,
+                audit,
+                "apple_release_wrist",
+                poses,
+                joints,
+                {**diagnostics, "gain": gain, "parent": record.get("method", "b1_raw")},
+            )
+            variants.append(item)
+            if item[0]["passed"]:
+                return variants
+    return variants
+
+
+def _refine_archive_dock(scene, archive, audit, baseline, read_teacher):
+    """Evaluate a bounded stage velocity residual before correcting the grasp."""
+    from .distill import project_wrist_offsets
+    from .placement import apple_grasp_offsets, apple_release_offsets
+
+    base_record, base_rows, _, _, base_cmd, base_witness = baseline
+    checks = base_record["replay"]["checks"]
+    events = archive.metadata.get("events")
+    if (
+        archive.teacher_windows is None
+        or events is None
+        or checks["arrived_at_table"]
+        or not (
+            checks["arrived_at_stance"]
+            and checks["basket_lifted"]
+            and checks["standing"]
+        )
+    ):
+        return []
+
+    info = archive.metadata
+    a, b = (info["timing"][key] for key in ("carry_start_frame", "carry_arrival_frame"))
+    if b - a < FUTURE:
+        return []
+    err = np.asarray(info["dock_goal"][:2]) - base_rows[b]["actual"][0, :2]
+    progress = _quintic(np.clip((np.arange(len(base_cmd)) - a) / (b - a), 0, 1))
+    side = info["stages"]["apple_hand"]
+    variants = []
+    teacher = None
+    for gain in (1.4, 2.1, 1.8):
+        terminal = _bounded_vector(err * gain, 0.30)
+        shift = terminal * progress[:, None]
+        cmd = base_cmd.copy()
+        q = base_witness.copy()
+        cmd[:, :, :2] += shift[:, None, :]
+        q[:, :2] += shift
+        diagnostic = {
+            "arrival_error_xy_m": err.tolist(),
+            "integrated_delta_xy_m": terminal.tolist(),
+        }
+        candidate = _wrist_replay_candidate(
+            scene, audit, "dock_velocity", cmd, q, diagnostic
+        )
+        variants.append(candidate)
+        record, rows = candidate[:2]
+        if record["passed"]:
+            return variants
+        achieved = record["replay"]["checks"]
+        if not (achieved["arrived_at_table"] and achieved["basket_on_table"]):
+            continue
+        if teacher is None:
+            teacher = read_teacher()
+        if achieved["apple_lifted"]:
+            offsets = None
+            scales = (1.0,)
+        else:
+            grasp = apple_grasp_offsets(teacher, rows, events["apple_grasp"], side)
+            if grasp is None:
+                continue
+            offsets, delta = grasp
+            diagnostic = {**diagnostic, "apple_grasp_delta_w_m": delta}
+            scales = (1.0, 0.65, 1.3)
+        for scale in scales:
+            poses, joints = cmd, q
+            if offsets is not None:
+                poses, joints = project_wrist_offsets(
+                    scene, poses, joints, offsets * scale
+                )
+            detail = {**diagnostic, "wrist_gain": scale}
+            trial = _wrist_replay_candidate(
+                scene, audit, "dock_and_apple_wrist", poses, joints, detail
+            )
+            variants.append(trial)
+            if trial[0]["passed"]:
+                return variants
+            if trial[0]["replay"]["checks"]["apple_lifted"]:
+                release = apple_release_offsets(trial[1], events["apple_release"], side)
+                if release is None:
+                    continue
+                poses, joints = project_wrist_offsets(scene, poses, joints, release[0])
+                trial = _wrist_replay_candidate(
+                    scene,
+                    audit,
+                    "dock_and_apple_wrist",
+                    poses,
+                    joints,
+                    {**detail, "release": release[1]},
+                )
+                variants.append(trial)
+                if trial[0]["passed"]:
+                    return variants
+    return variants
+
+
 def replay_l9_archive(
-    archive_path, onnx, asset_root, out, *, video=False, save_reference=False
+    archive_path,
+    onnx,
+    asset_root,
+    out,
+    *,
+    video=False,
+    save_reference=False,
+    refine_wrist=False,
+    refine_dock=False,
 ):
     """Reconstruct the archived online commands without running the online collector."""
     started = time.perf_counter()
@@ -2027,16 +2422,58 @@ def replay_l9_archive(
     replay_rows, replay_actions, replay_forces, _ = _replay_packets(
         scene, controller, initial_state, packets, hand
     )
-    deterministic = (
-        np.array_equal(actions, replay_actions)
-        and np.array_equal(forces, replay_forces)
-        and all(
-            np.array_equal(left[key], right[key])
-            for left, right in zip(rows, replay_rows, strict=True)
-            for key in ("actual", "apple", "basket")
-        )
+    deterministic = _same_replay(
+        (rows, actions, forces), (replay_rows, replay_actions, replay_forces)
     )
     b1["passed"] = bool(b1["passed"] and deterministic)
+    selected = b1
+    selected_method = "b1_raw"
+    wrist_variants = []
+    if refine_wrist:
+        baseline = b1, rows, actions, forces, cmd, witness
+        wrist_variants = _refine_archive_wrist(scene, archive, audit, baseline)
+        if (
+            refine_dock
+            and not b1["passed"]
+            and not any(c[0]["passed"] for c in wrist_variants)
+        ):
+
+            def read_teacher():
+                return _replay_packets(
+                    scene, controller, initial_state, archive.teacher_windows, hand
+                )[0]
+
+            wrist_variants.extend(
+                _refine_archive_dock(scene, archive, audit, baseline, read_teacher)
+            )
+        if not b1["passed"]:
+            for (
+                record,
+                cand_rows,
+                cand_act,
+                cand_forces,
+                poses,
+                joints,
+            ) in wrist_variants:
+                if not record["passed"]:
+                    continue
+                replay = _replay_packets(
+                    scene,
+                    controller,
+                    initial_state,
+                    sliding_windows(poses, FUTURE),
+                    hand,
+                )
+                record["deterministic"] = _same_replay(
+                    (cand_rows, cand_act, cand_forces), replay[:3]
+                )
+                record["passed"] = record["passed"] and record["deterministic"]
+                if record["passed"]:
+                    selected, selected_method = record, record["method"]
+                    deterministic = record["deterministic"]
+                    fk = record["fk_certificate"]
+                    cmd, witness, rows, actions = poses, joints, cand_rows, cand_act
+                    break
     b0, _, _, _ = audit(
         sliding_windows(archive.cmd0, FUTURE),
         _fk_certificate_1d(scene, archive.cmd0, archive.witness0),
@@ -2057,18 +2494,18 @@ def replay_l9_archive(
         "task": TASK,
         "episode_index": info["episode_index"],
         "mode": "plan_b",
-        "accepted": b1["passed"],
+        "accepted": selected["passed"],
         "deterministic": bool(deterministic),
         "elapsed_s": round(time.perf_counter() - started, 2),
         "randomization": info["randomization"],
         "reference_certificate": fk,
-        "replay": b1["replay"],
-        "arrival": b1["arrival"],
-        "carry_arrival": b1["carry_arrival"],
-        "interfoot_peak_200hz_N": b1["interfoot_peak_200hz_N"],
+        "replay": selected["replay"],
+        "arrival": selected["arrival"],
+        "carry_arrival": selected["carry_arrival"],
+        "interfoot_peak_200hz_N": selected["interfoot_peak_200hz_N"],
         "sliding_window": {
             "mode": "plan_b",
-            "gate_passed": b1["passed"],
+            "gate_passed": selected["passed"],
             "archive": str(Path(archive_path).resolve()),
             "integrated_nav_total_xy_m": offset[-1].tolist(),
             "integrated_nav_peak_norm_m": float(np.linalg.norm(offset, axis=1).max()),
@@ -2082,6 +2519,11 @@ def replay_l9_archive(
             },
         },
     }
+    if refine_wrist:
+        report["sliding_window"]["selected_method"] = selected_method
+        report["sliding_window"]["wrist_candidates"] = [
+            item[0] for item in wrist_variants
+        ]
     if report["accepted"] and save_reference:
         _save_accepted_reference(out, cmd, witness, hand, rows)
         report["reference_1d"] = "reference_1d.npz"
@@ -2090,7 +2532,9 @@ def replay_l9_archive(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Collect or replay a HUMANO L-9 rollout.")
+    parser = argparse.ArgumentParser(
+        description="Collect or replay a HUMANO L-9 rollout."
+    )
     parser.add_argument("--episode", type=int, default=2, choices=(0, 1, 2))
     parser.add_argument("--data-root", type=Path, default=Path("data/humano_l9"))
     parser.add_argument(
@@ -2114,6 +2558,11 @@ def main():
     )
     parser.add_argument("--rounds", type=int)
     parser.add_argument(
+        "--corrective-dock",
+        action="store_true",
+        help="After A fails to arrive, test a correction from the previously measured stance.",
+    )
+    parser.add_argument(
         "--mode",
         choices=("online", "plan_a", "plan_b"),
         default="online",
@@ -2134,12 +2583,24 @@ def main():
         action="store_true",
         help="Write the 1D command sequence only if its replay passes.",
     )
+    parser.add_argument(
+        "--refine-wrist",
+        action="store_true",
+        help="Test offline wrist candidates on a Plan B archive.",
+    )
+    parser.add_argument(
+        "--refine-dock",
+        action="store_true",
+        help="Also test a measured docking and grasp adjustment if B1 and wrist refinement fail.",
+    )
     parser.add_argument("--video", action="store_true")
     parser.add_argument("--foot-audit", action="store_true")
     args = parser.parse_args()
 
+    if args.refine_dock and not args.refine_wrist:
+        parser.error("--refine-dock requires --refine-wrist")
     if args.mode == "plan_b":
-        if args.archive is None or args.record_online:
+        if args.archive is None or args.record_online or args.corrective_dock:
             parser.error(
                 "plan_b requires --archive from an accepted online --record-online run"
             )
@@ -2150,14 +2611,18 @@ def main():
             args.out,
             video=args.video,
             save_reference=args.save_reference,
+            refine_wrist=args.refine_wrist,
+            refine_dock=args.refine_dock,
         )
+        sliding = report["sliding_window"]
         print(
-            f"L-9 B1 acc={report['accepted']} det={report['deterministic']} "
-            f"fail={report['sliding_window']['b1_full_episode_1d']['failed_checks']}"
+            f"L-9 B selected={sliding.get('selected_method', 'b1_raw')} "
+            f"acc={report['accepted']} det={report['deterministic']} "
+            f"fail={[key for key, ok in report['replay']['checks'].items() if not ok]}"
         )
         raise SystemExit(0 if report["accepted"] else 2)
-    if args.archive is not None:
-        parser.error("--archive requires --mode plan_b")
+    if args.archive is not None or args.refine_wrist:
+        parser.error("--archive and --refine-wrist require --mode plan_b")
 
     skill_path = args.data_root / "skills" / f"episode_{args.episode:06d}.json"
     if not skill_path.exists():
@@ -2185,6 +2650,7 @@ def main():
         mode=args.mode,
         record_online=args.record_online,
         save_reference=args.save_reference,
+        corrective_dock=args.corrective_dock,
         foot_audit=args.foot_audit,
         video=args.video,
     )
