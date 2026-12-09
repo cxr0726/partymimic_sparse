@@ -18,10 +18,36 @@ ACTION_SPACE_ID = 6
 ACTION_SPACE_NAME = "robot_partymimic_sparse5"
 COORDINATE_CONTRACT = "sparse5_chunk_xy_quotient_v1"
 NORMALIZATION_CONTRACT = "quantile_q01_q99_v1"
-PROPRIO_DIM = 34
+RAW_PROPRIO_DIM = 34
+HAND_Q_DIM = 14
+PROPRIO_DIM = 46
 ACTION_DIM = 53
 CHUNK_FRAMES = 50
 IMPEL_DIM = 6
+DEX3_TO_HUMANO_FINGER_ORDER = (3, 4, 5, 6, 0, 1, 2)
+
+
+def compose_humano46_proprio(
+    obs_proprio_34: np.ndarray, obs_hand_q_14: np.ndarray
+) -> np.ndarray:
+    """Compose exact 46D HUMANO (`id=5 robot_sonic_dex3`) canonical G1+Dex3 proprio."""
+    p34 = np.asarray(obs_proprio_34, dtype=np.float32)
+    hq = np.asarray(obs_hand_q_14, dtype=np.float32)
+    single = p34.ndim == 1
+    if single:
+        p34 = p34[None, :]
+        hq = hq[None, :]
+    if p34.ndim != 2 or p34.shape[1] != RAW_PROPRIO_DIM:
+        raise ValueError(f"Expected obs_proprio_34 (N, {RAW_PROPRIO_DIM}), got {p34.shape}.")
+    if hq.ndim != 2 or hq.shape != (len(p34), HAND_Q_DIM):
+        raise ValueError(f"Expected obs_hand_q_14 ({len(p34)}, {HAND_Q_DIM}), got {hq.shape}.")
+    lh_idx = list(DEX3_TO_HUMANO_FINGER_ORDER)
+    rh_idx = [7 + i for i in DEX3_TO_HUMANO_FINGER_ORDER]
+    out = np.concatenate(
+        (p34[:, 0:22], hq[:, lh_idx], p34[:, 22:29], hq[:, rh_idx], p34[:, 31:34]),
+        axis=1,
+    ).astype(np.float32, copy=False)
+    return out[0] if single else out
 
 
 def _quat_wxyz_to_matrix(quat: np.ndarray) -> np.ndarray:
@@ -159,11 +185,12 @@ def _list_col(column, width: int, name: str) -> np.ndarray:
 
 
 def load_sparse5_parquet(path: Path) -> dict[str, np.ndarray]:
-    """Load synchronized world commands, proprio, measured pelvis, IMPEL, and task_index."""
+    """Load synchronized world commands, 46D HUMANO-canonical proprio, measured pelvis, IMPEL, and task_index."""
     import pyarrow.parquet as pq
 
     cols = [
         "obs.proprio",
+        "obs.hand_q",
         "obs.meas_pelvis_pose_w",
         "cmd.ref_kp_pose_w",
         "cmd.hand_action",
@@ -173,8 +200,12 @@ def load_sparse5_parquet(path: Path) -> dict[str, np.ndarray]:
     ]
     table = pq.read_table(path, columns=cols, memory_map=True)
     n = len(table)
+    p34 = _list_col(table["obs.proprio"], RAW_PROPRIO_DIM, "obs.proprio")
+    hq14 = _list_col(table["obs.hand_q"], HAND_Q_DIM, "obs.hand_q")
     return {
-        "proprio": _list_col(table["obs.proprio"], PROPRIO_DIM, "obs.proprio"),
+        "proprio": compose_humano46_proprio(p34, hq14),
+        "proprio_34": p34,
+        "hand_q": hq14,
         "meas_pelvis": _list_col(
             table["obs.meas_pelvis_pose_w"], 7, "obs.meas_pelvis_pose_w"
         ),

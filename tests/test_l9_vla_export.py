@@ -57,6 +57,23 @@ class OpenLambdaSparse5AdapterTest(unittest.TestCase):
             atol=1e-12,
         )
 
+    def test_compose_humano46_proprio_matches_id5_kinematic_order(self):
+        from partymimic.evokeypoint.openlambda_adapter import compose_humano46_proprio
+
+        p34 = np.concatenate(
+            [np.arange(29, dtype=np.float32), [0.3, 0.7, -0.02, 0.04, -0.99]]
+        )
+        hq14 = np.concatenate(
+            [100.0 + np.arange(7, dtype=np.float32), 200.0 + np.arange(7, dtype=np.float32)]
+        )
+        p46 = compose_humano46_proprio(p34, hq14)
+        self.assertEqual(p46.shape, (46,))
+        np.testing.assert_allclose(p46[0:22], np.arange(22, dtype=np.float32))
+        np.testing.assert_allclose(p46[22:29], [103, 104, 105, 106, 100, 101, 102])
+        np.testing.assert_allclose(p46[29:36], np.arange(22, 29, dtype=np.float32))
+        np.testing.assert_allclose(p46[36:43], [203, 204, 205, 206, 200, 201, 202])
+        np.testing.assert_allclose(p46[43:46], [-0.02, 0.04, -0.99], atol=1e-6)
+
 
 class L9VlaExportValidationTest(unittest.TestCase):
     def test_validate_rejects_missing_50_20_pass(self):

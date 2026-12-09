@@ -23,6 +23,7 @@ from ..openlambda_adapter import (
     IMPEL_DIM,
     NORMALIZATION_CONTRACT,
     PROPRIO_DIM,
+    RAW_PROPRIO_DIM,
     encode_chunk_numpy,
     load_sparse5_parquet,
 )
@@ -323,7 +324,7 @@ def export_l9_episode(
     n_frames = len(cmd)
 
     # Preallocate synchronized observation buffers
-    obs_proprio = np.empty((n_frames, PROPRIO_DIM), dtype=np.float32)
+    obs_proprio = np.empty((n_frames, RAW_PROPRIO_DIM), dtype=np.float32)
     obs_qvel = np.empty((n_frames, 29), dtype=np.float32)
     obs_base_ang = np.empty((n_frames, 3), dtype=np.float32)
     obs_base_lin = np.empty((n_frames, 3), dtype=np.float32)
@@ -644,6 +645,8 @@ def export_l9_dataset(
         "video_path": "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4",
         "action_space": ACTION_SPACE_NAME,
         "coordinate_contract": COORDINATE_CONTRACT,
+        "proprio_dim": PROPRIO_DIM,
+        "action_dim": ACTION_DIM,
         "features": {
             VIDEO_KEY: {
                 "dtype": "video",
@@ -657,7 +660,7 @@ def export_l9_dataset(
                     "video.width": EGO_WIDTH,
                 },
             },
-            "obs.proprio": {"dtype": "float32", "shape": [PROPRIO_DIM]},
+            "obs.proprio": {"dtype": "float32", "shape": [RAW_PROPRIO_DIM]},
             "obs.qvel": {"dtype": "float32", "shape": [29]},
             "obs.base_ang_vel_b": {"dtype": "float32", "shape": [3]},
             "obs.base_lin_vel_b": {"dtype": "float32", "shape": [3]},
