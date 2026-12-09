@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -23,6 +24,7 @@ from ..openlambda_adapter import (
     NORMALIZATION_CONTRACT,
     PROPRIO_DIM,
     encode_chunk_numpy,
+    load_sparse5_parquet,
 )
 from ..scene import HAND_CLOSED
 from ..vla_chunk import ReplayChunkSource
@@ -473,11 +475,18 @@ def export_l9_episode(
 
 
 def _quantile_stats(values: np.ndarray) -> dict[str, list[float]]:
-    values = np.asarray(values, dtype=np.float64)
-    if values.ndim != 2 or not len(values) or not np.isfinite(values).all():
+    values = np.asarray(values)
+    if values.ndim != 2 or not len(values):
         raise ValueError("Expected nonempty finite [N, D] array for quantile stats.")
-    q01 = np.quantile(values, 0.01, axis=0)
-    q99 = np.quantile(values, 0.99, axis=0)
+    d = values.shape[1]
+    q01 = np.empty(d, dtype=np.float64)
+    q99 = np.empty(d, dtype=np.float64)
+    # Column-wise float64 quantiles keep peak RAM low even at 100-500+ episodes.
+    for c in range(d):
+        col = np.asarray(values[:, c], dtype=np.float64)
+        if not np.isfinite(col).all():
+            raise ValueError(f"Non-finite values found in column {c} for quantile stats.")
+        q01[c], q99[c] = np.quantile(col, (0.01, 0.99))
     # Matches openlambda/src/openlambda/data/release_data.py verbatim.
     scale = (q99 - q01 + 1e-6) / 2.0
     location = q01 + scale
@@ -489,6 +498,22 @@ def _quantile_stats(values: np.ndarray) -> dict[str, list[float]]:
     }
 
 
+def _export_episode_worker(job: dict[str, Any]) -> dict[str, Any]:
+    ep = export_l9_episode(
+        job["run_dir"],
+        data_root=job["data_root"],
+        onnx=job["onnx"],
+        out_root=job["out_root"],
+        episode_index=job["episode_index"],
+        task_index=job["task_index"],
+        render_rgb=job["render_rgb"],
+    )
+    # Strip large in-memory arrays before IPC return; main process reads Parquet for stats.
+    for key in ("obs_proprio", "obs_meas_pelvis", "cmd_ref_kp", "cmd_hand"):
+        ep.pop(key, None)
+    return ep
+
+
 def export_l9_dataset(
     run_dirs: Sequence[Path | str],
     *,
@@ -497,6 +522,7 @@ def export_l9_dataset(
     out_root: Path | str,
     dataset_name: str = "humano_l9_sparse5",
     render_rgb: bool = True,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Export validated L-9 runs into a LeRobot/OpenLambda Parquet+MP4 dataset."""
     out_root = Path(out_root)
@@ -504,44 +530,76 @@ def export_l9_dataset(
     meta_dir.mkdir(parents=True, exist_ok=True)
 
     task_to_id: dict[str, int] = {}
-    episodes_meta: list[dict[str, Any]] = []
-    all_proprio: list[np.ndarray] = []
-    all_valid_actions: list[np.ndarray] = []
-    total_frames = 0
-
+    jobs: list[dict[str, Any]] = []
     for ep_idx, run_dir in enumerate(run_dirs):
         rep_preview = json.loads((Path(run_dir) / "report.json").read_text(encoding="utf-8"))
         prompt = str(rep_preview["instruction"]).strip()
         if prompt not in task_to_id:
             task_to_id[prompt] = len(task_to_id)
-        t_idx = task_to_id[prompt]
-
-        ep = export_l9_episode(
-            run_dir,
-            data_root=data_root,
-            onnx=onnx,
-            out_root=out_root,
-            episode_index=ep_idx,
-            task_index=t_idx,
-            render_rgb=render_rgb,
+        jobs.append(
+            {
+                "run_dir": str(run_dir),
+                "data_root": str(data_root),
+                "onnx": str(onnx),
+                "out_root": str(out_root),
+                "episode_index": ep_idx,
+                "task_index": task_to_id[prompt],
+                "render_rgb": render_rgb,
+            }
         )
-        all_proprio.append(ep.pop("obs_proprio"))
-        meas_p = ep.pop("obs_meas_pelvis")
-        cmd_kp = ep.pop("cmd_ref_kp")
-        cmd_h = ep.pop("cmd_hand")
 
-        # Collect ALL valid anchored 53D action rows across all legal chunk starts [0..T-1]
-        # (strictly excluding repeated tail-padding rows per Blueprint v2.4 §1.2(2)).
-        T = len(cmd_kp)
+    episodes_by_idx: dict[int, dict[str, Any]] = {}
+    if workers <= 1 or len(jobs) <= 1:
+        for job in jobs:
+            ep = _export_episode_worker(job)
+            episodes_by_idx[ep["episode_index"]] = ep
+            print(
+                f"[export {len(episodes_by_idx)}/{len(jobs)}] ep{ep['episode_index']:04d} "
+                f"({ep['case']}, T={ep['length']}, sync={ep['max_pelvis_sync_err_m']:.1e})",
+                flush=True,
+            )
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_export_episode_worker, job) for job in jobs]
+            for fut in as_completed(futs):
+                ep = fut.result()
+                episodes_by_idx[ep["episode_index"]] = ep
+                print(
+                    f"[export {len(episodes_by_idx)}/{len(jobs)}] ep{ep['episode_index']:04d} "
+                    f"({ep['case']}, T={ep['length']}, sync={ep['max_pelvis_sync_err_m']:.1e})",
+                    flush=True,
+                )
+
+    episodes_meta = [episodes_by_idx[i] for i in range(len(jobs))]
+    total_frames = sum(int(ep["length"]) for ep in episodes_meta)
+
+    # Stream written Parquet files to compute exact q01/q99 over ALL valid anchored 53D rows
+    # (strictly excluding repeated tail-padding rows per Blueprint v2.4 §1.2(2)).
+    total_valid_rows = sum(
+        int(ep["length"]) * CHUNK_FRAMES
+        - (min(int(ep["length"]), CHUNK_FRAMES) * (min(int(ep["length"]), CHUNK_FRAMES) - 1)) // 2
+        for ep in episodes_meta
+    )
+    proprio_cat = np.empty((total_frames, PROPRIO_DIM), dtype=np.float32)
+    actions_cat = np.empty((total_valid_rows, ACTION_DIM), dtype=np.float32)
+    p_cursor = 0
+    a_cursor = 0
+    for ep in episodes_meta:
+        pq_data = load_sparse5_parquet(out_root / ep["parquet"])
+        T = len(pq_data["proprio"])
+        proprio_cat[p_cursor : p_cursor + T] = pq_data["proprio"]
+        p_cursor += T
+        meas_p = pq_data["meas_pelvis"]
+        cmd_kp = pq_data["cmd_ref_kp"]
+        cmd_h = pq_data["cmd_hand"]
         for start in range(T):
             end = min(start + CHUNK_FRAMES, T)
-            chunk = encode_chunk_numpy(cmd_kp[start:end], cmd_h[start:end], meas_p[start])
-            all_valid_actions.append(chunk.astype(np.float32))
-        total_frames += T
-        episodes_meta.append(ep)
-
-    proprio_cat = np.concatenate(all_proprio, axis=0)
-    actions_cat = np.concatenate(all_valid_actions, axis=0)
+            n_valid = end - start
+            actions_cat[a_cursor : a_cursor + n_valid] = encode_chunk_numpy(
+                cmd_kp[start:end], cmd_h[start:end], meas_p[start]
+            ).astype(np.float32)
+            a_cursor += n_valid
+    assert p_cursor == total_frames and a_cursor == total_valid_rows
 
     normalization_payload = {
         "schema_version": 1,

@@ -1,0 +1,4442 @@
+[
+  {
+    "case": "ep2_vla_0001",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3255,
+      -0.1338
+    ],
+    "start_yaw_deg": -8.3683,
+    "table_offset_xy": [
+      0.1859,
+      -0.0657
+    ],
+    "table_yaw_deg": -17.0688,
+    "basket_offset_xy": [
+      -0.071,
+      0.1087
+    ],
+    "basket_yaw_deg": 7.5583,
+    "apple_offset_xy": [
+      -0.0468,
+      0.0266
+    ],
+    "t0_visibility": {
+      "bearing_deg": 23.29,
+      "basket_u": 253.5,
+      "basket_v": 255.6,
+      "basket_z_m": 1.188,
+      "basket_px": 4038,
+      "bbox_uv": [
+        209,
+        214,
+        280,
+        299
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0002",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2246,
+      -0.0198
+    ],
+    "start_yaw_deg": 15.3672,
+    "table_offset_xy": [
+      0.268,
+      -0.0827
+    ],
+    "table_yaw_deg": -12.334,
+    "basket_offset_xy": [
+      0.0789,
+      0.0989
+    ],
+    "basket_yaw_deg": -6.3502,
+    "apple_offset_xy": [
+      -0.0183,
+      -0.0309
+    ],
+    "t0_visibility": {
+      "bearing_deg": -10.06,
+      "basket_u": 321.0,
+      "basket_v": 260.9,
+      "basket_z_m": 1.186,
+      "basket_px": 2945,
+      "bbox_uv": [
+        293,
+        218,
+        359,
+        304
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0003",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3875,
+      0.0793
+    ],
+    "start_yaw_deg": 21.7369,
+    "table_offset_xy": [
+      0.3958,
+      -0.1131
+    ],
+    "table_yaw_deg": -8.3284,
+    "basket_offset_xy": [
+      -0.0327,
+      -0.0243
+    ],
+    "basket_yaw_deg": 3.6251,
+    "apple_offset_xy": [
+      -0.0027,
+      -0.094
+    ],
+    "t0_visibility": {
+      "bearing_deg": -25.14,
+      "basket_u": 353.8,
+      "basket_v": 238.5,
+      "basket_z_m": 1.284,
+      "basket_px": 1752,
+      "bbox_uv": [
+        321,
+        200,
+        394,
+        272
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0004",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.485,
+      0.1194
+    ],
+    "start_yaw_deg": -19.2595,
+    "table_offset_xy": [
+      0.2597,
+      -0.0228
+    ],
+    "table_yaw_deg": -11.48,
+    "basket_offset_xy": [
+      -0.0473,
+      0.1559
+    ],
+    "basket_yaw_deg": 16.1163,
+    "apple_offset_xy": [
+      0.0464,
+      -0.0419
+    ],
+    "t0_visibility": {
+      "bearing_deg": 13.75,
+      "basket_u": 267.1,
+      "basket_v": 224.5,
+      "basket_z_m": 1.318,
+      "basket_px": 3179,
+      "bbox_uv": [
+        230,
+        115,
+        298,
+        263
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0005",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6271,
+      0.2473
+    ],
+    "start_yaw_deg": 7.2211,
+    "table_offset_xy": [
+      0.2173,
+      0.0218
+    ],
+    "table_yaw_deg": 14.799,
+    "basket_offset_xy": [
+      0.0032,
+      -0.0129
+    ],
+    "basket_yaw_deg": 16.5633,
+    "apple_offset_xy": [
+      0.0242,
+      0.0466
+    ],
+    "t0_visibility": {
+      "bearing_deg": -19.03,
+      "basket_u": 346.3,
+      "basket_v": 199.6,
+      "basket_z_m": 1.472,
+      "basket_px": 2334,
+      "bbox_uv": [
+        318,
+        114,
+        390,
+        227
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0006",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6648,
+      0.16
+    ],
+    "start_yaw_deg": -16.2156,
+    "table_offset_xy": [
+      0.3343,
+      0.0492
+    ],
+    "table_yaw_deg": 12.5127,
+    "basket_offset_xy": [
+      -0.1132,
+      0.0925
+    ],
+    "basket_yaw_deg": 4.9346,
+    "apple_offset_xy": [
+      0.0821,
+      0.0209
+    ],
+    "t0_visibility": {
+      "bearing_deg": 9.85,
+      "basket_u": 271.2,
+      "basket_v": 198.4,
+      "basket_z_m": 1.449,
+      "basket_px": 3018,
+      "bbox_uv": [
+        238,
+        161,
+        298,
+        231
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0007",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6355,
+      0.065
+    ],
+    "start_yaw_deg": -20.6337,
+    "table_offset_xy": [
+      0.5346,
+      -0.2068
+    ],
+    "table_yaw_deg": 12.729,
+    "basket_offset_xy": [
+      -0.0902,
+      0.0721
+    ],
+    "basket_yaw_deg": -17.2911,
+    "apple_offset_xy": [
+      0.067,
+      -0.0557
+    ],
+    "t0_visibility": {
+      "bearing_deg": 19.66,
+      "basket_u": 246.2,
+      "basket_v": 210.7,
+      "basket_z_m": 1.377,
+      "basket_px": 3758,
+      "bbox_uv": [
+        209,
+        78,
+        277,
+        246
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0008",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2378,
+      0.0972
+    ],
+    "start_yaw_deg": -20.7038,
+    "table_offset_xy": [
+      0.4153,
+      0.1288
+    ],
+    "table_yaw_deg": -0.2031,
+    "basket_offset_xy": [
+      -0.0892,
+      0.1486
+    ],
+    "basket_yaw_deg": -2.7412,
+    "apple_offset_xy": [
+      0.0622,
+      -0.0097
+    ],
+    "t0_visibility": {
+      "bearing_deg": 13.87,
+      "basket_u": 277.4,
+      "basket_v": 263.6,
+      "basket_z_m": 1.166,
+      "basket_px": 2454,
+      "bbox_uv": [
+        236,
+        221,
+        314,
+        305
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0009",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6909,
+      -0.0649
+    ],
+    "start_yaw_deg": -13.3367,
+    "table_offset_xy": [
+      0.22,
+      0.2156
+    ],
+    "table_yaw_deg": 10.1013,
+    "basket_offset_xy": [
+      -0.0723,
+      -0.086
+    ],
+    "basket_yaw_deg": -15.2816,
+    "apple_offset_xy": [
+      0.0597,
+      -0.0456
+    ],
+    "t0_visibility": {
+      "bearing_deg": 19.97,
+      "basket_u": 242.9,
+      "basket_v": 204.3,
+      "basket_z_m": 1.407,
+      "basket_px": 3678,
+      "bbox_uv": [
+        205,
+        167,
+        272,
+        238
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0010",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6355,
+      0.2401
+    ],
+    "start_yaw_deg": -10.2709,
+    "table_offset_xy": [
+      0.2736,
+      0.197
+    ],
+    "table_yaw_deg": 17.1182,
+    "basket_offset_xy": [
+      -0.0176,
+      -0.0987
+    ],
+    "basket_yaw_deg": 0.7897,
+    "apple_offset_xy": [
+      0.0467,
+      0.0481
+    ],
+    "t0_visibility": {
+      "bearing_deg": -1.0,
+      "basket_u": 300.0,
+      "basket_v": 196.0,
+      "basket_z_m": 1.474,
+      "basket_px": 1866,
+      "bbox_uv": [
+        267,
+        100,
+        328,
+        221
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0011",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4029,
+      -0.1846
+    ],
+    "start_yaw_deg": 8.2455,
+    "table_offset_xy": [
+      0.5009,
+      -0.0646
+    ],
+    "table_yaw_deg": -1.0673,
+    "basket_offset_xy": [
+      0.0091,
+      -0.1549
+    ],
+    "basket_yaw_deg": -10.7649,
+    "apple_offset_xy": [
+      0.0728,
+      0.0357
+    ],
+    "t0_visibility": {
+      "bearing_deg": 9.24,
+      "basket_u": 279.7,
+      "basket_v": 231.2,
+      "basket_z_m": 1.293,
+      "basket_px": 2366,
+      "bbox_uv": [
+        243,
+        104,
+        309,
+        265
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0012",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6439,
+      -0.2629
+    ],
+    "start_yaw_deg": 4.613,
+    "table_offset_xy": [
+      0.3568,
+      0.0296
+    ],
+    "table_yaw_deg": -13.8021,
+    "basket_offset_xy": [
+      0.0604,
+      0.0615
+    ],
+    "basket_yaw_deg": -2.0944,
+    "apple_offset_xy": [
+      0.06,
+      -0.0679
+    ],
+    "t0_visibility": {
+      "bearing_deg": 13.68,
+      "basket_u": 260.8,
+      "basket_v": 200.4,
+      "basket_z_m": 1.434,
+      "basket_px": 3376,
+      "bbox_uv": [
+        226,
+        105,
+        289,
+        229
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0013",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3902,
+      0.1543
+    ],
+    "start_yaw_deg": 2.877,
+    "table_offset_xy": [
+      0.1099,
+      -0.1432
+    ],
+    "table_yaw_deg": -1.6743,
+    "basket_offset_xy": [
+      -0.1059,
+      -0.0943
+    ],
+    "basket_yaw_deg": -14.4987,
+    "apple_offset_xy": [
+      0.0483,
+      0.0373
+    ],
+    "t0_visibility": {
+      "bearing_deg": -12.21,
+      "basket_u": 326.8,
+      "basket_v": 231.0,
+      "basket_z_m": 1.308,
+      "basket_px": 1738,
+      "bbox_uv": [
+        303,
+        125,
+        361,
+        266
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0014",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6036,
+      0.0434
+    ],
+    "start_yaw_deg": -3.1581,
+    "table_offset_xy": [
+      0.4778,
+      -0.0199
+    ],
+    "table_yaw_deg": -8.2744,
+    "basket_offset_xy": [
+      0.0457,
+      0.0048
+    ],
+    "basket_yaw_deg": 11.9397,
+    "apple_offset_xy": [
+      0.0786,
+      0.0213
+    ],
+    "t0_visibility": {
+      "bearing_deg": 3.41,
+      "basket_u": 289.5,
+      "basket_v": 204.4,
+      "basket_z_m": 1.424,
+      "basket_px": 2122,
+      "bbox_uv": [
+        257,
+        168,
+        318,
+        236
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0015",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2942,
+      0.1037
+    ],
+    "start_yaw_deg": 21.476,
+    "table_offset_xy": [
+      0.345,
+      -0.141
+    ],
+    "table_yaw_deg": 17.3322,
+    "basket_offset_xy": [
+      -0.1062,
+      -0.0941
+    ],
+    "basket_yaw_deg": 0.9397,
+    "apple_offset_xy": [
+      0.0201,
+      0.0394
+    ],
+    "t0_visibility": {
+      "bearing_deg": -28.05,
+      "basket_u": 356.2,
+      "basket_v": 254.6,
+      "basket_z_m": 1.22,
+      "basket_px": 2076,
+      "bbox_uv": [
+        322,
+        214,
+        399,
+        295
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0016",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6015,
+      0.1339
+    ],
+    "start_yaw_deg": -11.2396,
+    "table_offset_xy": [
+      0.1728,
+      0.0939
+    ],
+    "table_yaw_deg": -7.131,
+    "basket_offset_xy": [
+      -0.0581,
+      -0.0968
+    ],
+    "basket_yaw_deg": 5.591,
+    "apple_offset_xy": [
+      -0.0306,
+      -0.0708
+    ],
+    "t0_visibility": {
+      "bearing_deg": 5.86,
+      "basket_u": 283.2,
+      "basket_v": 204.6,
+      "basket_z_m": 1.421,
+      "basket_px": 2379,
+      "bbox_uv": [
+        250,
+        168,
+        311,
+        237
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0017",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2209,
+      -0.0332
+    ],
+    "start_yaw_deg": 22.0629,
+    "table_offset_xy": [
+      0.5272,
+      0.1468
+    ],
+    "table_yaw_deg": -6.3714,
+    "basket_offset_xy": [
+      -0.0524,
+      0.1271
+    ],
+    "basket_yaw_deg": 16.3254,
+    "apple_offset_xy": [
+      0.0776,
+      0.027
+    ],
+    "t0_visibility": {
+      "bearing_deg": -15.3,
+      "basket_u": 330.2,
+      "basket_v": 262.4,
+      "basket_z_m": 1.183,
+      "basket_px": 3158,
+      "bbox_uv": [
+        297,
+        220,
+        361,
+        306
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0018",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5962,
+      0.0298
+    ],
+    "start_yaw_deg": -20.8188,
+    "table_offset_xy": [
+      0.284,
+      -0.1908
+    ],
+    "table_yaw_deg": 0.6094,
+    "basket_offset_xy": [
+      -0.0691,
+      0.1585
+    ],
+    "basket_yaw_deg": -18.1041,
+    "apple_offset_xy": [
+      -0.0077,
+      -0.0386
+    ],
+    "t0_visibility": {
+      "bearing_deg": 21.91,
+      "basket_u": 242.1,
+      "basket_v": 218.0,
+      "basket_z_m": 1.34,
+      "basket_px": 4008,
+      "bbox_uv": [
+        203,
+        179,
+        274,
+        255
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0019",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2799,
+      0.2268
+    ],
+    "start_yaw_deg": 7.9225,
+    "table_offset_xy": [
+      0.4929,
+      -0.19
+    ],
+    "table_yaw_deg": -9.2812,
+    "basket_offset_xy": [
+      -0.0914,
+      -0.1741
+    ],
+    "basket_yaw_deg": 5.8653,
+    "apple_offset_xy": [
+      0.0828,
+      0.0481
+    ],
+    "t0_visibility": {
+      "bearing_deg": -25.78,
+      "basket_u": 352.5,
+      "basket_v": 250.1,
+      "basket_z_m": 1.236,
+      "basket_px": 2050,
+      "bbox_uv": [
+        319,
+        109,
+        393,
+        290
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0020",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.302,
+      -0.079
+    ],
+    "start_yaw_deg": 22.2271,
+    "table_offset_xy": [
+      0.204,
+      -0.0084
+    ],
+    "table_yaw_deg": -16.1582,
+    "basket_offset_xy": [
+      0.0259,
+      0.004
+    ],
+    "basket_yaw_deg": -10.4558,
+    "apple_offset_xy": [
+      -0.0469,
+      -0.0772
+    ],
+    "t0_visibility": {
+      "bearing_deg": -11.79,
+      "basket_u": 324.9,
+      "basket_v": 246.6,
+      "basket_z_m": 1.242,
+      "basket_px": 2147,
+      "bbox_uv": [
+        298,
+        155,
+        357,
+        286
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0021",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4197,
+      0.0371
+    ],
+    "start_yaw_deg": -14.3107,
+    "table_offset_xy": [
+      0.3717,
+      -0.1312
+    ],
+    "table_yaw_deg": 9.5056,
+    "basket_offset_xy": [
+      0.002,
+      0.1081
+    ],
+    "basket_yaw_deg": -12.6039,
+    "apple_offset_xy": [
+      0.0057,
+      0.0431
+    ],
+    "t0_visibility": {
+      "bearing_deg": 14.46,
+      "basket_u": 268.3,
+      "basket_v": 235.5,
+      "basket_z_m": 1.271,
+      "basket_px": 2985,
+      "bbox_uv": [
+        230,
+        198,
+        294,
+        275
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0022",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2095,
+      -0.2397
+    ],
+    "start_yaw_deg": 16.755,
+    "table_offset_xy": [
+      0.1697,
+      -0.1873
+    ],
+    "table_yaw_deg": 11.1559,
+    "basket_offset_xy": [
+      -0.1037,
+      0.0693
+    ],
+    "basket_yaw_deg": 6.2502,
+    "apple_offset_xy": [
+      0.0228,
+      -0.0942
+    ],
+    "t0_visibility": {
+      "bearing_deg": 11.0,
+      "basket_u": 281.9,
+      "basket_v": 258.6,
+      "basket_z_m": 1.185,
+      "basket_px": 2271,
+      "bbox_uv": [
+        241,
+        216,
+        315,
+        299
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0023",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4949,
+      -0.1129
+    ],
+    "start_yaw_deg": 1.4312,
+    "table_offset_xy": [
+      0.5222,
+      0.1313
+    ],
+    "table_yaw_deg": 12.3233,
+    "basket_offset_xy": [
+      -0.1061,
+      0.0593
+    ],
+    "basket_yaw_deg": -17.1001,
+    "apple_offset_xy": [
+      -0.0193,
+      -0.0269
+    ],
+    "t0_visibility": {
+      "bearing_deg": 9.52,
+      "basket_u": 276.8,
+      "basket_v": 220.4,
+      "basket_z_m": 1.34,
+      "basket_px": 2639,
+      "bbox_uv": [
+        241,
+        185,
+        307,
+        254
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0024",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6571,
+      -0.2323
+    ],
+    "start_yaw_deg": -5.1772,
+    "table_offset_xy": [
+      0.3757,
+      -0.0299
+    ],
+    "table_yaw_deg": -16.4113,
+    "basket_offset_xy": [
+      -0.0413,
+      -0.066
+    ],
+    "basket_yaw_deg": -0.7097,
+    "apple_offset_xy": [
+      0.017,
+      -0.1011
+    ],
+    "t0_visibility": {
+      "bearing_deg": 21.57,
+      "basket_u": 238.8,
+      "basket_v": 206.8,
+      "basket_z_m": 1.393,
+      "basket_px": 3737,
+      "bbox_uv": [
+        200,
+        170,
+        267,
+        239
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0025",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5025,
+      0.066
+    ],
+    "start_yaw_deg": -3.6939,
+    "table_offset_xy": [
+      0.2814,
+      0.1489
+    ],
+    "table_yaw_deg": -4.913,
+    "basket_offset_xy": [
+      0.034,
+      0.0053
+    ],
+    "basket_yaw_deg": -9.1429,
+    "apple_offset_xy": [
+      0.0438,
+      -0.0223
+    ],
+    "t0_visibility": {
+      "bearing_deg": 2.07,
+      "basket_u": 294.4,
+      "basket_v": 217.2,
+      "basket_z_m": 1.362,
+      "basket_px": 1606,
+      "bbox_uv": [
+        260,
+        181,
+        324,
+        249
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0026",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5466,
+      0.2623
+    ],
+    "start_yaw_deg": 9.6018,
+    "table_offset_xy": [
+      0.1997,
+      0.1557
+    ],
+    "table_yaw_deg": 11.4596,
+    "basket_offset_xy": [
+      -0.0958,
+      -0.1304
+    ],
+    "basket_yaw_deg": -2.103,
+    "apple_offset_xy": [
+      0.0691,
+      -0.0427
+    ],
+    "t0_visibility": {
+      "bearing_deg": -23.62,
+      "basket_u": 356.2,
+      "basket_v": 211.0,
+      "basket_z_m": 1.414,
+      "basket_px": 2219,
+      "bbox_uv": [
+        327,
+        177,
+        392,
+        241
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0027",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4257,
+      -0.0577
+    ],
+    "start_yaw_deg": 3.523,
+    "table_offset_xy": [
+      0.4005,
+      -0.072
+    ],
+    "table_yaw_deg": -16.6146,
+    "basket_offset_xy": [
+      0.0718,
+      0.1394
+    ],
+    "basket_yaw_deg": -5.6616,
+    "apple_offset_xy": [
+      -0.0151,
+      0.0456
+    ],
+    "t0_visibility": {
+      "bearing_deg": 3.98,
+      "basket_u": 291.4,
+      "basket_v": 228.8,
+      "basket_z_m": 1.307,
+      "basket_px": 1640,
+      "bbox_uv": [
+        256,
+        192,
+        323,
+        261
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0028",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4825,
+      -0.0698
+    ],
+    "start_yaw_deg": 19.8591,
+    "table_offset_xy": [
+      0.4204,
+      -0.0251
+    ],
+    "table_yaw_deg": -10.1971,
+    "basket_offset_xy": [
+      0.0039,
+      -0.1466
+    ],
+    "basket_yaw_deg": 0.7422,
+    "apple_offset_xy": [
+      0.0711,
+      -0.0539
+    ],
+    "t0_visibility": {
+      "bearing_deg": -11.83,
+      "basket_u": 326.6,
+      "basket_v": 219.2,
+      "basket_z_m": 1.363,
+      "basket_px": 1803,
+      "bbox_uv": [
+        305,
+        184,
+        360,
+        253
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0029",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4697,
+      -0.0287
+    ],
+    "start_yaw_deg": 17.1217,
+    "table_offset_xy": [
+      0.2163,
+      -0.143
+    ],
+    "table_yaw_deg": 15.2882,
+    "basket_offset_xy": [
+      0.0109,
+      0.1111
+    ],
+    "basket_yaw_deg": -7.829,
+    "apple_offset_xy": [
+      -0.0021,
+      -0.0131
+    ],
+    "t0_visibility": {
+      "bearing_deg": -12.0,
+      "basket_u": 326.9,
+      "basket_v": 221.5,
+      "basket_z_m": 1.352,
+      "basket_px": 1776,
+      "bbox_uv": [
+        305,
+        123,
+        405,
+        254
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0030",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.207,
+      0.0507
+    ],
+    "start_yaw_deg": -17.8023,
+    "table_offset_xy": [
+      0.3912,
+      -0.1048
+    ],
+    "table_yaw_deg": -5.2214,
+    "basket_offset_xy": [
+      0.0365,
+      -0.0646
+    ],
+    "basket_yaw_deg": -12.7723,
+    "apple_offset_xy": [
+      0.0159,
+      -0.0146
+    ],
+    "t0_visibility": {
+      "bearing_deg": 15.45,
+      "basket_u": 276.4,
+      "basket_v": 271.3,
+      "basket_z_m": 1.139,
+      "basket_px": 2647,
+      "bbox_uv": [
+        234,
+        227,
+        313,
+        315
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0031",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6664,
+      0.1414
+    ],
+    "start_yaw_deg": -14.3485,
+    "table_offset_xy": [
+      0.2282,
+      0.1295
+    ],
+    "table_yaw_deg": -15.6095,
+    "basket_offset_xy": [
+      -0.0392,
+      -0.1543
+    ],
+    "basket_yaw_deg": 1.181,
+    "apple_offset_xy": [
+      -0.0358,
+      0.0412
+    ],
+    "t0_visibility": {
+      "bearing_deg": 9.07,
+      "basket_u": 273.3,
+      "basket_v": 198.1,
+      "basket_z_m": 1.451,
+      "basket_px": 2930,
+      "bbox_uv": [
+        240,
+        161,
+        300,
+        230
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0032",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5976,
+      -0.1139
+    ],
+    "start_yaw_deg": 16.4612,
+    "table_offset_xy": [
+      0.5377,
+      -0.0869
+    ],
+    "table_yaw_deg": 11.3214,
+    "basket_offset_xy": [
+      -0.0195,
+      0.06
+    ],
+    "basket_yaw_deg": -5.7657,
+    "apple_offset_xy": [
+      0.0283,
+      0.0268
+    ],
+    "t0_visibility": {
+      "bearing_deg": -6.37,
+      "basket_u": 314.0,
+      "basket_v": 202.8,
+      "basket_z_m": 1.442,
+      "basket_px": 1950,
+      "bbox_uv": [
+        283,
+        89,
+        358,
+        232
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0033",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2905,
+      0.1373
+    ],
+    "start_yaw_deg": -16.8629,
+    "table_offset_xy": [
+      0.1014,
+      -0.0521
+    ],
+    "table_yaw_deg": -15.4402,
+    "basket_offset_xy": [
+      -0.0629,
+      0.1582
+    ],
+    "basket_yaw_deg": 4.6547,
+    "apple_offset_xy": [
+      -0.0027,
+      -0.0351
+    ],
+    "t0_visibility": {
+      "bearing_deg": 7.16,
+      "basket_u": 287.8,
+      "basket_v": 249.6,
+      "basket_z_m": 1.22,
+      "basket_px": 1839,
+      "bbox_uv": [
+        250,
+        210,
+        321,
+        288
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0034",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6423,
+      0.1585
+    ],
+    "start_yaw_deg": 12.7611,
+    "table_offset_xy": [
+      0.3327,
+      -0.1775
+    ],
+    "table_yaw_deg": -7.3866,
+    "basket_offset_xy": [
+      0.0415,
+      -0.0622
+    ],
+    "basket_yaw_deg": -2.1156,
+    "apple_offset_xy": [
+      -0.0259,
+      -0.0709
+    ],
+    "t0_visibility": {
+      "bearing_deg": -19.24,
+      "basket_u": 346.8,
+      "basket_v": 200.1,
+      "basket_z_m": 1.47,
+      "basket_px": 2348,
+      "bbox_uv": [
+        318,
+        166,
+        380,
+        228
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0035",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3755,
+      -0.15
+    ],
+    "start_yaw_deg": 27.3315,
+    "table_offset_xy": [
+      0.2589,
+      -0.1605
+    ],
+    "table_yaw_deg": 12.463,
+    "basket_offset_xy": [
+      0.0573,
+      0.1663
+    ],
+    "basket_yaw_deg": 11.9627,
+    "apple_offset_xy": [
+      0.0834,
+      -0.0073
+    ],
+    "t0_visibility": {
+      "bearing_deg": -11.99,
+      "basket_u": 326.2,
+      "basket_v": 232.9,
+      "basket_z_m": 1.3,
+      "basket_px": 1616,
+      "bbox_uv": [
+        303,
+        196,
+        361,
+        271
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0036",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2827,
+      0.1384
+    ],
+    "start_yaw_deg": -25.3979,
+    "table_offset_xy": [
+      0.2529,
+      0.1894
+    ],
+    "table_yaw_deg": 15.1214,
+    "basket_offset_xy": [
+      -0.064,
+      0.0252
+    ],
+    "basket_yaw_deg": 18.0118,
+    "apple_offset_xy": [
+      0.032,
+      0.0432
+    ],
+    "t0_visibility": {
+      "bearing_deg": 15.44,
+      "basket_u": 271.9,
+      "basket_v": 255.7,
+      "basket_z_m": 1.193,
+      "basket_px": 2542,
+      "bbox_uv": [
+        231,
+        215,
+        308,
+        292
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0037",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6476,
+      -0.0949
+    ],
+    "start_yaw_deg": 11.4586,
+    "table_offset_xy": [
+      0.1008,
+      -0.0325
+    ],
+    "table_yaw_deg": -8.864,
+    "basket_offset_xy": [
+      -0.1078,
+      0.0864
+    ],
+    "basket_yaw_deg": -6.8459,
+    "apple_offset_xy": [
+      0.024,
+      -0.0558
+    ],
+    "t0_visibility": {
+      "bearing_deg": -2.87,
+      "basket_u": 305.0,
+      "basket_v": 197.1,
+      "basket_z_m": 1.469,
+      "basket_px": 1980,
+      "bbox_uv": [
+        275,
+        162,
+        334,
+        225
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0038",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6942,
+      0.0713
+    ],
+    "start_yaw_deg": -9.9229,
+    "table_offset_xy": [
+      0.5462,
+      0.0179
+    ],
+    "table_yaw_deg": -14.2931,
+    "basket_offset_xy": [
+      -0.1142,
+      0.0651
+    ],
+    "basket_yaw_deg": 9.6749,
+    "apple_offset_xy": [
+      0.0832,
+      0.0264
+    ],
+    "t0_visibility": {
+      "bearing_deg": 8.8,
+      "basket_u": 273.6,
+      "basket_v": 195.6,
+      "basket_z_m": 1.466,
+      "basket_px": 2967,
+      "bbox_uv": [
+        241,
+        80,
+        301,
+        226
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0039",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6553,
+      0.0021
+    ],
+    "start_yaw_deg": 12.148,
+    "table_offset_xy": [
+      0.2967,
+      0.064
+    ],
+    "table_yaw_deg": -7.0303,
+    "basket_offset_xy": [
+      -0.0933,
+      0.016
+    ],
+    "basket_yaw_deg": 9.6596,
+    "apple_offset_xy": [
+      0.0113,
+      0.0044
+    ],
+    "t0_visibility": {
+      "bearing_deg": -9.33,
+      "basket_u": 321.5,
+      "basket_v": 196.9,
+      "basket_z_m": 1.477,
+      "basket_px": 2049,
+      "bbox_uv": [
+        292,
+        162,
+        352,
+        224
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0040",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6325,
+      -0.1145
+    ],
+    "start_yaw_deg": -15.7011,
+    "table_offset_xy": [
+      0.5394,
+      -0.0742
+    ],
+    "table_yaw_deg": -0.021,
+    "basket_offset_xy": [
+      -0.0481,
+      -0.1486
+    ],
+    "basket_yaw_deg": 8.2814,
+    "apple_offset_xy": [
+      0.0326,
+      -0.0801
+    ],
+    "t0_visibility": {
+      "bearing_deg": 25.55,
+      "basket_u": 230.0,
+      "basket_v": 216.8,
+      "basket_z_m": 1.342,
+      "basket_px": 4128,
+      "bbox_uv": [
+        188,
+        178,
+        261,
+        253
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0041",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4698,
+      0.1172
+    ],
+    "start_yaw_deg": 9.3743,
+    "table_offset_xy": [
+      0.5129,
+      0.1917
+    ],
+    "table_yaw_deg": 16.262,
+    "basket_offset_xy": [
+      -0.0263,
+      0.0052
+    ],
+    "basket_yaw_deg": -4.1136,
+    "apple_offset_xy": [
+      0.066,
+      0.0035
+    ],
+    "t0_visibility": {
+      "bearing_deg": -14.88,
+      "basket_u": 333.5,
+      "basket_v": 221.2,
+      "basket_z_m": 1.356,
+      "basket_px": 1951,
+      "bbox_uv": [
+        305,
+        186,
+        364,
+        253
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0042",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3342,
+      0.0585
+    ],
+    "start_yaw_deg": -20.9013,
+    "table_offset_xy": [
+      0.2391,
+      0.0712
+    ],
+    "table_yaw_deg": 14.953,
+    "basket_offset_xy": [
+      -0.1139,
+      0.1723
+    ],
+    "basket_yaw_deg": -8.3921,
+    "apple_offset_xy": [
+      0.0029,
+      -0.0465
+    ],
+    "t0_visibility": {
+      "bearing_deg": 18.83,
+      "basket_u": 263.0,
+      "basket_v": 252.0,
+      "basket_z_m": 1.204,
+      "basket_px": 3185,
+      "bbox_uv": [
+        222,
+        212,
+        286,
+        295
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0043",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3444,
+      -0.0472
+    ],
+    "start_yaw_deg": -20.0033,
+    "table_offset_xy": [
+      0.3113,
+      -0.0224
+    ],
+    "table_yaw_deg": 0.9276,
+    "basket_offset_xy": [
+      0.0623,
+      0.042
+    ],
+    "basket_yaw_deg": 8.6197,
+    "apple_offset_xy": [
+      0.0466,
+      -0.0256
+    ],
+    "t0_visibility": {
+      "bearing_deg": 27.2,
+      "basket_u": 244.9,
+      "basket_v": 259.0,
+      "basket_z_m": 1.174,
+      "basket_px": 4659,
+      "bbox_uv": [
+        199,
+        131,
+        277,
+        305
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0044",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4365,
+      0.0692
+    ],
+    "start_yaw_deg": -7.4937,
+    "table_offset_xy": [
+      0.4439,
+      0.1617
+    ],
+    "table_yaw_deg": -17.907,
+    "basket_offset_xy": [
+      0.0522,
+      0.0713
+    ],
+    "basket_yaw_deg": 13.6137,
+    "apple_offset_xy": [
+      0.0107,
+      0.0295
+    ],
+    "t0_visibility": {
+      "bearing_deg": 5.25,
+      "basket_u": 288.3,
+      "basket_v": 227.6,
+      "basket_z_m": 1.311,
+      "basket_px": 1716,
+      "bbox_uv": [
+        253,
+        191,
+        319,
+        260
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0045",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5482,
+      0.0361
+    ],
+    "start_yaw_deg": -10.7135,
+    "table_offset_xy": [
+      0.537,
+      0.0386
+    ],
+    "table_yaw_deg": 11.9606,
+    "basket_offset_xy": [
+      -0.1003,
+      -0.0832
+    ],
+    "basket_yaw_deg": 11.5471,
+    "apple_offset_xy": [
+      0.0109,
+      -0.0217
+    ],
+    "t0_visibility": {
+      "bearing_deg": 11.3,
+      "basket_u": 271.1,
+      "basket_v": 215.3,
+      "basket_z_m": 1.362,
+      "basket_px": 3004,
+      "bbox_uv": [
+        235,
+        178,
+        298,
+        250
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0046",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6773,
+      0.2294
+    ],
+    "start_yaw_deg": -2.8892,
+    "table_offset_xy": [
+      0.1243,
+      0.1228
+    ],
+    "table_yaw_deg": 11.6703,
+    "basket_offset_xy": [
+      0.0734,
+      -0.1911
+    ],
+    "basket_yaw_deg": -19.3705,
+    "apple_offset_xy": [
+      0.0585,
+      -0.0712
+    ],
+    "t0_visibility": {
+      "bearing_deg": -7.23,
+      "basket_u": 316.2,
+      "basket_v": 191.2,
+      "basket_z_m": 1.508,
+      "basket_px": 2023,
+      "bbox_uv": [
+        287,
+        156,
+        344,
+        219
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0047",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2826,
+      -0.1453
+    ],
+    "start_yaw_deg": -1.8109,
+    "table_offset_xy": [
+      0.1519,
+      0.145
+    ],
+    "table_yaw_deg": -1.7074,
+    "basket_offset_xy": [
+      -0.05,
+      0.1803
+    ],
+    "basket_yaw_deg": -12.7463,
+    "apple_offset_xy": [
+      -0.0373,
+      -0.0225
+    ],
+    "t0_visibility": {
+      "bearing_deg": 18.64,
+      "basket_u": 265.3,
+      "basket_v": 257.6,
+      "basket_z_m": 1.184,
+      "basket_px": 3063,
+      "bbox_uv": [
+        223,
+        215,
+        283,
+        299
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0048",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4516,
+      0.0605
+    ],
+    "start_yaw_deg": -9.7781,
+    "table_offset_xy": [
+      0.1894,
+      -0.1535
+    ],
+    "table_yaw_deg": -4.6027,
+    "basket_offset_xy": [
+      -0.0012,
+      0.1233
+    ],
+    "basket_yaw_deg": 17.4947,
+    "apple_offset_xy": [
+      0.0169,
+      0.0424
+    ],
+    "t0_visibility": {
+      "bearing_deg": 8.28,
+      "basket_u": 281.1,
+      "basket_v": 226.9,
+      "basket_z_m": 1.312,
+      "basket_px": 2200,
+      "bbox_uv": [
+        245,
+        190,
+        310,
+        263
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0049",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5892,
+      0.0835
+    ],
+    "start_yaw_deg": 23.6241,
+    "table_offset_xy": [
+      0.2918,
+      0.1585
+    ],
+    "table_yaw_deg": 0.7198,
+    "basket_offset_xy": [
+      -0.0023,
+      0.0541
+    ],
+    "basket_yaw_deg": -13.5161,
+    "apple_offset_xy": [
+      0.0154,
+      0.0186
+    ],
+    "t0_visibility": {
+      "bearing_deg": -25.95,
+      "basket_u": 362.2,
+      "basket_v": 211.6,
+      "basket_z_m": 1.414,
+      "basket_px": 2187,
+      "bbox_uv": [
+        333,
+        177,
+        399,
+        239
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0050",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5873,
+      0.1104
+    ],
+    "start_yaw_deg": -23.5151,
+    "table_offset_xy": [
+      0.2671,
+      -0.0999
+    ],
+    "table_yaw_deg": 10.1277,
+    "basket_offset_xy": [
+      0.0614,
+      -0.0657
+    ],
+    "basket_yaw_deg": -5.4138,
+    "apple_offset_xy": [
+      0.0604,
+      -0.04
+    ],
+    "t0_visibility": {
+      "bearing_deg": 19.49,
+      "basket_u": 248.6,
+      "basket_v": 216.0,
+      "basket_z_m": 1.352,
+      "basket_px": 3831,
+      "bbox_uv": [
+        211,
+        176,
+        280,
+        253
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0051",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3303,
+      -0.117
+    ],
+    "start_yaw_deg": 4.462,
+    "table_offset_xy": [
+      0.4197,
+      -0.0613
+    ],
+    "table_yaw_deg": 11.7,
+    "basket_offset_xy": [
+      -0.0896,
+      0.1419
+    ],
+    "basket_yaw_deg": 7.5522,
+    "apple_offset_xy": [
+      -0.0308,
+      0.013
+    ],
+    "t0_visibility": {
+      "bearing_deg": 8.94,
+      "basket_u": 283.1,
+      "basket_v": 244.4,
+      "basket_z_m": 1.239,
+      "basket_px": 2072,
+      "bbox_uv": [
+        245,
+        116,
+        363,
+        278
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0052",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3153,
+      -0.0284
+    ],
+    "start_yaw_deg": 6.7804,
+    "table_offset_xy": [
+      0.4672,
+      0.0118
+    ],
+    "table_yaw_deg": 8.8245,
+    "basket_offset_xy": [
+      0.0754,
+      -0.162
+    ],
+    "basket_yaw_deg": -3.4219,
+    "apple_offset_xy": [
+      0.051,
+      0.02
+    ],
+    "t0_visibility": {
+      "bearing_deg": -1.08,
+      "basket_u": 303.9,
+      "basket_v": 245.2,
+      "basket_z_m": 1.242,
+      "basket_px": 1692,
+      "bbox_uv": [
+        267,
+        207,
+        339,
+        284
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0053",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3822,
+      -0.143
+    ],
+    "start_yaw_deg": 7.8419,
+    "table_offset_xy": [
+      0.1279,
+      -0.0185
+    ],
+    "table_yaw_deg": -1.8987,
+    "basket_offset_xy": [
+      -0.0822,
+      0.1561
+    ],
+    "basket_yaw_deg": -0.4893,
+    "apple_offset_xy": [
+      -0.0127,
+      -0.0399
+    ],
+    "t0_visibility": {
+      "bearing_deg": 6.83,
+      "basket_u": 285.9,
+      "basket_v": 234.5,
+      "basket_z_m": 1.281,
+      "basket_px": 1972,
+      "bbox_uv": [
+        249,
+        196,
+        319,
+        268
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0054",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2668,
+      -0.0931
+    ],
+    "start_yaw_deg": -5.81,
+    "table_offset_xy": [
+      0.4769,
+      0.1172
+    ],
+    "table_yaw_deg": -5.8174,
+    "basket_offset_xy": [
+      -0.1142,
+      0.1643
+    ],
+    "basket_yaw_deg": -15.7331,
+    "apple_offset_xy": [
+      0.0139,
+      -0.05
+    ],
+    "t0_visibility": {
+      "bearing_deg": 18.08,
+      "basket_u": 267.9,
+      "basket_v": 261.5,
+      "basket_z_m": 1.171,
+      "basket_px": 2831,
+      "bbox_uv": [
+        225,
+        219,
+        301,
+        303
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0055",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3781,
+      0.2592
+    ],
+    "start_yaw_deg": -4.3144,
+    "table_offset_xy": [
+      0.141,
+      -0.0738
+    ],
+    "table_yaw_deg": -5.4067,
+    "basket_offset_xy": [
+      0.0435,
+      -0.0054
+    ],
+    "basket_yaw_deg": -8.6856,
+    "apple_offset_xy": [
+      0.0838,
+      -0.0868
+    ],
+    "t0_visibility": {
+      "bearing_deg": -13.23,
+      "basket_u": 329.1,
+      "basket_v": 228.6,
+      "basket_z_m": 1.32,
+      "basket_px": 1705,
+      "bbox_uv": [
+        305,
+        192,
+        361,
+        264
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0056",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3679,
+      0.075
+    ],
+    "start_yaw_deg": 5.6037,
+    "table_offset_xy": [
+      0.4091,
+      0.1826
+    ],
+    "table_yaw_deg": -7.7633,
+    "basket_offset_xy": [
+      -0.0596,
+      0.1771
+    ],
+    "basket_yaw_deg": 15.1658,
+    "apple_offset_xy": [
+      0.0276,
+      0.0289
+    ],
+    "t0_visibility": {
+      "bearing_deg": -8.82,
+      "basket_u": 319.4,
+      "basket_v": 235.8,
+      "basket_z_m": 1.285,
+      "basket_px": 1622,
+      "bbox_uv": [
+        300,
+        198,
+        354,
+        272
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0057",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6673,
+      0.1996
+    ],
+    "start_yaw_deg": -9.1243,
+    "table_offset_xy": [
+      0.3795,
+      -0.0746
+    ],
+    "table_yaw_deg": -15.3513,
+    "basket_offset_xy": [
+      -0.0383,
+      0.0994
+    ],
+    "basket_yaw_deg": -2.9492,
+    "apple_offset_xy": [
+      0.0303,
+      -0.0698
+    ],
+    "t0_visibility": {
+      "bearing_deg": 0.54,
+      "basket_u": 295.8,
+      "basket_v": 193.7,
+      "basket_z_m": 1.485,
+      "basket_px": 2049,
+      "bbox_uv": [
+        265,
+        94,
+        323,
+        223
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0058",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2939,
+      -0.075
+    ],
+    "start_yaw_deg": 8.3583,
+    "table_offset_xy": [
+      0.4312,
+      0.144
+    ],
+    "table_yaw_deg": -15.402,
+    "basket_offset_xy": [
+      -0.0657,
+      -0.1953
+    ],
+    "basket_yaw_deg": -3.9542,
+    "apple_offset_xy": [
+      0.0249,
+      -0.074
+    ],
+    "t0_visibility": {
+      "bearing_deg": 1.81,
+      "basket_u": 298.5,
+      "basket_v": 248.7,
+      "basket_z_m": 1.226,
+      "basket_px": 1750,
+      "bbox_uv": [
+        261,
+        209,
+        333,
+        289
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0059",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3283,
+      -0.0596
+    ],
+    "start_yaw_deg": 17.5559,
+    "table_offset_xy": [
+      0.4865,
+      -0.1932
+    ],
+    "table_yaw_deg": 0.2985,
+    "basket_offset_xy": [
+      0.059,
+      0.1041
+    ],
+    "basket_yaw_deg": -5.024,
+    "apple_offset_xy": [
+      0.06,
+      -0.0545
+    ],
+    "t0_visibility": {
+      "bearing_deg": -9.14,
+      "basket_u": 319.9,
+      "basket_v": 242.3,
+      "basket_z_m": 1.258,
+      "basket_px": 1866,
+      "bbox_uv": [
+        298,
+        203,
+        354,
+        280
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0060",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5041,
+      0.0332
+    ],
+    "start_yaw_deg": -16.9651,
+    "table_offset_xy": [
+      0.4673,
+      -0.1791
+    ],
+    "table_yaw_deg": 15.1152,
+    "basket_offset_xy": [
+      -0.1004,
+      -0.0342
+    ],
+    "basket_yaw_deg": -10.667,
+    "apple_offset_xy": [
+      0.0753,
+      -0.0489
+    ],
+    "t0_visibility": {
+      "bearing_deg": 17.64,
+      "basket_u": 257.2,
+      "basket_v": 226.0,
+      "basket_z_m": 1.309,
+      "basket_px": 3763,
+      "bbox_uv": [
+        219,
+        86,
+        287,
+        264
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0061",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6858,
+      0.0345
+    ],
+    "start_yaw_deg": -22.3726,
+    "table_offset_xy": [
+      0.3431,
+      -0.123
+    ],
+    "table_yaw_deg": -11.9542,
+    "basket_offset_xy": [
+      -0.0634,
+      -0.1799
+    ],
+    "basket_yaw_deg": 12.0535,
+    "apple_offset_xy": [
+      -0.0002,
+      -0.0077
+    ],
+    "t0_visibility": {
+      "bearing_deg": 23.33,
+      "basket_u": 233.8,
+      "basket_v": 208.7,
+      "basket_z_m": 1.382,
+      "basket_px": 3829,
+      "bbox_uv": [
+        194,
+        169,
+        265,
+        244
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0062",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5112,
+      0.1665
+    ],
+    "start_yaw_deg": 19.7517,
+    "table_offset_xy": [
+      0.3005,
+      0.1966
+    ],
+    "table_yaw_deg": 16.4785,
+    "basket_offset_xy": [
+      0.02,
+      -0.1893
+    ],
+    "basket_yaw_deg": 5.4524,
+    "apple_offset_xy": [
+      0.0465,
+      -0.1047
+    ],
+    "t0_visibility": {
+      "bearing_deg": -28.19,
+      "basket_u": 365.4,
+      "basket_v": 221.6,
+      "basket_z_m": 1.364,
+      "basket_px": 1929,
+      "bbox_uv": [
+        335,
+        114,
+        404,
+        251
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0063",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5077,
+      -0.152
+    ],
+    "start_yaw_deg": 9.5263,
+    "table_offset_xy": [
+      0.5039,
+      0.0778
+    ],
+    "table_yaw_deg": 1.3078,
+    "basket_offset_xy": [
+      -0.0486,
+      -0.1221
+    ],
+    "basket_yaw_deg": 1.6967,
+    "apple_offset_xy": [
+      -0.048,
+      -0.0879
+    ],
+    "t0_visibility": {
+      "bearing_deg": 3.96,
+      "basket_u": 289.6,
+      "basket_v": 215.3,
+      "basket_z_m": 1.369,
+      "basket_px": 1948,
+      "bbox_uv": [
+        256,
+        181,
+        319,
+        246
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0064",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5195,
+      -0.0754
+    ],
+    "start_yaw_deg": -16.5039,
+    "table_offset_xy": [
+      0.3,
+      0.055
+    ],
+    "table_yaw_deg": -7.9205,
+    "basket_offset_xy": [
+      0.0152,
+      0.094
+    ],
+    "basket_yaw_deg": 15.7377,
+    "apple_offset_xy": [
+      0.0881,
+      -0.0304
+    ],
+    "t0_visibility": {
+      "bearing_deg": 24.67,
+      "basket_u": 238.9,
+      "basket_v": 230.6,
+      "basket_z_m": 1.283,
+      "basket_px": 4406,
+      "bbox_uv": [
+        196,
+        192,
+        272,
+        270
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0065",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6746,
+      0.2437
+    ],
+    "start_yaw_deg": -14.2734,
+    "table_offset_xy": [
+      0.3172,
+      0.1535
+    ],
+    "table_yaw_deg": 6.7333,
+    "basket_offset_xy": [
+      -0.0527,
+      0.0885
+    ],
+    "basket_yaw_deg": -13.9279,
+    "apple_offset_xy": [
+      -0.0353,
+      -0.064
+    ],
+    "t0_visibility": {
+      "bearing_deg": 3.33,
+      "basket_u": 288.2,
+      "basket_v": 192.5,
+      "basket_z_m": 1.489,
+      "basket_px": 2286,
+      "bbox_uv": [
+        257,
+        155,
+        315,
+        223
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0066",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5373,
+      0.0384
+    ],
+    "start_yaw_deg": -2.3976,
+    "table_offset_xy": [
+      0.4245,
+      -0.1157
+    ],
+    "table_yaw_deg": 16.6043,
+    "basket_offset_xy": [
+      -0.0691,
+      -0.1753
+    ],
+    "basket_yaw_deg": 9.7321,
+    "apple_offset_xy": [
+      0.0649,
+      -0.0666
+    ],
+    "t0_visibility": {
+      "bearing_deg": 2.8,
+      "basket_u": 292.1,
+      "basket_v": 212.9,
+      "basket_z_m": 1.382,
+      "basket_px": 1797,
+      "bbox_uv": [
+        259,
+        177,
+        321,
+        245
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0067",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4647,
+      0.158
+    ],
+    "start_yaw_deg": -13.1548,
+    "table_offset_xy": [
+      0.4123,
+      -0.1918
+    ],
+    "table_yaw_deg": -16.6002,
+    "basket_offset_xy": [
+      0.0705,
+      -0.0027
+    ],
+    "basket_yaw_deg": -10.3264,
+    "apple_offset_xy": [
+      0.0838,
+      -0.0766
+    ],
+    "t0_visibility": {
+      "bearing_deg": 4.68,
+      "basket_u": 288.7,
+      "basket_v": 221.6,
+      "basket_z_m": 1.339,
+      "basket_px": 1796,
+      "bbox_uv": [
+        254,
+        184,
+        319,
+        254
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0068",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6521,
+      -0.0711
+    ],
+    "start_yaw_deg": 2.4318,
+    "table_offset_xy": [
+      0.2481,
+      -0.1766
+    ],
+    "table_yaw_deg": -13.4757,
+    "basket_offset_xy": [
+      -0.066,
+      -0.0629
+    ],
+    "basket_yaw_deg": -17.0937,
+    "apple_offset_xy": [
+      0.0301,
+      -0.0218
+    ],
+    "t0_visibility": {
+      "bearing_deg": 4.72,
+      "basket_u": 285.2,
+      "basket_v": 198.6,
+      "basket_z_m": 1.453,
+      "basket_px": 2472,
+      "bbox_uv": [
+        253,
+        102,
+        311,
+        228
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0069",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5453,
+      -0.0468
+    ],
+    "start_yaw_deg": 21.1885,
+    "table_offset_xy": [
+      0.1453,
+      0.1919
+    ],
+    "table_yaw_deg": 10.2676,
+    "basket_offset_xy": [
+      -0.0505,
+      -0.1411
+    ],
+    "basket_yaw_deg": -6.7978,
+    "apple_offset_xy": [
+      0.0303,
+      -0.0466
+    ],
+    "t0_visibility": {
+      "bearing_deg": -15.08,
+      "basket_u": 334.9,
+      "basket_v": 211.8,
+      "basket_z_m": 1.402,
+      "basket_px": 2096,
+      "bbox_uv": [
+        305,
+        177,
+        368,
+        244
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0070",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3566,
+      0.2678
+    ],
+    "start_yaw_deg": 2.2119,
+    "table_offset_xy": [
+      0.4297,
+      -0.1452
+    ],
+    "table_yaw_deg": 6.523,
+    "basket_offset_xy": [
+      -0.0236,
+      0.0876
+    ],
+    "basket_yaw_deg": 17.3799,
+    "apple_offset_xy": [
+      -0.0266,
+      -0.0347
+    ],
+    "t0_visibility": {
+      "bearing_deg": -20.99,
+      "basket_u": 345.5,
+      "basket_v": 234.0,
+      "basket_z_m": 1.301,
+      "basket_px": 1928,
+      "bbox_uv": [
+        316,
+        197,
+        382,
+        270
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0071",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6307,
+      0.0424
+    ],
+    "start_yaw_deg": 14.1732,
+    "table_offset_xy": [
+      0.1749,
+      0.0282
+    ],
+    "table_yaw_deg": -7.3776,
+    "basket_offset_xy": [
+      -0.0012,
+      0.0421
+    ],
+    "basket_yaw_deg": 12.627,
+    "apple_offset_xy": [
+      -0.0461,
+      -0.008
+    ],
+    "t0_visibility": {
+      "bearing_deg": -13.79,
+      "basket_u": 332.7,
+      "basket_v": 200.7,
+      "basket_z_m": 1.46,
+      "basket_px": 2083,
+      "bbox_uv": [
+        304,
+        166,
+        364,
+        229
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0072",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.612,
+      -0.1763
+    ],
+    "start_yaw_deg": 12.6375,
+    "table_offset_xy": [
+      0.3651,
+      0.0509
+    ],
+    "table_yaw_deg": 5.383,
+    "basket_offset_xy": [
+      0.0647,
+      -0.1747
+    ],
+    "basket_yaw_deg": 12.9391,
+    "apple_offset_xy": [
+      0.0394,
+      -0.0259
+    ],
+    "t0_visibility": {
+      "bearing_deg": 1.1,
+      "basket_u": 295.0,
+      "basket_v": 200.6,
+      "basket_z_m": 1.446,
+      "basket_px": 2041,
+      "bbox_uv": [
+        264,
+        166,
+        324,
+        228
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0073",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6798,
+      0.0342
+    ],
+    "start_yaw_deg": 8.1635,
+    "table_offset_xy": [
+      0.3084,
+      0.134
+    ],
+    "table_yaw_deg": 10.3603,
+    "basket_offset_xy": [
+      -0.099,
+      0.1361
+    ],
+    "basket_yaw_deg": 12.0724,
+    "apple_offset_xy": [
+      0.0465,
+      -0.0451
+    ],
+    "t0_visibility": {
+      "bearing_deg": -7.2,
+      "basket_u": 316.1,
+      "basket_v": 193.8,
+      "basket_z_m": 1.493,
+      "basket_px": 2059,
+      "bbox_uv": [
+        287,
+        159,
+        345,
+        220
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0074",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6811,
+      0.2688
+    ],
+    "start_yaw_deg": -0.1792,
+    "table_offset_xy": [
+      0.3429,
+      -0.1819
+    ],
+    "table_yaw_deg": 17.8364,
+    "basket_offset_xy": [
+      -0.0548,
+      0.1369
+    ],
+    "basket_yaw_deg": 19.9304,
+    "apple_offset_xy": [
+      0.0285,
+      0.0351
+    ],
+    "t0_visibility": {
+      "bearing_deg": -12.04,
+      "basket_u": 328.9,
+      "basket_v": 190.5,
+      "basket_z_m": 1.518,
+      "basket_px": 2139,
+      "bbox_uv": [
+        300,
+        155,
+        358,
+        217
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0075",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.62,
+      0.1534
+    ],
+    "start_yaw_deg": -23.8047,
+    "table_offset_xy": [
+      0.1064,
+      0.1061
+    ],
+    "table_yaw_deg": 9.566,
+    "basket_offset_xy": [
+      -0.012,
+      -0.0908
+    ],
+    "basket_yaw_deg": -5.7771,
+    "apple_offset_xy": [
+      -0.0111,
+      -0.0058
+    ],
+    "t0_visibility": {
+      "bearing_deg": 17.41,
+      "basket_u": 252.5,
+      "basket_v": 209.3,
+      "basket_z_m": 1.386,
+      "basket_px": 3609,
+      "bbox_uv": [
+        216,
+        127,
+        283,
+        245
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0076",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3889,
+      -0.2557
+    ],
+    "start_yaw_deg": 3.1891,
+    "table_offset_xy": [
+      0.4784,
+      0.1953
+    ],
+    "table_yaw_deg": -10.7346,
+    "basket_offset_xy": [
+      -0.0645,
+      0.0844
+    ],
+    "basket_yaw_deg": 15.0331,
+    "apple_offset_xy": [
+      0.0677,
+      -0.0228
+    ],
+    "t0_visibility": {
+      "bearing_deg": 19.84,
+      "basket_u": 255.4,
+      "basket_v": 237.7,
+      "basket_z_m": 1.258,
+      "basket_px": 3965,
+      "bbox_uv": [
+        215,
+        107,
+        294,
+        275
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0077",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5617,
+      0.0478
+    ],
+    "start_yaw_deg": -0.4697,
+    "table_offset_xy": [
+      0.2956,
+      0.0749
+    ],
+    "table_yaw_deg": 10.791,
+    "basket_offset_xy": [
+      -0.0115,
+      0.1441
+    ],
+    "basket_yaw_deg": -16.7816,
+    "apple_offset_xy": [
+      0.0578,
+      -0.0673
+    ],
+    "t0_visibility": {
+      "bearing_deg": 0.32,
+      "basket_u": 297.8,
+      "basket_v": 208.9,
+      "basket_z_m": 1.404,
+      "basket_px": 1670,
+      "bbox_uv": [
+        265,
+        173,
+        327,
+        237
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0078",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3952,
+      0.1976
+    ],
+    "start_yaw_deg": 0.0318,
+    "table_offset_xy": [
+      0.2468,
+      0.2141
+    ],
+    "table_yaw_deg": -16.3509,
+    "basket_offset_xy": [
+      -0.0329,
+      0.0621
+    ],
+    "basket_yaw_deg": 18.8919,
+    "apple_offset_xy": [
+      -0.0072,
+      -0.0278
+    ],
+    "t0_visibility": {
+      "bearing_deg": -12.59,
+      "basket_u": 327.7,
+      "basket_v": 228.8,
+      "basket_z_m": 1.318,
+      "basket_px": 1717,
+      "bbox_uv": [
+        305,
+        192,
+        361,
+        264
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0079",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4426,
+      0.1877
+    ],
+    "start_yaw_deg": -25.1273,
+    "table_offset_xy": [
+      0.2799,
+      0.2115
+    ],
+    "table_yaw_deg": 1.5843,
+    "basket_offset_xy": [
+      -0.1155,
+      -0.1236
+    ],
+    "basket_yaw_deg": -6.4989,
+    "apple_offset_xy": [
+      0.066,
+      -0.0454
+    ],
+    "t0_visibility": {
+      "bearing_deg": 14.19,
+      "basket_u": 267.1,
+      "basket_v": 228.9,
+      "basket_z_m": 1.299,
+      "basket_px": 3131,
+      "bbox_uv": [
+        230,
+        189,
+        294,
+        268
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0080",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6988,
+      -0.1155
+    ],
+    "start_yaw_deg": -3.5117,
+    "table_offset_xy": [
+      0.525,
+      0.0497
+    ],
+    "table_yaw_deg": 9.1637,
+    "basket_offset_xy": [
+      0.0765,
+      0.027
+    ],
+    "basket_yaw_deg": -15.0553,
+    "apple_offset_xy": [
+      0.0437,
+      -0.0193
+    ],
+    "t0_visibility": {
+      "bearing_deg": 12.95,
+      "basket_u": 262.0,
+      "basket_v": 197.0,
+      "basket_z_m": 1.453,
+      "basket_px": 3330,
+      "bbox_uv": [
+        228,
+        87,
+        290,
+        227
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0081",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2773,
+      -0.1102
+    ],
+    "start_yaw_deg": -12.6129,
+    "table_offset_xy": [
+      0.471,
+      0.0867
+    ],
+    "table_yaw_deg": 16.7845,
+    "basket_offset_xy": [
+      0.037,
+      0.0874
+    ],
+    "basket_yaw_deg": 4.8235,
+    "apple_offset_xy": [
+      -0.0043,
+      -0.032
+    ],
+    "t0_visibility": {
+      "bearing_deg": 26.32,
+      "basket_u": 251.1,
+      "basket_v": 267.2,
+      "basket_z_m": 1.147,
+      "basket_px": 4135,
+      "bbox_uv": [
+        205,
+        117,
+        278,
+        314
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0082",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6025,
+      -0.2744
+    ],
+    "start_yaw_deg": -4.2682,
+    "table_offset_xy": [
+      0.2914,
+      -0.1365
+    ],
+    "table_yaw_deg": -0.7525,
+    "basket_offset_xy": [
+      0.0429,
+      -0.1365
+    ],
+    "basket_yaw_deg": -3.1175,
+    "apple_offset_xy": [
+      -0.0465,
+      -0.0418
+    ],
+    "t0_visibility": {
+      "bearing_deg": 23.89,
+      "basket_u": 234.3,
+      "basket_v": 214.3,
+      "basket_z_m": 1.355,
+      "basket_px": 3951,
+      "bbox_uv": [
+        193,
+        178,
+        264,
+        248
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0083",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4122,
+      -0.1048
+    ],
+    "start_yaw_deg": -8.1895,
+    "table_offset_xy": [
+      0.4512,
+      0.0662
+    ],
+    "table_yaw_deg": -5.717,
+    "basket_offset_xy": [
+      -0.0078,
+      -0.1305
+    ],
+    "basket_yaw_deg": -11.7306,
+    "apple_offset_xy": [
+      0.0322,
+      -0.0682
+    ],
+    "t0_visibility": {
+      "bearing_deg": 19.45,
+      "basket_u": 257.1,
+      "basket_v": 239.6,
+      "basket_z_m": 1.251,
+      "basket_px": 3793,
+      "bbox_uv": [
+        216,
+        201,
+        286,
+        279
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0084",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4661,
+      -0.0969
+    ],
+    "start_yaw_deg": 26.1258,
+    "table_offset_xy": [
+      0.2801,
+      -0.0344
+    ],
+    "table_yaw_deg": -2.6914,
+    "basket_offset_xy": [
+      0.0334,
+      -0.1408
+    ],
+    "basket_yaw_deg": -2.3817,
+    "apple_offset_xy": [
+      0.0502,
+      -0.0831
+    ],
+    "t0_visibility": {
+      "bearing_deg": -16.02,
+      "basket_u": 336.0,
+      "basket_v": 222.2,
+      "basket_z_m": 1.352,
+      "basket_px": 1969,
+      "bbox_uv": [
+        305,
+        187,
+        368,
+        258
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0085",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5143,
+      0.1078
+    ],
+    "start_yaw_deg": -14.0316,
+    "table_offset_xy": [
+      0.1149,
+      0.0893
+    ],
+    "table_yaw_deg": -12.5805,
+    "basket_offset_xy": [
+      -0.1177,
+      0.0679
+    ],
+    "basket_yaw_deg": -16.4854,
+    "apple_offset_xy": [
+      0.0135,
+      0.0333
+    ],
+    "t0_visibility": {
+      "bearing_deg": 9.6,
+      "basket_u": 276.1,
+      "basket_v": 218.1,
+      "basket_z_m": 1.351,
+      "basket_px": 2631,
+      "bbox_uv": [
+        241,
+        180,
+        306,
+        254
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0086",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2325,
+      -0.1203
+    ],
+    "start_yaw_deg": 12.3165,
+    "table_offset_xy": [
+      0.264,
+      -0.0848
+    ],
+    "table_yaw_deg": -16.2354,
+    "basket_offset_xy": [
+      0.0029,
+      -0.1149
+    ],
+    "basket_yaw_deg": -10.3567,
+    "apple_offset_xy": [
+      0.0146,
+      -0.0104
+    ],
+    "t0_visibility": {
+      "bearing_deg": 3.29,
+      "basket_u": 296.8,
+      "basket_v": 258.3,
+      "basket_z_m": 1.19,
+      "basket_px": 1926,
+      "bbox_uv": [
+        258,
+        218,
+        332,
+        301
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0087",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6527,
+      0.2395
+    ],
+    "start_yaw_deg": -4.0388,
+    "table_offset_xy": [
+      0.4011,
+      -0.1596
+    ],
+    "table_yaw_deg": 4.6031,
+    "basket_offset_xy": [
+      0.0006,
+      -0.1292
+    ],
+    "basket_yaw_deg": 10.051,
+    "apple_offset_xy": [
+      0.0524,
+      -0.064
+    ],
+    "t0_visibility": {
+      "bearing_deg": -6.96,
+      "basket_u": 315.5,
+      "basket_v": 193.7,
+      "basket_z_m": 1.493,
+      "basket_px": 1970,
+      "bbox_uv": [
+        286,
+        158,
+        344,
+        220
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0088",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5466,
+      0.0693
+    ],
+    "start_yaw_deg": -27.7597,
+    "table_offset_xy": [
+      0.4741,
+      -0.1746
+    ],
+    "table_yaw_deg": -9.1376,
+    "basket_offset_xy": [
+      -0.0914,
+      -0.092
+    ],
+    "basket_yaw_deg": 9.9192,
+    "apple_offset_xy": [
+      -0.0481,
+      -0.0166
+    ],
+    "t0_visibility": {
+      "bearing_deg": 26.13,
+      "basket_u": 233.7,
+      "basket_v": 229.0,
+      "basket_z_m": 1.288,
+      "basket_px": 4377,
+      "bbox_uv": [
+        192,
+        188,
+        269,
+        269
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0089",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6468,
+      0.078
+    ],
+    "start_yaw_deg": -14.0621,
+    "table_offset_xy": [
+      0.5106,
+      0.1193
+    ],
+    "table_yaw_deg": -7.5165,
+    "basket_offset_xy": [
+      -0.0286,
+      0.1142
+    ],
+    "basket_yaw_deg": -9.8263,
+    "apple_offset_xy": [
+      -0.0194,
+      -0.0723
+    ],
+    "t0_visibility": {
+      "bearing_deg": 12.36,
+      "basket_u": 265.3,
+      "basket_v": 203.3,
+      "basket_z_m": 1.421,
+      "basket_px": 3274,
+      "bbox_uv": [
+        226,
+        95,
+        293,
+        236
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0090",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4354,
+      -0.151
+    ],
+    "start_yaw_deg": -13.9939,
+    "table_offset_xy": [
+      0.1522,
+      -0.1781
+    ],
+    "table_yaw_deg": 15.7922,
+    "basket_offset_xy": [
+      -0.0374,
+      -0.0679
+    ],
+    "basket_yaw_deg": -3.8831,
+    "apple_offset_xy": [
+      -0.0178,
+      0.0475
+    ],
+    "t0_visibility": {
+      "bearing_deg": 28.42,
+      "basket_u": 234.4,
+      "basket_v": 245.0,
+      "basket_z_m": 1.223,
+      "basket_px": 4925,
+      "bbox_uv": [
+        188,
+        205,
+        268,
+        287
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0091",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3346,
+      -0.0053
+    ],
+    "start_yaw_deg": 4.7081,
+    "table_offset_xy": [
+      0.3349,
+      0.1864
+    ],
+    "table_yaw_deg": 3.2988,
+    "basket_offset_xy": [
+      -0.0199,
+      0.1135
+    ],
+    "basket_yaw_deg": -2.8611,
+    "apple_offset_xy": [
+      -0.0111,
+      -0.0809
+    ],
+    "t0_visibility": {
+      "bearing_deg": -1.14,
+      "basket_u": 303.8,
+      "basket_v": 242.1,
+      "basket_z_m": 1.254,
+      "basket_px": 1632,
+      "bbox_uv": [
+        268,
+        123,
+        338,
+        280
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0092",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4266,
+      -0.0171
+    ],
+    "start_yaw_deg": -4.7792,
+    "table_offset_xy": [
+      0.2971,
+      -0.0912
+    ],
+    "table_yaw_deg": -3.178,
+    "basket_offset_xy": [
+      0.0076,
+      -0.1124
+    ],
+    "basket_yaw_deg": -14.3907,
+    "apple_offset_xy": [
+      0.086,
+      -0.0392
+    ],
+    "t0_visibility": {
+      "bearing_deg": 9.15,
+      "basket_u": 279.9,
+      "basket_v": 231.2,
+      "basket_z_m": 1.293,
+      "basket_px": 2248,
+      "bbox_uv": [
+        243,
+        117,
+        310,
+        268
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0093",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6173,
+      -0.1976
+    ],
+    "start_yaw_deg": -13.9455,
+    "table_offset_xy": [
+      0.2269,
+      0.0132
+    ],
+    "table_yaw_deg": -13.4648,
+    "basket_offset_xy": [
+      -0.0667,
+      -0.0806
+    ],
+    "basket_yaw_deg": 8.8877,
+    "apple_offset_xy": [
+      -0.0207,
+      -0.0639
+    ],
+    "t0_visibility": {
+      "bearing_deg": 28.88,
+      "basket_u": 220.8,
+      "basket_v": 221.3,
+      "basket_z_m": 1.318,
+      "basket_px": 4341,
+      "bbox_uv": [
+        176,
+        183,
+        252,
+        258
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0094",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4634,
+      0.1358
+    ],
+    "start_yaw_deg": 8.1562,
+    "table_offset_xy": [
+      0.4963,
+      -0.0808
+    ],
+    "table_yaw_deg": 0.9837,
+    "basket_offset_xy": [
+      -0.1133,
+      -0.0653
+    ],
+    "basket_yaw_deg": -5.7137,
+    "apple_offset_xy": [
+      -0.0163,
+      -0.0268
+    ],
+    "t0_visibility": {
+      "bearing_deg": -15.07,
+      "basket_u": 333.9,
+      "basket_v": 221.7,
+      "basket_z_m": 1.353,
+      "basket_px": 1948,
+      "bbox_uv": [
+        305,
+        186,
+        367,
+        253
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0095",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6332,
+      0.2201
+    ],
+    "start_yaw_deg": -9.1874,
+    "table_offset_xy": [
+      0.13,
+      -0.0311
+    ],
+    "table_yaw_deg": 14.2071,
+    "basket_offset_xy": [
+      -0.0888,
+      0.0637
+    ],
+    "basket_yaw_deg": -17.5692,
+    "apple_offset_xy": [
+      0.0891,
+      -0.101
+    ],
+    "t0_visibility": {
+      "bearing_deg": -0.97,
+      "basket_u": 300.0,
+      "basket_v": 196.8,
+      "basket_z_m": 1.469,
+      "basket_px": 1851,
+      "bbox_uv": [
+        269,
+        160,
+        328,
+        222
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0096",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6493,
+      0.0867
+    ],
+    "start_yaw_deg": -1.693,
+    "table_offset_xy": [
+      0.3022,
+      -0.1082
+    ],
+    "table_yaw_deg": -17.6982,
+    "basket_offset_xy": [
+      -0.0742,
+      0.1797
+    ],
+    "basket_yaw_deg": 11.8701,
+    "apple_offset_xy": [
+      -0.0265,
+      -0.099
+    ],
+    "t0_visibility": {
+      "bearing_deg": -0.51,
+      "basket_u": 298.9,
+      "basket_v": 197.5,
+      "basket_z_m": 1.465,
+      "basket_px": 1928,
+      "bbox_uv": [
+        268,
+        162,
+        327,
+        225
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0097",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5594,
+      0.0759
+    ],
+    "start_yaw_deg": 20.1781,
+    "table_offset_xy": [
+      0.4935,
+      -0.0908
+    ],
+    "table_yaw_deg": 16.5085,
+    "basket_offset_xy": [
+      -0.0434,
+      0.1694
+    ],
+    "basket_yaw_deg": -4.4577,
+    "apple_offset_xy": [
+      0.0677,
+      -0.0447
+    ],
+    "t0_visibility": {
+      "bearing_deg": -22.17,
+      "basket_u": 352.1,
+      "basket_v": 213.0,
+      "basket_z_m": 1.403,
+      "basket_px": 2266,
+      "bbox_uv": [
+        323,
+        179,
+        388,
+        243
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0098",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5896,
+      0.2524
+    ],
+    "start_yaw_deg": 0.7791,
+    "table_offset_xy": [
+      0.471,
+      -0.0665
+    ],
+    "table_yaw_deg": -3.5743,
+    "basket_offset_xy": [
+      0.0748,
+      -0.1232
+    ],
+    "basket_yaw_deg": -11.7932,
+    "apple_offset_xy": [
+      -0.0226,
+      -0.1032
+    ],
+    "t0_visibility": {
+      "bearing_deg": -13.46,
+      "basket_u": 331.8,
+      "basket_v": 201.7,
+      "basket_z_m": 1.455,
+      "basket_px": 2056,
+      "bbox_uv": [
+        305,
+        167,
+        363,
+        231
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0099",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4883,
+      -0.0014
+    ],
+    "start_yaw_deg": -20.784,
+    "table_offset_xy": [
+      0.5325,
+      0.1382
+    ],
+    "table_yaw_deg": 8.4799,
+    "basket_offset_xy": [
+      0.0175,
+      -0.1816
+    ],
+    "basket_yaw_deg": 11.2826,
+    "apple_offset_xy": [
+      -0.0401,
+      0.0024
+    ],
+    "t0_visibility": {
+      "bearing_deg": 23.89,
+      "basket_u": 242.9,
+      "basket_v": 234.4,
+      "basket_z_m": 1.268,
+      "basket_px": 4461,
+      "bbox_uv": [
+        201,
+        195,
+        276,
+        275
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0100",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5687,
+      0.0345
+    ],
+    "start_yaw_deg": -3.9315,
+    "table_offset_xy": [
+      0.1128,
+      -0.162
+    ],
+    "table_yaw_deg": 3.9066,
+    "basket_offset_xy": [
+      -0.0275,
+      0.0424
+    ],
+    "basket_yaw_deg": 5.5716,
+    "apple_offset_xy": [
+      0.0454,
+      0.035
+    ],
+    "t0_visibility": {
+      "bearing_deg": 4.66,
+      "basket_u": 287.0,
+      "basket_v": 209.4,
+      "basket_z_m": 1.398,
+      "basket_px": 2146,
+      "bbox_uv": [
+        253,
+        173,
+        316,
+        242
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0101",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5526,
+      -0.0341
+    ],
+    "start_yaw_deg": 8.6896,
+    "table_offset_xy": [
+      0.5123,
+      -0.1431
+    ],
+    "table_yaw_deg": -12.0269,
+    "basket_offset_xy": [
+      -0.0013,
+      -0.0159
+    ],
+    "basket_yaw_deg": -14.181,
+    "apple_offset_xy": [
+      0.0646,
+      -0.0403
+    ],
+    "t0_visibility": {
+      "bearing_deg": -3.45,
+      "basket_u": 307.0,
+      "basket_v": 209.6,
+      "basket_z_m": 1.404,
+      "basket_px": 1723,
+      "bbox_uv": [
+        275,
+        175,
+        338,
+        238
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0102",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5635,
+      -0.2178
+    ],
+    "start_yaw_deg": 20.6532,
+    "table_offset_xy": [
+      0.5443,
+      0.1752
+    ],
+    "table_yaw_deg": -17.6442,
+    "basket_offset_xy": [
+      0.0555,
+      -0.0907
+    ],
+    "basket_yaw_deg": -5.7831,
+    "apple_offset_xy": [
+      -0.0171,
+      -0.0325
+    ],
+    "t0_visibility": {
+      "bearing_deg": -3.74,
+      "basket_u": 307.5,
+      "basket_v": 204.6,
+      "basket_z_m": 1.43,
+      "basket_px": 1817,
+      "bbox_uv": [
+        276,
+        98,
+        337,
+        236
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0103",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4183,
+      -0.197
+    ],
+    "start_yaw_deg": 13.37,
+    "table_offset_xy": [
+      0.1124,
+      -0.2154
+    ],
+    "table_yaw_deg": -9.2753,
+    "basket_offset_xy": [
+      -0.0382,
+      0.1959
+    ],
+    "basket_yaw_deg": 11.4257,
+    "apple_offset_xy": [
+      0.0488,
+      -0.0488
+    ],
+    "t0_visibility": {
+      "bearing_deg": 4.73,
+      "basket_u": 289.4,
+      "basket_v": 226.4,
+      "basket_z_m": 1.317,
+      "basket_px": 1825,
+      "bbox_uv": [
+        254,
+        190,
+        321,
+        260
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0104",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5388,
+      -0.1253
+    ],
+    "start_yaw_deg": -1.2892,
+    "table_offset_xy": [
+      0.3796,
+      -0.0853
+    ],
+    "table_yaw_deg": 16.9542,
+    "basket_offset_xy": [
+      -0.0319,
+      -0.0712
+    ],
+    "basket_yaw_deg": -19.216,
+    "apple_offset_xy": [
+      0.0364,
+      -0.0728
+    ],
+    "t0_visibility": {
+      "bearing_deg": 12.64,
+      "basket_u": 267.8,
+      "basket_v": 216.2,
+      "basket_z_m": 1.357,
+      "basket_px": 3235,
+      "bbox_uv": [
+        232,
+        93,
+        296,
+        249
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0105",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6093,
+      -0.1653
+    ],
+    "start_yaw_deg": 13.1463,
+    "table_offset_xy": [
+      0.4477,
+      0.1599
+    ],
+    "table_yaw_deg": 11.8693,
+    "basket_offset_xy": [
+      -0.0069,
+      -0.0021
+    ],
+    "basket_yaw_deg": -12.6012,
+    "apple_offset_xy": [
+      0.0802,
+      0.048
+    ],
+    "t0_visibility": {
+      "bearing_deg": -0.04,
+      "basket_u": 297.9,
+      "basket_v": 201.0,
+      "basket_z_m": 1.446,
+      "basket_px": 1943,
+      "bbox_uv": [
+        267,
+        166,
+        327,
+        228
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0106",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4682,
+      -0.0911
+    ],
+    "start_yaw_deg": -17.2908,
+    "table_offset_xy": [
+      0.1318,
+      0.1027
+    ],
+    "table_yaw_deg": 5.7867,
+    "basket_offset_xy": [
+      -0.0553,
+      0.1356
+    ],
+    "basket_yaw_deg": 15.8879,
+    "apple_offset_xy": [
+      0.0624,
+      0.0132
+    ],
+    "t0_visibility": {
+      "bearing_deg": 26.96,
+      "basket_u": 236.4,
+      "basket_v": 240.0,
+      "basket_z_m": 1.243,
+      "basket_px": 4732,
+      "bbox_uv": [
+        192,
+        201,
+        270,
+        281
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0107",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3902,
+      0.235
+    ],
+    "start_yaw_deg": 11.4695,
+    "table_offset_xy": [
+      0.2296,
+      -0.1348
+    ],
+    "table_yaw_deg": 8.3753,
+    "basket_offset_xy": [
+      -0.0175,
+      0.143
+    ],
+    "basket_yaw_deg": 13.3428,
+    "apple_offset_xy": [
+      0.0434,
+      -0.0312
+    ],
+    "t0_visibility": {
+      "bearing_deg": -26.93,
+      "basket_u": 358.9,
+      "basket_v": 234.5,
+      "basket_z_m": 1.303,
+      "basket_px": 1742,
+      "bbox_uv": [
+        327,
+        197,
+        398,
+        267
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0108",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2874,
+      -0.0746
+    ],
+    "start_yaw_deg": -6.7713,
+    "table_offset_xy": [
+      0.2908,
+      -0.2005
+    ],
+    "table_yaw_deg": -3.2685,
+    "basket_offset_xy": [
+      -0.073,
+      -0.1758
+    ],
+    "basket_yaw_deg": 16.846,
+    "apple_offset_xy": [
+      0.0095,
+      -0.0245
+    ],
+    "t0_visibility": {
+      "bearing_deg": 16.99,
+      "basket_u": 269.1,
+      "basket_v": 257.7,
+      "basket_z_m": 1.185,
+      "basket_px": 2766,
+      "bbox_uv": [
+        227,
+        216,
+        302,
+        299
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0109",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.4953,
+      0.1162
+    ],
+    "start_yaw_deg": -22.1956,
+    "table_offset_xy": [
+      0.4916,
+      0.0359
+    ],
+    "table_yaw_deg": 4.3099,
+    "basket_offset_xy": [
+      0.0391,
+      -0.1158
+    ],
+    "basket_yaw_deg": -8.9773,
+    "apple_offset_xy": [
+      0.0029,
+      -0.0221
+    ],
+    "t0_visibility": {
+      "bearing_deg": 17.01,
+      "basket_u": 258.8,
+      "basket_v": 225.7,
+      "basket_z_m": 1.311,
+      "basket_px": 3635,
+      "bbox_uv": [
+        221,
+        186,
+        287,
+        264
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0110",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5574,
+      -0.054
+    ],
+    "start_yaw_deg": 23.0287,
+    "table_offset_xy": [
+      0.4261,
+      -0.1423
+    ],
+    "table_yaw_deg": 9.1806,
+    "basket_offset_xy": [
+      0.0077,
+      -0.132
+    ],
+    "basket_yaw_deg": 15.869,
+    "apple_offset_xy": [
+      0.0379,
+      -0.0377
+    ],
+    "t0_visibility": {
+      "bearing_deg": -16.5,
+      "basket_u": 338.4,
+      "basket_v": 210.7,
+      "basket_z_m": 1.41,
+      "basket_px": 2154,
+      "bbox_uv": [
+        308,
+        176,
+        372,
+        243
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0111",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5658,
+      0.213
+    ],
+    "start_yaw_deg": -4.1974,
+    "table_offset_xy": [
+      0.3013,
+      -0.0295
+    ],
+    "table_yaw_deg": -9.2571,
+    "basket_offset_xy": [
+      0.0785,
+      0.1763
+    ],
+    "basket_yaw_deg": 2.3532,
+    "apple_offset_xy": [
+      0.0319,
+      -0.0629
+    ],
+    "t0_visibility": {
+      "bearing_deg": -6.47,
+      "basket_u": 314.3,
+      "basket_v": 204.8,
+      "basket_z_m": 1.431,
+      "basket_px": 1836,
+      "bbox_uv": [
+        283,
+        112,
+        344,
+        234
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0112",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5846,
+      -0.1945
+    ],
+    "start_yaw_deg": 6.7778,
+    "table_offset_xy": [
+      0.3443,
+      0.1571
+    ],
+    "table_yaw_deg": -2.5951,
+    "basket_offset_xy": [
+      -0.119,
+      0.1235
+    ],
+    "basket_yaw_deg": -12.1922,
+    "apple_offset_xy": [
+      -0.0282,
+      -0.0736
+    ],
+    "t0_visibility": {
+      "bearing_deg": 8.4,
+      "basket_u": 276.8,
+      "basket_v": 206.2,
+      "basket_z_m": 1.41,
+      "basket_px": 2779,
+      "bbox_uv": [
+        243,
+        171,
+        304,
+        236
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0113",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6916,
+      -0.0267
+    ],
+    "start_yaw_deg": -20.4916,
+    "table_offset_xy": [
+      0.5222,
+      -0.1983
+    ],
+    "table_yaw_deg": 3.3369,
+    "basket_offset_xy": [
+      0.0193,
+      0.0026
+    ],
+    "basket_yaw_deg": -12.0256,
+    "apple_offset_xy": [
+      0.0111,
+      0.0482
+    ],
+    "t0_visibility": {
+      "bearing_deg": 24.95,
+      "basket_u": 228.9,
+      "basket_v": 209.9,
+      "basket_z_m": 1.374,
+      "basket_px": 3952,
+      "bbox_uv": [
+        188,
+        171,
+        260,
+        245
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0114",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2759,
+      0.155
+    ],
+    "start_yaw_deg": -17.2968,
+    "table_offset_xy": [
+      0.3319,
+      -0.0066
+    ],
+    "table_yaw_deg": 17.7731,
+    "basket_offset_xy": [
+      -0.0771,
+      -0.0599
+    ],
+    "basket_yaw_deg": 19.2259,
+    "apple_offset_xy": [
+      -0.049,
+      0.0428
+    ],
+    "t0_visibility": {
+      "bearing_deg": 5.67,
+      "basket_u": 291.1,
+      "basket_v": 250.8,
+      "basket_z_m": 1.216,
+      "basket_px": 1820,
+      "bbox_uv": [
+        253,
+        211,
+        325,
+        291
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0115",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.5092,
+      -0.1897
+    ],
+    "start_yaw_deg": 9.8597,
+    "table_offset_xy": [
+      0.2588,
+      -0.0881
+    ],
+    "table_yaw_deg": 2.6445,
+    "basket_offset_xy": [
+      0.0045,
+      0.0224
+    ],
+    "basket_yaw_deg": -11.7047,
+    "apple_offset_xy": [
+      0.0239,
+      -0.0165
+    ],
+    "t0_visibility": {
+      "bearing_deg": 6.11,
+      "basket_u": 284.2,
+      "basket_v": 214.9,
+      "basket_z_m": 1.369,
+      "basket_px": 2251,
+      "bbox_uv": [
+        250,
+        112,
+        318,
+        246
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0116",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.243,
+      0.0729
+    ],
+    "start_yaw_deg": -18.0293,
+    "table_offset_xy": [
+      0.5296,
+      0.1104
+    ],
+    "table_yaw_deg": -3.4966,
+    "basket_offset_xy": [
+      0.0553,
+      0.0384
+    ],
+    "basket_yaw_deg": 10.0536,
+    "apple_offset_xy": [
+      0.0411,
+      -0.0282
+    ],
+    "t0_visibility": {
+      "bearing_deg": 13.73,
+      "basket_u": 277.5,
+      "basket_v": 263.2,
+      "basket_z_m": 1.167,
+      "basket_px": 2444,
+      "bbox_uv": [
+        236,
+        221,
+        313,
+        305
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0117",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.3001,
+      -0.0623
+    ],
+    "start_yaw_deg": 9.9157,
+    "table_offset_xy": [
+      0.2589,
+      0.049
+    ],
+    "table_yaw_deg": 6.8332,
+    "basket_offset_xy": [
+      -0.0342,
+      0.1082
+    ],
+    "basket_yaw_deg": -6.0867,
+    "apple_offset_xy": [
+      -0.028,
+      -0.0338
+    ],
+    "t0_visibility": {
+      "bearing_deg": -0.99,
+      "basket_u": 303.9,
+      "basket_v": 247.3,
+      "basket_z_m": 1.233,
+      "basket_px": 1721,
+      "bbox_uv": [
+        267,
+        208,
+        339,
+        287
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0118",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.6896,
+      -0.2052
+    ],
+    "start_yaw_deg": -5.009,
+    "table_offset_xy": [
+      0.2563,
+      0.0862
+    ],
+    "table_yaw_deg": 12.3191,
+    "basket_offset_xy": [
+      -0.0436,
+      0.0261
+    ],
+    "basket_yaw_deg": -15.6232,
+    "apple_offset_xy": [
+      0.0667,
+      -0.06
+    ],
+    "t0_visibility": {
+      "bearing_deg": 19.5,
+      "basket_u": 243.5,
+      "basket_v": 201.8,
+      "basket_z_m": 1.421,
+      "basket_px": 3566,
+      "bbox_uv": [
+        206,
+        165,
+        271,
+        233
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0119",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2404,
+      0.0408
+    ],
+    "start_yaw_deg": 15.2034,
+    "table_offset_xy": [
+      0.4286,
+      -0.059
+    ],
+    "table_yaw_deg": 0.0377,
+    "basket_offset_xy": [
+      0.0321,
+      -0.0919
+    ],
+    "basket_yaw_deg": 6.2248,
+    "apple_offset_xy": [
+      0.0704,
+      0.0233
+    ],
+    "t0_visibility": {
+      "bearing_deg": -16.24,
+      "basket_u": 332.3,
+      "basket_v": 259.2,
+      "basket_z_m": 1.196,
+      "basket_px": 2973,
+      "bbox_uv": [
+        298,
+        217,
+        367,
+        302
+      ]
+    }
+  },
+  {
+    "case": "ep2_vla_0120",
+    "episode": 2,
+    "stratum": "vla_ep2_moderate",
+    "start_offset_xy": [
+      -0.2434,
+      -0.1031
+    ],
+    "start_yaw_deg": 20.5333,
+    "table_offset_xy": [
+      0.4453,
+      -0.0789
+    ],
+    "table_yaw_deg": -10.8372,
+    "basket_offset_xy": [
+      -0.0403,
+      -0.0191
+    ],
+    "basket_yaw_deg": -1.3331,
+    "apple_offset_xy": [
+      0.0409,
+      -0.0205
+    ],
+    "t0_visibility": {
+      "bearing_deg": -6.87,
+      "basket_u": 315.4,
+      "basket_v": 255.5,
+      "basket_z_m": 1.205,
+      "basket_px": 2404,
+      "bbox_uv": [
+        295,
+        215,
+        353,
+        297
+      ]
+    }
+  }
+]

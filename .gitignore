@@ -21,3 +21,4 @@ results/
 *.pdf
 # virtual environment
 .venv/
+data_vla/
