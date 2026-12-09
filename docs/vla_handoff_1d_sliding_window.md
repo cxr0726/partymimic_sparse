@@ -196,9 +196,38 @@ MUJOCO_GL=disable .venv/bin/python -u tools/data/validate_humano_l9.py \
 
 `s402` 的 200 Hz 逐帧复验显示，旧版双脚在苹果抬起前已主要靠各自后端约 1 cm 的脚跟带支撑。右脚在第 951 帧末至 954 帧初连续 55 ms 无地面载荷，压力中心迅速左移。右足卸重在整轨、50/15、50/20 的同一个物理时刻复现，且当时仍握着苹果。只改起摆时，晚段仍会重新落脚。加入篮前实测站姿对齐后，三种回放对应窗口的最低右脚载荷均超过 164 N（200 Hz），右踝全操作范围的最大位移由 5.87 cm 降到 0.29 cm。`s402` 的到桌误差由 2.71 增至 9.59 cm，距 10 cm 门限约 4.1 mm。更新后站位仍需结合支撑与任务一起评价。[重心与接触逐帧数据](../results/humano_l9/plan_a_swing_stability_20261209/forensics/s402_centroidal_summary.json)
 
-新版定向重生成 `ep2_moderate_02`、`ep1_full_s402`、`ep2_full_s301/304/306` 和 `ep2_stress_03`。整轨、50/15、50/20 分别为 **6/6**，三种回放触桌和双脚互碰均为 0 N，全部采用默认 8 cm 篮前门限。六例持篮起摆时的参考单踝最大单拍位移由旧版范围 5.38–13.31 cm 降到新版 0.080–0.277 cm。`ep2_moderate_02` 到篮误差 7.892 cm，距门限约 1.1 mm。第六节的 31 布局全量数字对应 `1fbc853`，本节单独记录起摆和篮前交接的六例回归。[三例定向复验](../results/humano_l9/plan_a_swing_stability_20261209/swing_and_pickup/run/summary.json) · [三例补充回归](../results/humano_l9/plan_a_swing_stability_20261209/swing_and_pickup/holdouts/summary.json) · [逐起摆和接触指标](../results/humano_l9/plan_a_swing_stability_20261209/forensics/targeted_comparison.json)
+首次定向重生成 `ep2_moderate_02`、`ep1_full_s402`、`ep2_full_s301/304/306` 和 `ep2_stress_03`。整轨、50/15、50/20 分别为 **6/6**，三种回放触桌和双脚互碰均为 0 N，全部采用默认 8 cm 篮前门限。六例持篮起摆时的参考单踝最大单拍位移由旧版范围 5.38–13.31 cm 降到新版 0.080–0.277 cm。六条参考和实测骨盆在后续 31 例全量复跑中逐元素复现。[定向复验](../results/humano_l9/plan_a_swing_stability_20261209/swing_and_pickup/run/summary.json) · [补充回归](../results/humano_l9/plan_a_swing_stability_20261209/swing_and_pickup/holdouts/summary.json) · [全量复现证据](../results/humano_l9/plan_a_swing_stability_full31_20261209/targeted_archive_equivalence.json)
 
-### 到桌滑移与全轨平移审计
+### `d6da4de` 全量复验与站位余量
+
+起摆按支撑掩码从锁定切换到摆动时触发。篮前站姿对齐按到篮交接触发，根据实测脚的 XY 和偏航建立平地支撑，骨盆与躯干随实测和名义双踝中点之差重解，物体和腕的任务坐标留在场景中。交接处把新的物理 IK 解通过固定 XY 平移接回指令原点，站姿与尺度均由回放和规划产生。应用范围是 L-9 平地 `plan_a` 的各布局，代码按状态和相位统一执行。[篮前交接代码](../src/partymimic/evokeypoint/l9/collector.py) · [起摆重锚定代码](../src/partymimic/evokeypoint/ik.py)
+
+六并发从初态直接跑完 31 个固定布局，整轨、50/15、50/20、FK 和确定性复验均 **31/31**。31 条的篮前 XY 门限均为 **8 cm**，自动 10 cm 备选触发 0 次。双脚互碰均为 0 N。按报告的 50 Hz 采样，三种回放触桌均为 0 N 的有 30/31，≤1 N 的有 31/31。[全量摘要](../results/humano_l9/plan_a_swing_stability_full31_20261209/run/summary.json) · [逐例任务对比](../results/humano_l9/plan_a_swing_stability_full31_20261209/regression/comparison.csv)
+
+| 31 例逐拍指标 | `1fbc853` | `d6da4de` |
+| --- | ---: | ---: |
+| 持篮转摆动的单踝指令 XY 最大步进 P90 / 最大 | 7.97 / 13.31 cm | 0.37 / 1.41 cm |
+| 单踝指令在全轨 ≥5 cm 的拍数 / 布局数 | 16 / 12 | 0 / 0 |
+| 到篮后半秒指令双踝中点位移 P90 / 最大 | 5.50 / 5.50 cm | 0.010 / 0.011 cm |
+| 到篮后半秒实测单踝最大位移 | 0.080 cm | 0.080 cm |
+| 到桌后半秒实测单踝位移 P90 / 最大 | 0.088 / 0.178 cm | 0.102 / 1.072 cm |
+| 桌前整段实测单踝位移 P90 / 最大 | 0.604 / 5.871 cm | 0.503 / 1.511 cm |
+| 桌前单脚低于 20 N 连续至少 40 ms 的布局数（50 Hz 采样） | 1 | 0 |
+| 桌前单脚低于 1 N 的布局数（50 Hz 采样） | 1 | 0 |
+
+中点位移反映两脚的共同平移，单脚参考还可随站姿几何变化。当前篮前个别参考踝半秒内移动最多 2.15 cm。最大起摆残差在 `ep1_stress_03` 第 733→734 帧，支撑期的位置权重切到摆动期后，整身 IK 的软约束解允许右踝参考变化 1.41 cm，同拍实测右踝移动约 0.005 cm。全轨最大单拍 4.74 cm 发生在 `ep2_apple_far` 的摆动中段。[逐例踝位与承重](../results/humano_l9/plan_a_swing_stability_full31_20261209/kinematics_paired_by_layout.csv) · [事件定义与逐帧数据](../results/humano_l9/plan_a_swing_stability_full31_20261209/kinematics_paired_summary.json)
+
+| 布局 | 到篮 XY 误差旧 → 新 | 到桌 XY 误差旧 → 新 | 新版篮前 / 桌前最小余量 |
+| --- | ---: | ---: | ---: |
+| `ep2_moderate_02` | 0.498 → 7.892 cm | 5.510 → 8.965 cm | 1.08 / 10.35 mm |
+| `ep1_full_s402` | 2.472 → 7.826 cm | 2.708 → 9.588 cm | 1.74 / 4.12 mm |
+
+余量取整轨、50/15、50/20 的最小值，使用采集器构造的原始目标和同一初态逐帧测量。两例的站位半径余量均比旧版小，`s402` 的三种回放仍复现定向试验中更稳定的支撑。[三种回放的精确余量](../results/humano_l9/plan_a_swing_stability_full31_20261209/analysis/near_boundary_exact_replay_margins.csv)
+
+- `ep1_stress_03` 的桌前整段实测右踝最大位移从 0.483 增至 1.511 cm。第 798 帧右脚仍有 23.71 N 承重，足底切速达到 33.40 cm/s，第 799 帧已偏移约 1 cm。第 811 帧的单拍 19.84 N 之前已发生主要滑移，该拍前后的两帧只移动 0.043 cm。三种回放均完成任务，触桌为 0 N。[承重滑移对照](../results/humano_l9/plan_a_swing_stability_full31_20261209/videos/ep1_stress_03_desk_ankle_drift_old_new.mp4)
+- `ep1_moderate_01` 第 880 帧的右中指近节触桌，50 Hz 峰值整轨与两种分块分别为 0.748、0.747、0.747 N。200 Hz 裸整轨复查，两版同一指节均有瞬态接触，峰值由 4.683 降至 2.355 N。当前实测腕升高 4.93 mm，约 3.63° 的腕朝向变化令该指节相对腕下降 6.18 mm，手部外廓因而在控制帧进入桌面接触范围。[手部触桌对照](../results/humano_l9/plan_a_swing_stability_full31_20261209/regression/ep1_moderate_01_finger_table_contact_before_after.mp4) · [接触帧与子步诊断](../results/humano_l9/plan_a_swing_stability_full31_20261209/regression/ep1_moderate_01_table_contact/event.json)
+
+### `1fbc853` 到桌滑移与全轨平移审计
 
 起点取各版最终到桌帧，已执行的补步在此之前。每个布局取两脚中位移较大的脚，再汇总跨布局的 P90 和最坏值。单位为 cm。旧版从初态逐拍重放，实测骨盆与归档逐元素一致。
 
@@ -218,19 +247,20 @@ MUJOCO_GL=disable .venv/bin/python -u tools/data/validate_humano_l9.py \
 | --- | ---: | ---: | ---: | ---: |
 | 上轮 `plan_a` | 30/31 | 30/31 | 30/31 | 27/31 |
 | `plan_a_rigid --dock-first` | 31/31 | 31/31 | 30/31 | 23/31 |
-| 本轮 `plan_a` 六并发首跑 | 30/31 | 29/31 | 28/31 | 28/31 |
-| 本轮 `plan_a` 首轮合格结果及三次定向复验 | **31/31** | **31/31** | **31/31** | **31/31** |
+| `1fbc853` 首次六并发复验 | 30/31 | 29/31 | 28/31 | 28/31 |
+| `1fbc853` 首轮合格结果及三次定向复验 | 31/31 | 31/31 | 31/31 | 31/31 |
+| `d6da4de` 同一次六并发全量回归 | **31/31** | **31/31** | **31/31** | **31/31** |
 
-最终 31 条全部通过 FK 和确定性复验。上轮通过的 30 个布局在三种回放中均恢复通过，上轮拒收的 `ep2_stress_03` 也通过。上轮的 `ep2_nom_t15`、`ep2_nom_raw`、`ep2_apple_near` 触桌峰值约为 3.63、6.93、5.58 N，当前三种回放的 31 例触桌和足间接触峰值都为 0 N。上轮失败的底盘越过门限及本轮短暂实测重落脚按第五节单列。[上轮汇总](../results/humano_l9/plan_a_selective_fallback_31/summary.json) · [最终逐例对比](../results/humano_l9/plan_a_current_31_20261209/paired/final/per_layout_tracking_and_timing.csv)
+`1fbc853` 合并验收的 31 条在三种回放中触桌和足间接触峰值均为 0 N。`d6da4de` 全量回归在第五节记录了唯一的 50 Hz 触桌样本及脚踝滑移差异。两版 31 条均通过 FK 和确定性复验。[历史汇总](../results/humano_l9/plan_a_selective_fallback_31/summary.json) · [`1fbc853` 逐例数据](../results/humano_l9/plan_a_current_31_20261209/paired/final/per_layout_tracking_and_timing.csv) · [`d6da4de` 逐例数据](../results/humano_l9/plan_a_swing_stability_full31_20261209/analysis/per_layout_timing_and_tracking.csv)
 
-| 三种方法共同通过双时域的 29 个布局 | 当前 `plan_a` | 上轮 `plan_a` | `plan_a_rigid` |
+| 三种方法共同通过双时域的 29 个布局 | `1fbc853` | 早期 `plan_a` | `plan_a_rigid` |
 | --- | ---: | ---: | ---: |
 | 持篮 49 拍的骨盆 XY 位移向量误差 | 4.58 cm | 4.69 cm | 12.59 cm |
 | 到桌操作的指令与实测世界骨盆 XY 距离 | 19.94 cm | 21.19 cm | 45.09 cm |
 | 到桌操作消去固定 XY 偏置后的骨盆 XY 误差 | 3.21 cm | 3.83 cm | 3.50 cm |
 | 指令轨迹的仿真时长中位数 | 22.34 s | 20.90 s | 20.02 s |
 
-持篮指标在每条轨迹的持篮区间比较指令与实测的 0.98 s 位移向量，先取逐例 P90，再跨布局取中位数。到桌操作范围从最终站位到任务结束。原始世界差取逐例中位数，消偏后用各自在该范围的 XY 差中位向量作常量，取残差的逐例 P90。当前与刚体 A 的共同整轨 31 例中，当前两项原始位移指标逐例都更低，跨例持篮误差为 4.64 对 12.59 cm，世界到桌差中位数为 20.88 对 46.22 cm。相同范围内去掉各自的常量后为 3.10 对 3.47 cm。[配对指标与定义](../results/humano_l9/plan_a_current_31_20261209/paired/final/paired_tracking_and_timing.json)
+持篮指标在每条轨迹的持篮区间比较指令与实测的 0.98 s 位移向量，先取逐例 P90，再跨布局取中位数。到桌操作范围从最终站位到任务结束。原始世界差取逐例中位数，消偏后用各自在该范围的 XY 差中位向量作常量，取残差的逐例 P90。`d6da4de` 相对 `1fbc853` 的同布局 31 例，持篮误差为 4.64 → 4.69 cm，原始世界到桌差为 20.88 → 23.88 cm，去掉各自常量后的桌前误差为 3.100 → 3.103 cm。[历史三方配对指标](../results/humano_l9/plan_a_current_31_20261209/paired/final/paired_tracking_and_timing.json) · [两版成对数据](../results/humano_l9/plan_a_swing_stability_full31_20261209/analysis/timing_and_tracking.json)
 
 后续 VLA 数据优先使用 `plan_a --local-recovery --vla-check`。该方法调整可执行的站位与足步，再以实测站姿重建操作段。刚体 A 在步行段按名义路径距离逐渐增加公共 XY 前馈，依然作为覆盖对照。固定 XY 会被第七节的块锚定消去，随时间改变的前馈保留在 50 拍动作目标中。因此需要一起比较短时位移、实际站姿和物体交互。世界坐标中的参考与实测差也单列，供检查位置偏置的来源。分块重放评估的是用真值预测时的物理与接口一致性，实际 VLA 的学习与闭环表现需要训练对照。
 
@@ -269,9 +299,11 @@ OpenLambda 分位缩放的分母包含 $10^{-6}$，精确恒零通道也可有�
 
 | 实测批次 | 单条完整子进程均值 / 中位数 | 批次墙钟 |
 | --- | ---: | ---: |
-| 当前 `plan_a` 首轮 31 例，6 个环境 | 195.99 / 173.27 s | 1145.19 s |
-| 当前经三例复验后的 31 条合格记录 | 207.79 / 183.86 s | 首轮与独立复验的汇总 |
-| 历史刚体 A，原组 19 例 | 41.70 / 39.28 s | — |
-| 历史刚体 A，扩展 12 例 | 66.86 / 61.16 s | 213.42 s（5 个环境） |
+| `d6da4de` 31/31，6 个环境 | 206.20 / 192.09 s | 1260.86 s |
+| `1fbc853` 首轮 31 例，6 个环境 | 195.99 / 173.27 s | 1145.19 s |
+| `1fbc853` 经三例复验后的 31 条合格记录 | 207.79 / 183.86 s | 首轮与独立复验的汇总 |
+| 历史 `plan_a_rigid --dock-first`，同 31 个布局、6 个环境 | 71.41 / 70.03 s | 435.29 s |
 
-当前采集约每 36.94 s 完成一个布局评估，首轮 28 条通过双时域，约每 40.90 s 产出一条可用动作参考。三个独立复验的完整墙钟为 183.86、341.36、323.23 s。单条墙钟来自验证器，包含初始化、候选搜索、整轨和分块回放、足部审计、落盘和条件回退。采集时关闭视频渲染，尚未测量同步 RGB 本体状态打包到 Parquet 的开销。选中轨迹的仿真时长按帧数除以 50 计算，当前 31 条的中位数为 23.40 s。历史批次的搜索配置和审计开关不同，墙钟用于估算本机吞吐。[首轮逐例墙钟](../results/humano_l9/plan_a_current_31_20261209/run/summary.json) · [复验统计](../results/humano_l9/plan_a_current_31_20261209/verified/summary.json) · [三版本逐例时间与动作时长](../results/humano_l9/plan_a_current_31_20261209/paired/final/per_layout_tracking_and_timing.csv)
+当前单布局子进程耗时的 P90 为 388.25 s，范围 29.66–568.25 s。六环境的实际吞吐约每 40.67 s 一条合格参考。单条墙钟包含初始化、候选搜索、整轨与分块回放、足部审计和落盘。仿真动作本身平均 23.28 s，中位 22.22 s。批次关闭视频渲染，计时范围截至参考和审计数据落盘。[本轮完整时间与吞吐](../results/humano_l9/plan_a_swing_stability_full31_20261209/analysis/timing_and_tracking.json) · [起摆修复前首轮逐例墙钟](../results/humano_l9/plan_a_current_31_20261209/run/summary.json) · [起摆修复前复验统计](../results/humano_l9/plan_a_current_31_20261209/verified/summary.json)
+
+同布局记录中，`d6da4de` 的整轨候选尝试共 202 次，带 `--dock-first` 的刚体版为 41 次，实测补步候选的完整审计分别为 178 和 17 次。`plan_a` 在站位、步态或腕部补偿改变时重建时序并作废基础 IK 缓存。`plan_a_rigid` 单独调整导航前馈时复用基础 IK，把随名义路程变化的 XY 平移写入既有六点和浮动根见证。刚体版的相位重解与腕部修正仍会做 IK，`--dock-first` 还能提前接纳通过复验的补步。其平均动作长度 20.96 s，与当前 23.28 s 的差距小于候选搜索的耗时差距。两轮均开启分块验收，`d6da4de` 另外开启了逐帧足部审计，历史刚体时间适合比较实测总耗时，暂未单独测得各项目的耗时。[采集器的候选与缓存逻辑](../src/partymimic/evokeypoint/l9/collector.py) · [同布局刚体归档](../results/humano_l9/plan_a_dock_first_panel/summary.json)
