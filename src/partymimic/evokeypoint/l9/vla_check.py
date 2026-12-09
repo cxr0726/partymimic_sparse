@@ -9,8 +9,10 @@ from ..vla_chunk import CHUNK_FRAMES, decode_queued_chunk, encode_chunk
 _POSITION_BODIES = [0, 2, 3, 4, 5]
 
 
-def vla_command_steps(cmd, hand, measure_pelvis, *, execute, future, blend, audit):
-    """Yield physical control steps from float32 oracle VLA chunks."""
+def vla_command_steps(
+    cmd, hand, measure_pelvis, *, execute, future, blend, audit, initial_command_pose=None
+):
+    """Yield 50 Hz Oracle steps, optionally starting from an existing command."""
     if (
         not 0 <= future < CHUNK_FRAMES
         or not 1 <= execute <= CHUNK_FRAMES - future
@@ -36,7 +38,7 @@ def vla_command_steps(cmd, hand, measure_pelvis, *, execute, future, blend, audi
         queue, decoded_hands = decode_queued_chunk(
             labels,
             measured,
-            previous_pose=None if old_overlap is None else old_overlap[0],
+            previous_pose=initial_command_pose if old_overlap is None else old_overlap[0],
         )
         audit["chunks"] += 1
         audit["max_raw_label_bias_m"] = max(

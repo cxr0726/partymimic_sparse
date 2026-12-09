@@ -55,6 +55,27 @@ class VlaScheduleTest(unittest.TestCase):
             self.assertAlmostEqual(gauge["max_raw_label_bias_m"], 0.7)
             self.assertLess(gauge["max_relative_position_error_m"], 1e-7)
 
+    def test_queue_can_start_at_its_existing_command_pelvis(self):
+        raw, hand, measured = _reference(51)
+
+        def packets(initial_command_pose):
+            headings = iter(measured[::15])
+            return np.stack([
+                packet for packet, _ in vla_command_steps(
+                    raw, hand, lambda: next(headings), execute=15, future=10,
+                    blend=4, audit={}, initial_command_pose=initial_command_pose,
+                )
+            ])
+
+        started_from_cmd = packets(raw[0])
+        started_from_meas = packets(None)
+        np.testing.assert_array_equal(started_from_cmd[0, 0, 0, :2], raw[0, 0, :2])
+        np.testing.assert_allclose(started_from_cmd[..., 2:], started_from_meas[..., 2:])
+        displacement = raw[0, 0, :2] - measured[0, :2]
+        np.testing.assert_allclose(
+            started_from_cmd[..., :2], started_from_meas[..., :2] + displacement
+        )
+
     def test_dataset_chunk_marks_padded_tail_and_requires_validation(self):
         raw, hand, measured = _reference(51)
         with tempfile.TemporaryDirectory() as sandbox:

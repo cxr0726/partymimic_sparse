@@ -131,6 +131,101 @@ class MeasuredDockingTest(unittest.TestCase):
         np.testing.assert_allclose(
             result.diagnostics["command_seam_translation_xy_m"], [0.12, 0]
         )
+        grasp = result.frames["apple_grasp_frame"]
+        self.assertAlmostEqual(result.cmd[grasp, 3, 0] - result.target[grasp, 3, 0], 0.12)
+
+    def test_longer_correction_respects_clearance_from_measured_ankles(self):
+        from partymimic.evokeypoint.l9.docking import measured_docking_steps
+
+        start = np.zeros((6, 7))
+        start[:, 3] = 1.0
+        start[:4, 2] = [0.78, 1.05, 0.87, 0.86]
+        start[4:, :3] = [[0.04, 0.12, 0.034], [-0.06, -0.12, 0.034]]
+        table = np.array([0.62, 0.0, 0.4, 1.0, 0.0, 0.0, 0.0])
+        walk, _ = measured_docking_steps(
+            start, [0.19, 0.0, 0.0], table, [0.8, 0.75, 0.10],
+            gain=1.25, max_shift=0.20, clearance=0.075,
+        )
+        self.assertAlmostEqual(walk[-1, 0, 0], 0.105)
+
+    def test_second_correction_preserves_observed_lookahead_and_rebuilds_operation(self):
+        from partymimic.evokeypoint.l9.docking import try_fresh_measured_docking
+
+        def pose(x):
+            keys = np.zeros((6, 7))
+            keys[:, 3] = 1.0
+            keys[:, :3] = [[x, 0, 0.75], [x, 0, 1.0], [x + 0.2, 0.2, 0.9],
+                           [x + 0.2, -0.2, 0.9], [x, 0.12, 0.034], [x, -0.12, 0.034]]
+            return keys
+
+        frames = {
+            "carry_arrival_frame": 12,
+            "basket_release_frame": 48,
+            "basket_settle_frame": 58,
+            "apple_grasp_frame": 88,
+            "apple_release_frame": 110,
+        }
+        operation_start = 42
+        future = 10
+        cmd = np.repeat(pose(0.0)[None], 120, axis=0)
+        cmd[12:, :, 0] += 9  # The archived operation must not enter the new suffix.
+        q = np.zeros((120, 36))
+        q[:, :7] = cmd[:, 0]
+        stance = np.ones((120, 2), dtype=bool)
+        hand = np.ones((120, 2))
+        operation = np.repeat(pose(0.4)[None], 120 - operation_start, axis=0)
+        operation[:, 3, 0] = 0.64
+        previews = []
+        step_origins = []
+        landed = iter((pose(0.0), pose(0.08), pose(0.19), pose(0.19)))
+
+        class IK:
+            def solve(self, target, _stance, _qpos, **_kwargs):
+                witness = np.zeros((len(target), 36))
+                witness[:, :7] = target[:, 0]
+                return target.copy(), witness
+
+        def steps(measured, *_args, **_kwargs):
+            step_origins.append(measured[0, 0])
+            return np.stack((measured, pose(measured[0, 0] + 0.14))), stance[:2]
+
+        def measure(ref, hands, frame):
+            measured = next(landed)
+            row = {"actual": measured, "qpos": q[0], "foot_ground_N": [100, 100],
+                   "apple": pose(0.0)[3], "basket_on_table": False}
+            self.assertEqual(len(ref), len(hands))
+            previews.append((frame, ref[:frame + future + 1].copy(), row))
+            return [row] * (len(ref) + 1), True
+
+        def audit(ref, witness, hands, new_frames):
+            self.assertEqual(len(ref), len(witness))
+            self.assertEqual(len(ref), len(hands))
+            self.assertLess(ref[:, :, 0].max(), 1.0)
+            rows = [None] * (len(ref) + 1)
+            for frame, visible_prefix, row in previews:
+                np.testing.assert_array_equal(ref[:len(visible_prefix)], visible_prefix)
+                rows[frame] = row
+            self.assertEqual(new_frames["carry_arrival_frame"], previews[2][0])
+            return {"task": {"passed": True, "peak_robot_table_N": 0}, "rows": rows,
+                    "fk_passed": True, "interfoot_peak_N": 0}
+
+        with patch("partymimic.evokeypoint.l9.docking.measured_docking_steps", side_effect=steps):
+            result = try_fresh_measured_docking(
+                ik=IK(), qpos0=q[0], cmd=cmd, witness=q, target=cmd, stance=stance,
+                hand=hand, frames=frames, dock_goal=[0.20, 0, 0],
+                dock_stand={"xy_tol": 0.10, "yaw_tol_deg": 12},
+                table=[0.8, 0, 0.4, 1, 0, 0, 0], table_size=[0.8, 0.7, 0.10],
+                basket_body=3, apple_body=3, operation=operation,
+                operation_stance=stance[operation_start:], operation_hand=hand[operation_start:],
+                operation_start=operation_start, future=future, measure=measure,
+                blend_seam=lambda _ik, _qold, qnew, fk, _qpos, **_kwargs: (fk, qnew),
+                audit_candidate=audit, apple_world=pose(0)[3, :3],
+                apple_drop_world=pose(0)[3, :3], gain=1.0, max_shift=0.2, clearance=0.075,
+            )
+        self.assertIsNotNone(result)
+        np.testing.assert_allclose(step_origins, [0.0, 0.08])
+        self.assertEqual(len(result.diagnostics["measured_landings"]), 2)
+        self.assertAlmostEqual(result.target[result.frames["basket_release_frame"], 3, 0], 0.64)
 
 
 if __name__ == "__main__":

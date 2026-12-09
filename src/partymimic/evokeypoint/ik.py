@@ -292,6 +292,15 @@ class WholeBodyIK:
                 polishing=False,
             )
             result = qp.solve(raise_error=False)
+            if result.info.status_val == osqp.SolverStatus.OSQP_MAX_ITER_REACHED:
+                # Continue the same workspace with its current primal and dual iterates.
+                qp.update_settings(max_iter=9000)
+                result = qp.solve(raise_error=False)
+            if result.info.status_val == osqp.SolverStatus.OSQP_MAX_ITER_REACHED:
+                # A stalled adaptive penalty can leave a feasible problem unresolved.
+                # Change only the ADMM penalty, keeping geometry and tolerances intact.
+                qp.update_settings(max_iter=3000, rho=1.0)
+                result = qp.solve(raise_error=False)
             if result.info.status_val not in (1, 2):
                 raise ValueError(f"IK failed at frame {frame}: {result.info.status}")
             velocity = np.zeros(m.nv)

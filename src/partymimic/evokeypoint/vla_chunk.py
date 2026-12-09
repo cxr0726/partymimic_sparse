@@ -56,7 +56,7 @@ def encode_chunk(cmd, hand, measured_pelvis, *, yaw_anchor=None):
         raise ValueError("Expected finite (T, 2) hand commands in [0, 1]")
     _, yaw = _anchor(measured_pelvis, yaw_anchor)
     pos = poses[..., :3].copy()
-    # Subtracting the measured origin after the XY quotient cancels the origin.
+    # Use one commanded horizontal origin for every time and body in the chunk.
     pos[..., :2] -= poses[0, 0, :2]
     pos = pos @ yaw
     world_rot = (
@@ -145,10 +145,11 @@ def decode_queued_chunk(
 ):
     """Place one de-normalized prediction in the continuous Sparse5 queue.
 
-    The first chunk uses the provided horizontal origin, which can be virtual
-    when global XY is unavailable. Subsequent chunks use the prior command at
-    the same control tick. Both paths remove the predicted first pelvis XY as
-    one shared translation, preserving every inter-frame displacement.
+    ``previous_pose`` is the existing command at the same control tick. It
+    can be the recorded or standing command when starting a queue, or the
+    overlap command when extending it. With no existing command, start at
+    measured pelvis XY. Either path removes the predicted first pelvis XY
+    as one shared translation, preserving every inter-frame displacement.
     """
     poses, hands = decode_chunk(labels, measured_pelvis, yaw_anchor=yaw_anchor)
     if previous_pose is None:

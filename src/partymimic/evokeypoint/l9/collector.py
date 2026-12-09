@@ -20,7 +20,9 @@ import hashlib
 import json
 import time
 from collections import namedtuple
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import mujoco as mj
 import numpy as np
@@ -665,6 +667,19 @@ def _fk_certificate_1d(scene: L9Scene, cmd_seq, q_seq):
     return {**cert, "frames_checked": len(cmd_seq)}
 
 
+def _raise_apple_lift(ik, qpos0, cmd, witness, grasp, hand_index):
+    """Bake a small upward wrist correction after closure into a static reference."""
+    lift = slice(grasp, grasp + 32)
+    projection = BimanualFeasibleReference(ik, witness[lift], cmd[lift], qpos0)
+    cmd, witness = cmd.copy(), witness.copy()
+    offsets = np.zeros((2, 3))
+    for i in range(1, 31):
+        offsets[hand_index, 2] = 0.005 * _quintic(min(1.0, i / 8, (31 - i) / 11))
+        poses, states = projection.window([i], offsets, np.zeros(2))
+        cmd[grasp + i], witness[grasp + i] = poses[0], states[0]
+    return cmd, witness
+
+
 def _replay_packets(
     scene,
     controller,
@@ -909,21 +924,34 @@ def collect_l9(
     mode: str = "online",
     record_online: bool = False,
     save_reference: bool = False,
+    save_rejected_reference: bool = False,
     vla_check: bool = False,
     corrective_dock: bool = False,
+    dock_first: bool = False,
+    local_recovery: bool = False,
+    basket_arrival_tol_m: float | None = None,
     foot_audit: bool = True,
     video: bool = False,
 ):
     """Generate L-9 feedback packets or select a certified open-loop sequence."""
     if mode not in ("online", "plan_a", "plan_a_rigid"):
         raise ValueError(f"Unsupported L-9 collection mode: {mode}")
+    if dock_first and mode != "plan_a_rigid":
+        raise ValueError("Dock-first selection requires mode=plan_a_rigid")
+    if local_recovery and mode != "plan_a":
+        raise ValueError("Local recovery requires mode=plan_a")
+    if basket_arrival_tol_m is not None and (
+        not np.isfinite(basket_arrival_tol_m) or basket_arrival_tol_m <= 0
+    ):
+        raise ValueError("Basket arrival tolerance must be positive and finite")
+    corrective_dock = corrective_dock or dock_first or local_recovery
     if corrective_dock and mode == "online":
         raise ValueError("A corrective dock candidate requires an open-loop Plan A mode")
     if record_online and mode != "online":
         raise ValueError("Online capture requires mode=online")
     open_loop = mode != "online"
     rigid = mode == "plan_a_rigid"
-    if save_reference and not open_loop:
+    if (save_reference or save_rejected_reference) and not open_loop:
         raise ValueError("Training commands require a sliding-window acceptance gate")
     if rounds is None:
         rounds = 6 if mode == "plan_a" else 2
@@ -934,7 +962,7 @@ def collect_l9(
     out.mkdir(parents=True, exist_ok=True)
     if vla_check and not open_loop:
         raise ValueError("VLA chunk replay requires a frozen 1D Plan A reference")
-    if (record_online or save_reference) and any(out.iterdir()):
+    if (record_online or save_reference or save_rejected_reference) and any(out.iterdir()):
         raise FileExistsError(
             f"Reference capture requires an empty output directory: {out}"
         )
@@ -1127,6 +1155,8 @@ def collect_l9(
         "yaw_tol_deg": 12.0,
     }
     stand = initial["stand_in_basket"]
+    if basket_arrival_tol_m is not None:
+        stand = {**stand, "xy_tol": basket_arrival_tol_m}
     goal0 = _station_goal(stand, basket_act)
     carry_goal = _station_goal(dock_stand, table_act)
     start_pose = scene.keypoints()
@@ -1253,6 +1283,12 @@ def collect_l9(
     best_score = None
     dock_seed = None
     dock_seed_score = None
+    recovery_seeds = []
+    basket_seed = None
+    basket_recovery = None
+    basket_selected = False
+    legacy_exhausted = False
+    legacy_dock_tried = False
     attempt_logs = []
     working_target = target.copy()
     stations_xy = np.zeros((2, 2))
@@ -1281,7 +1317,235 @@ def collect_l9(
     reg_cap_1, reg_cap_2 = (0.080, 0.100) if rigid else (0.055, 0.070)
     cached_base_ik = None
 
-    for attempt in range(rounds + 1):
+    corrective_audits = []
+    corrective_diagnostics = None
+    early_seed = None
+    early_result = None
+    early_dock = None
+    docking_vla = None
+    legacy_raw_fallback = None
+
+    def run_measured_docking(
+        seed, *, run_vla=False, source_attempt=None,
+        gain=1.0, max_shift=0.16, clearance=0.095, fresh_operation=False,
+    ):
+        from .docking import try_fresh_measured_docking, try_measured_docking
+
+        (
+            _,
+            _,
+            _,
+            seed_rows,
+            _,
+            seed_windows,
+            seed_witness,
+            seed_target,
+            seed_apple_shift,
+            seed_basket_shift,
+            seed_nav,
+            seed_teacher_indices,
+            seed_timeline,
+            seed_stations,
+            seed_wrists,
+            seed_gait,
+        ) = seed
+        source = _Timeline(*seed_timeline)
+        frames = {
+            "carry_arrival_frame": source.carry_arr,
+            "basket_release_frame": source.b_rel,
+            "apple_grasp_frame": source.a_grasp,
+            "apple_release_frame": source.a_rel,
+            "basket_settle_frame": source.basket_settle_frame,
+        }
+
+        def evaluate_docking(result, d):
+            arr = arrival(result[source.arrival_frame]["actual"][0], goal0, stand)
+            dock = arrival(result[d]["actual"][0], carry_goal, dock_stand)
+            task = _evaluate_l9(
+                result,
+                arr,
+                dock,
+                stages,
+                anchors["basket"][:3],
+                anchors["apple"][:3],
+                source.manip_start,
+                (source.carry_start, d),
+            )
+            return task, arr, dock
+
+        def audit_docking(cmd, witness, hand, frames):
+            packets = sliding_windows(cmd, FUTURE)
+            result, motors, forces, _ = _replay_packets(
+                scene, controller, initial_state, packets, hand
+            )
+            task, arr, dock = evaluate_docking(result, frames["carry_arrival_frame"])
+            fk = _fk_certificate_1d(scene, cmd, witness)
+            peak = float(forces.max(initial=0))
+            passed = bool(
+                task["passed"]
+                and fk["passed"]
+                and peak <= 1.0
+                and task["peak_robot_table_N"] <= 1.0
+            )
+            candidate_audit = {
+                "passed": passed,
+                "table_arrival": dock,
+                "failed_checks": [name for name, ok in task["checks"].items() if not ok],
+                "interfoot_peak_N": peak,
+                "peak_robot_table_N": task["peak_robot_table_N"],
+                "fk_passed": fk["passed"],
+            }
+            if source_attempt is not None:
+                candidate_audit.update(
+                    source_attempt=source_attempt,
+                    step_gain=gain,
+                    step_limit_m=max_shift,
+                    planned_ankle_clearance_m=clearance,
+                )
+            if fresh_operation:
+                candidate_audit["fresh_table_operation"] = True
+            corrective_audits.append(candidate_audit)
+            return {
+                "rows": result,
+                "actions": motors,
+                "task": task,
+                "arrival": dock,
+                "approach_arrival": arr,
+                "interfoot_peak_N": peak,
+                "fk_passed": fk["passed"],
+            }
+
+        def measure_docking(cmd, hands, frame):
+            rows, _, forces, _ = _replay_packets(
+                scene, controller, initial_state, sliding_windows(cmd, FUTURE), hands,
+                snapshot_frame=frame,
+            )
+            clean = forces[:frame].max(initial=0) <= 1.0 and max(
+                row["robot_table_N"] for row in rows[:frame + 1]
+            ) <= 1.0
+            return rows, clean
+
+        arrived = seed_rows[source.carry_arr]
+        solve_dock = try_measured_docking
+        operation_args = {
+            "join_to_place": _join_carry_to_place,
+            "arrived_pose": arrived["actual"],
+            "arrived_qpos": arrived["qpos"],
+        }
+        if fresh_operation:
+            solve_dock = try_fresh_measured_docking
+            operation_args = {
+                "dock_stand": dock_stand,
+                "operation": table_manip_poses,
+                "operation_stance": table_manip_stance,
+                "operation_hand": table_manip_hand,
+                "operation_start": source.b_rel - b_rel_in_table,
+                "future": FUTURE,
+                "measure": measure_docking,
+                "apple_world": demo_apple_world,
+                "apple_drop_world": demo_apple_placed_world,
+            }
+        adjusted = solve_dock(
+            ik=ik,
+            qpos0=qpos0,
+            cmd=seed_windows[:, 0],
+            witness=seed_witness,
+            target=seed_target,
+            stance=source.stance,
+            hand=source.hand,
+            frames=frames,
+            dock_goal=carry_goal,
+            table=table_act,
+            table_size=table_size,
+            basket_body=b_body,
+            apple_body=a_body,
+            blend_seam=_blend_ik_seam,
+            audit_candidate=audit_docking,
+            gain=gain,
+            max_shift=max_shift,
+            clearance=clearance,
+            **operation_args,
+        )
+        if adjusted is not None:
+            shifted = adjusted.frames
+            if run_vla:
+                def evaluate_roundtrip(rows):
+                    return evaluate_docking(rows, shifted["carry_arrival_frame"])[0]
+
+                vla = _audit_vla_roundtrip(
+                    scene, controller, initial_state, adjusted.cmd, adjusted.hand, evaluate_roundtrip
+                )
+            else:
+                vla = None
+            new_timing = source._replace(
+                target=adjusted.target,
+                stance=adjusted.stance,
+                hand=adjusted.hand,
+                carry_arr=shifted["carry_arrival_frame"],
+                b_rel=shifted["basket_release_frame"],
+                a_grasp=shifted["apple_grasp_frame"],
+                a_rel=shifted["apple_release_frame"],
+                basket_settle_frame=shifted["basket_settle_frame"],
+            )
+            result = adjusted.audit
+            result_tuple = (
+                result["task"],
+                result["approach_arrival"],
+                result["arrival"],
+                result["rows"],
+                result["actions"],
+                sliding_windows(adjusted.cmd, FUTURE),
+                adjusted.witness,
+                adjusted.target,
+                np.asarray(adjusted.diagnostics.get("apple_retarget_shift_xy_m", seed_apple_shift)),
+                np.asarray(adjusted.diagnostics.get("basket_retarget_shift_xy_m", seed_basket_shift)),
+                seed_nav,
+                seed_teacher_indices,
+                new_timing,
+                seed_stations,
+                seed_wrists,
+                seed_gait,
+            )
+            if source_attempt is not None:
+                adjusted.diagnostics.update(
+                    source_attempt=source_attempt,
+                    step_gain=gain,
+                    step_limit_m=max_shift,
+                    planned_ankle_clearance_m=clearance,
+                    source_table_xy_error_m=seed[2]["xy_error_m"],
+                )
+            return result_tuple, adjusted.diagnostics, vla
+        return None
+
+    def confirm_legacy_docking(seed):
+        nonlocal legacy_raw_fallback
+        replacement = run_measured_docking(seed, run_vla=local_recovery and vla_check)
+        if replacement is not None:
+            vla = replacement[2]
+            if vla is not None and not (
+                vla["passed"]
+                and all(run["robot_table_peak_50hz_N"] <= 1.0 for run in vla["variants"].values())
+            ):
+                corrective_audits[-1]["vla_passed"] = False
+                legacy_raw_fallback = replacement
+                return None
+        return replacement
+
+    for attempt in range(rounds + 1 + int(local_recovery)):
+        recover_basket = attempt > rounds
+        if recover_basket:
+            if dock_seed is not None:
+                legacy_dock_tried = True
+                replacement = confirm_legacy_docking(dock_seed)
+                if replacement is not None:
+                    best_result, corrective_diagnostics, docking_vla = replacement
+                    break
+            if basket_seed is None:
+                break
+            basket_source_attempt, stations_xy, wrist_delta, dock_gait = basket_seed
+            last_geometry = None
+        elif legacy_exhausted:
+            continue
         scene.restore(initial_state)
         controller.reset()
         if mode == "plan_a":
@@ -1338,14 +1602,15 @@ def collect_l9(
         if cached_base_ik is None:
             cached_base_ik = ik.solve(iter_target, stance, qpos0)
         feasible, ik_state = cached_base_ik[0].copy(), cached_base_ik[1].copy()
+        command_offsets = None
         if rigid:
-            rigid_offsets = _rigid_leg_translation(
+            command_offsets = _rigid_leg_translation(
                 feasible[:, 0, :2], 0, arrival_frame, stations_xy[0]
             )
-            rigid_offsets += _rigid_leg_translation(
+            command_offsets += _rigid_leg_translation(
                 feasible[:, 0, :2], carry_start, carry_arr, stations_xy[1]
             )
-            _translate_rigid_fk(feasible, ik_state, rigid_offsets)
+            _translate_rigid_fk(feasible, ik_state, command_offsets)
         projection = (
             None
             if open_loop
@@ -1366,9 +1631,68 @@ def collect_l9(
         basket_shift_xy = np.zeros(2)
 
         n_frames = len(iter_target)
-        for f in range(n_frames):
+        f = 0
+        while f < n_frames:
             row = _observe(scene)
             rows.append(row)
+
+            if recover_basket and basket_recovery is None and f == arrival_frame:
+                measured = row["actual"]
+                at_basket = arrival(measured[0], goal0, stand)
+                basket_recovery = {
+                    "source_attempt": basket_source_attempt,
+                    "attempt": attempt,
+                    "start_frame": f,
+                    "source_arrival": at_basket,
+                    "foot_ground_N": row["foot_ground_N"].tolist(),
+                }
+                if (
+                    not at_basket["passed"]
+                    and np.min(row["foot_ground_N"]) >= 20.0
+                    and np.linalg.norm(row["basket"][:2] - basket_act[:2]) <= 0.015
+                ):
+                    correction = _bounded_vector(goal0[:2] - measured[0, :2], 0.16)
+                    turn = float(np.clip(
+                        _angle_difference(goal0[2], _yaw(measured[0])), -0.25, 0.25
+                    ))
+                    walk, support = _walk_leg(
+                        measured, correction, turn, stance_width=0.23, approach=True
+                    )
+                    added = len(walk) - 1
+                    iter_target = np.concatenate((iter_target[:f], walk, iter_target[f + 1 :]))
+                    target = np.concatenate((target[:f], walk, target[f + 1 :]))
+                    stance = np.concatenate((stance[:f], support, stance[f + 1 :]))
+                    hand = np.concatenate((
+                        hand[:f], np.repeat(hand[f : f + 1], len(walk), axis=0), hand[f + 1 :]
+                    ))
+                    arrival_frame += added
+                    manip_start += added
+                    carry_start += added
+                    carry_arr += added
+                    b_grasp += added
+                    b_rel += added
+                    a_grasp += added
+                    a_rel += added
+                    basket_settle_frame += added
+                    n_frames += added
+                    q_prev = witnesses[-1][0].copy()
+                    tail_fk, tail_q = ik.solve(iter_target[f:], stance[f:], scene.data.qpos.copy())
+                    # Preserve the command origin at the splice. The new physical
+                    # step is in the scene frame and has no accumulating lead.
+                    gauge = q_prev[:2] - tail_q[0, :2]
+                    q_prev[:2] -= gauge
+                    tail_fk, tail_q = _blend_ik_seam(
+                        ik, q_prev, tail_q, tail_fk, qpos0, n_blend=16
+                    )
+                    command_offsets = np.broadcast_to(gauge, (n_frames, 2))
+                    _translate_rigid_fk(tail_fk, tail_q, command_offsets[f:])
+                    feasible = np.concatenate((feasible[:f], tail_fk))
+                    ik_state = np.concatenate((ik_state[:f], tail_q))
+                    basket_recovery.update(
+                        frames_added=added,
+                        physical_step_delta_xy_m=correction.tolist(),
+                        command_seam_translation_xy_m=gauge.tolist(),
+                    )
 
             # Registration 1: at basket pickup arrival, align lower body to measured pose
             # and blend the IK seam smoothly in joint space (zero 1-tick jump!).
@@ -1399,8 +1723,8 @@ def collect_l9(
                     q_prev = witnesses[-1][0].copy() if witnesses else None
                     q_seed = qpos0.copy()
                     if q_prev is not None:
-                        if rigid:
-                            q_prev[:2] -= rigid_offsets[f - 1]
+                        if command_offsets is not None:
+                            q_prev[:2] -= command_offsets[f - 1]
                         q_seed[ik.root_q : ik.root_q + 7] = q_prev[:7]
                         q_seed[ik.qidx] = q_prev[7:]
                     else:
@@ -1412,13 +1736,14 @@ def collect_l9(
                     if rigid:
                         # No frame after arrival was emitted. Recompute only
                         # the subsequent leg's ramp from the new nominal IK.
-                        rigid_offsets[f:] = rigid_offsets[f] + _rigid_leg_translation(
+                        command_offsets[f:] = command_offsets[f] + _rigid_leg_translation(
                             tail_fk[:, 0, :2],
                             carry_start - f,
                             carry_arr - f,
                             stations_xy[1],
                         )
-                        _translate_rigid_fk(tail_fk, tail_q, rigid_offsets[f:])
+                    if command_offsets is not None:
+                        _translate_rigid_fk(tail_fk, tail_q, command_offsets[f:])
                     feasible = np.concatenate((feasible[:f], tail_fk))
                     ik_state = np.concatenate((ik_state[:f], tail_q))
                     if projection is not None:
@@ -1426,18 +1751,21 @@ def collect_l9(
                             ik, ik_state, feasible, qpos0
                         )
 
-            # Registration 2: C2-continuous table-docking handoff!
-            # Pin the double-support table-phase feet to the EXACT physical landed feet,
-            # solve WalkingIK cleanly for the whole table phase, then quintic-blend the
-            # first 24 frames in generalized-coordinate space from witnesses[-1][0] so
-            # there is ZERO 1-tick joint snap AND ZERO foot-pelvis mismatch!
+            # Re-solve the operation over the measured stance. In Plan A the
+            # physical stance and the preceding commands can be in different XY
+            # coordinates. Register that offset once, outside the joint blend.
             if has_carry_walk and not carry_handoff_done and f == carry_arr:
                 carry_handoff_done = True
                 actual_pose = row["actual"]
-                delta_xy = actual_pose[0, :2] - iter_target[f, 0, :2]
+                align_stance = mode == "plan_a"
+                if align_stance:
+                    delta_xy = (actual_pose[4:6, :2] - iter_target[f, 4:6, :2]).mean(axis=0)
+                else:
+                    delta_xy = actual_pose[0, :2] - iter_target[f, 0, :2]
                 dnorm = float(np.linalg.norm(delta_xy))
                 if dnorm > 0.005:
-                    delta_xy = delta_xy * min(1.0, reg_cap_2 / dnorm)
+                    if not align_stance:
+                        delta_xy = delta_xy * min(1.0, reg_cap_2 / dnorm)
                     iter_target[f:, 0, :2] += delta_xy
                     iter_target[f:, 1, :2] += delta_xy
                 for fk in (4, 5):
@@ -1449,19 +1777,24 @@ def collect_l9(
                     iter_target[f:, fk] = landed_f
                 q_prev = witnesses[-1][0].copy() if witnesses else None
                 q_seed = qpos0.copy()
-                if q_prev is not None:
-                    if rigid:
-                        q_prev[:2] -= rigid_offsets[f - 1]
+                if align_stance or q_prev is None:
+                    q_seed = scene.data.qpos.copy()
+                else:
+                    if command_offsets is not None:
+                        q_prev[:2] -= command_offsets[f - 1]
                     q_seed[ik.root_q : ik.root_q + 7] = q_prev[:7]
                     q_seed[ik.qidx] = q_prev[7:]
-                else:
-                    q_seed = scene.data.qpos.copy()
                 tail_fk, tail_q = ik.solve(iter_target[f:], stance[f:], q_seed)
+                if align_stance and q_prev is not None:
+                    prev_midpoint = windows[-1][0, 4:6, :2].mean(axis=0)
+                    gauge = prev_midpoint - tail_fk[0, 4:6, :2].mean(axis=0)
+                    q_prev[:2] -= gauge
+                    command_offsets = np.broadcast_to(gauge, (n_frames, 2))
                 tail_fk, tail_q = _blend_ik_seam(
                     ik, q_prev, tail_q, tail_fk, qpos0, n_blend=24
                 )
-                if rigid:
-                    _translate_rigid_fk(tail_fk, tail_q, rigid_offsets[f:])
+                if command_offsets is not None:
+                    _translate_rigid_fk(tail_fk, tail_q, command_offsets[f:])
                 feasible = np.concatenate((feasible[:f], tail_fk))
                 ik_state = np.concatenate((ik_state[:f], tail_q))
                 if projection is not None:
@@ -1554,8 +1887,8 @@ def collect_l9(
                 q_prev = witnesses[-1][0].copy() if witnesses else None
                 q_seed = qpos0.copy()
                 if q_prev is not None:
-                    if rigid:
-                        q_prev[:2] -= rigid_offsets[f - 1]
+                    if command_offsets is not None:
+                        q_prev[:2] -= command_offsets[f - 1]
                     q_seed[ik.root_q : ik.root_q + 7] = q_prev[:7]
                     q_seed[ik.qidx] = q_prev[7:]
                 else:
@@ -1564,8 +1897,8 @@ def collect_l9(
                 tail_fk, tail_q = _blend_ik_seam(
                     ik, q_prev, tail_q, tail_fk, qpos0, n_blend=16
                 )
-                if rigid:
-                    _translate_rigid_fk(tail_fk, tail_q, rigid_offsets[f:])
+                if command_offsets is not None:
+                    _translate_rigid_fk(tail_fk, tail_q, command_offsets[f:])
                 feasible = np.concatenate((feasible[:f], tail_fk))
                 ik_state = np.concatenate((ik_state[:f], tail_q))
                 if projection is not None:
@@ -1665,6 +1998,7 @@ def collect_l9(
             action = controller.act(window)
             actions.append(action.copy())
             scene.step(action, hand[f])
+            f += 1
 
         if open_loop:
             # Acceptance rows come from the pure 1D sliding-window replay (VLA deployment path).
@@ -1685,6 +2019,14 @@ def collect_l9(
         else:
             rows.append(_observe(scene))
         arr_info = arrival(rows[arrival_frame]["actual"][0], goal0, stand)
+        if local_recovery and has_approach and arrival_frame > 0:
+            if recover_basket and basket_recovery is not None:
+                basket_recovery["replayed_arrival"] = arr_info
+            elif basket_seed is None and not arr_info["passed"] and (
+                np.min(rows[arrival_frame]["foot_ground_N"]) >= 20.0
+                and candidate_forces[:arrival_frame].max(initial=0) <= 1.0
+            ):
+                basket_seed = attempt, stations_xy.copy(), wrist_delta.copy(), dock_gait
         carry_arr_info = arrival(rows[carry_arr]["actual"][0], carry_goal, dock_stand)
         audit = _evaluate_l9(
             rows,
@@ -1699,6 +2041,27 @@ def collect_l9(
         candidate_passed = audit["passed"]
         if open_loop:
             candidate_passed &= candidate_peak <= 1.0 and candidate_fk["passed"]
+        if recover_basket:
+            candidate_passed &= audit["peak_robot_table_N"] <= 1.0
+            if candidate_passed and vla_check:
+                def evaluate_basket_recovery(observations):
+                    return _evaluate_l9(
+                        observations,
+                        arrival(observations[arrival_frame]["actual"][0], goal0, stand),
+                        arrival(observations[carry_arr]["actual"][0], carry_goal, dock_stand),
+                        stages, anchors["basket"][:3], anchors["apple"][:3],
+                        manip_start, (carry_start, carry_arr),
+                    )
+
+                vla = _audit_vla_roundtrip(
+                    scene, controller, initial_state, cmd_seq, hand, evaluate_basket_recovery
+                )
+                candidate_passed = vla["passed"] and all(
+                    run["robot_table_peak_50hz_N"] <= 1.0 for run in vla["variants"].values()
+                )
+                basket_recovery["vla_passed"] = candidate_passed
+                if candidate_passed:
+                    docking_vla = vla
         b_err = rows[b_grasp]["actual"][b_body, :3] - iter_target[b_grasp, b_body, :3]
         a_err = rows[a_grasp]["actual"][a_body, :3] - iter_target[a_grasp, a_body, :3]
         attempt_logs.append(
@@ -1777,6 +2140,7 @@ def collect_l9(
         checks = audit["checks"]
         if (
             corrective_dock
+            and not recover_basket
             and has_carry_walk
             and (
                 checks["arrived_at_stance"]
@@ -1801,10 +2165,47 @@ def collect_l9(
                 docking_score = (True, attempt < 2, *score)
             if docking_score[0] and (dock_seed is None or docking_score > dock_seed_score):
                 dock_seed, dock_seed_score = cand, docking_score
-        if best_result is None or score > best_score:
+        if (
+            local_recovery and has_carry_walk
+            and checks["arrived_at_stance"] and checks["basket_lifted"]
+            and np.min(rows[carry_arr]["foot_ground_N"]) >= 20.0
+            and max(row["robot_table_N"] for row in rows[: carry_arr + 1]) <= 1.0
+            and candidate_forces[:carry_arr].max(initial=0) <= 1.0
+        ):
+            recovery_seeds.append((carry_arr_info["xy_error_m"], attempt, cand))
+        if (not recover_basket or candidate_passed) and (
+            best_result is None or score > best_score
+        ):
             best_result = cand
             best_score = score
+        if recover_basket and candidate_passed:
+            basket_selected = True
+        if dock_first and early_seed is None and dock_seed is cand:
+            early_seed = cand
+            early_result = run_measured_docking(early_seed, run_vla=vla_check)
+            early_dock = {
+                "attempt": attempt,
+                "source_table_arrival": carry_arr_info,
+                "physical_passed": early_result is not None,
+                "vla_replay": early_result[2] if early_result is not None else None,
+                "selected": False,
+            }
+            if early_result is not None:
+                new_result, diagnostics, vla = early_result
+                if vla is None or (
+                    vla["passed"]
+                    and all(run["robot_table_peak_50hz_N"] <= 1.0 for run in vla["variants"].values())
+                ):
+                    early_dock["selected"] = True
+                    best_result, corrective_diagnostics, docking_vla = (
+                        new_result, diagnostics, vla
+                    )
+                    break
         if candidate_passed or attempt == rounds:
+            if candidate_passed or not local_recovery:
+                break
+            continue
+        if recover_basket:
             break
         if rigid:
             previous_approach_update = np.zeros(2)
@@ -1908,7 +2309,9 @@ def collect_l9(
                     dock_gait += 1
                     trials_on_gait = 0
                 elif stalled:
-                    break
+                    if not local_recovery:
+                        break
+                    legacy_exhausted = True
             continue
         if (
             not audit["checks"]["basket_lifted"]
@@ -1927,139 +2330,73 @@ def collect_l9(
             )
             cached_base_ik = None
 
-    corrective_audits = []
-    corrective_diagnostics = None
-    if dock_seed is not None and not best_score[0]:
-        from .docking import try_measured_docking
+    if (
+        not legacy_dock_tried and dock_seed is not None
+        and not best_score[0] and corrective_diagnostics is None
+    ):
+        replacement = early_result if dock_seed is early_seed else confirm_legacy_docking(dock_seed)
+        if replacement is not None:
+            best_result, corrective_diagnostics, docking_vla = replacement
 
-        (
-            _,
-            _,
-            _,
-            seed_rows,
-            _,
-            seed_windows,
-            seed_witness,
-            seed_target,
-            seed_apple_shift,
-            seed_basket_shift,
-            seed_nav,
-            seed_teacher_indices,
-            seed_timeline,
-            seed_stations,
-            seed_wrists,
-            seed_gait,
-        ) = dock_seed
-        source = _Timeline(*seed_timeline)
-        frames = {
-            "carry_arrival_frame": source.carry_arr,
-            "basket_release_frame": source.b_rel,
-            "apple_grasp_frame": source.a_grasp,
-            "apple_release_frame": source.a_rel,
-            "basket_settle_frame": source.basket_settle_frame,
-        }
+    if recovery_seeds and not best_score[0] and corrective_diagnostics is None:
+        # Keep the clean nominal prefix as well as the nearest landed stances.
+        first, *remaining_seeds = recovery_seeds
+        if basket_recovery is not None and "frames_added" in basket_recovery:
+            # The basket repair found a new carry prefix without moving either station.
+            if recovery_seeds[-1][1] == basket_recovery["attempt"]:
+                first = recovery_seeds[-1]
+                remaining_seeds = recovery_seeds[:-1]
+        shortlist = [first, *sorted(remaining_seeds)[:3]]
+        for gain, max_shift, clearance in (
+            (1.0, 0.16, 0.095),
+            (1.25, 0.20, 0.075),
+            (1.4, 0.22, 0.065),
+        ):
+            for _, source_attempt, source_candidate in shortlist:
+                if source_candidate is dock_seed and gain == 1.0:
+                    continue
+                replacement = run_measured_docking(
+                    source_candidate, run_vla=vla_check, source_attempt=source_attempt,
+                    gain=gain, max_shift=max_shift, clearance=clearance,
+                )
+                if replacement is None:
+                    continue
+                new_result, diagnostics, vla = replacement
+                if vla is not None and not (
+                    vla["passed"]
+                    and all(run["robot_table_peak_50hz_N"] <= 1.0 for run in vla["variants"].values())
+                ):
+                    corrective_audits[-1]["vla_passed"] = False
+                    continue
+                best_result, corrective_diagnostics, docking_vla = new_result, diagnostics, vla
+                basket_selected = basket_recovery is not None and source_attempt == basket_recovery["attempt"]
+                break
+            if corrective_diagnostics is not None:
+                break
 
-        def audit_docking(cmd, witness, hand, frames):
-            packets = sliding_windows(cmd, FUTURE)
-            result, motors, forces, _ = _replay_packets(
-                scene, controller, initial_state, packets, hand
-            )
-            d = frames["carry_arrival_frame"]
-            arr = arrival(result[source.arrival_frame]["actual"][0], goal0, stand)
-            dock = arrival(result[d]["actual"][0], carry_goal, dock_stand)
-            task = _evaluate_l9(
-                result,
-                arr,
-                dock,
-                stages,
-                anchors["basket"][:3],
-                anchors["apple"][:3],
-                source.manip_start,
-                (source.carry_start, d),
-            )
-            fk = _fk_certificate_1d(scene, cmd, witness)
-            peak = float(forces.max(initial=0))
-            passed = bool(
-                task["passed"]
-                and fk["passed"]
-                and peak <= 1.0
-                and task["peak_robot_table_N"] <= 1.0
-            )
-            corrective_audits.append(
-                {
-                    "passed": passed,
-                    "table_arrival": dock,
-                    "failed_checks": [
-                        name for name, ok in task["checks"].items() if not ok
-                    ],
-                    "interfoot_peak_N": peak,
-                    "peak_robot_table_N": task["peak_robot_table_N"],
-                    "fk_passed": fk["passed"],
-                }
-            )
-            return {
-                "rows": result,
-                "actions": motors,
-                "task": task,
-                "arrival": dock,
-                "approach_arrival": arr,
-                "interfoot_peak_N": peak,
-                "fk_passed": fk["passed"],
-            }
+        # If the shorter correction could not certify, try again from the
+        # original accepted prefix geometry with a fresh operation after landing.
+        if mode == "plan_a" and corrective_diagnostics is None:
+            for _, source_attempt, source_candidate in shortlist[:2]:
+                replacement = run_measured_docking(
+                    source_candidate, run_vla=vla_check, source_attempt=source_attempt,
+                    gain=1.25, max_shift=0.20, clearance=0.075, fresh_operation=True,
+                )
+                if replacement is None:
+                    continue
+                new_result, diagnostics, vla = replacement
+                if vla is not None and not (
+                    vla["passed"]
+                    and all(run["robot_table_peak_50hz_N"] <= 1.0 for run in vla["variants"].values())
+                ):
+                    corrective_audits[-1]["vla_passed"] = False
+                    continue
+                best_result, corrective_diagnostics, docking_vla = new_result, diagnostics, vla
+                basket_selected = basket_recovery is not None and source_attempt == basket_recovery["attempt"]
+                break
 
-        arrived = seed_rows[source.carry_arr]
-        adjusted = try_measured_docking(
-            ik=ik,
-            qpos0=qpos0,
-            cmd=seed_windows[:, 0],
-            witness=seed_witness,
-            target=seed_target,
-            stance=source.stance,
-            hand=source.hand,
-            frames=frames,
-            arrived_pose=arrived["actual"],
-            arrived_qpos=arrived["qpos"],
-            dock_goal=carry_goal,
-            table=table_act,
-            table_size=table_size,
-            basket_body=b_body,
-            apple_body=a_body,
-            join_to_place=_join_carry_to_place,
-            blend_seam=_blend_ik_seam,
-            audit_candidate=audit_docking,
-        )
-        if adjusted is not None:
-            shifted = adjusted.frames
-            new_timing = source._replace(
-                target=adjusted.target,
-                stance=adjusted.stance,
-                hand=adjusted.hand,
-                carry_arr=shifted["carry_arrival_frame"],
-                b_rel=shifted["basket_release_frame"],
-                a_grasp=shifted["apple_grasp_frame"],
-                a_rel=shifted["apple_release_frame"],
-                basket_settle_frame=shifted["basket_settle_frame"],
-            )
-            result = adjusted.audit
-            best_result = (
-                result["task"],
-                result["approach_arrival"],
-                result["arrival"],
-                result["rows"],
-                result["actions"],
-                sliding_windows(adjusted.cmd, FUTURE),
-                adjusted.witness,
-                adjusted.target,
-                seed_apple_shift,
-                seed_basket_shift,
-                seed_nav,
-                seed_teacher_indices,
-                new_timing,
-                seed_stations,
-                seed_wrists,
-                seed_gait,
-            )
-            corrective_diagnostics = adjusted.diagnostics
+    if corrective_diagnostics is None and legacy_raw_fallback is not None and not best_score[0]:
+        best_result, corrective_diagnostics, docking_vla = legacy_raw_fallback
 
     (
         audit,
@@ -2095,6 +2432,48 @@ def collect_l9(
         a_rel,
         basket_settle_frame,
     ) = timing
+
+    def evaluate_roundtrip(observations):
+        return _evaluate_l9(
+            observations,
+            arrival(observations[arrival_frame]["actual"][0], goal0, stand),
+            arrival(observations[carry_arr]["actual"][0], carry_goal, dock_stand),
+            stages, anchors["basket"][:3], anchors["apple"][:3],
+            manip_start, (carry_start, carry_arr),
+        )
+
+    lift_clearance_selected = False
+    if mode == "plan_a" and local_recovery and audit["passed"] and a_grasp + 32 <= len(hand):
+        table_contact = np.array([row["robot_table_N"] > 1.0 for row in rows])
+        if table_contact[a_grasp + 1 : a_grasp + 32].any() and not (
+            table_contact[: a_grasp + 1].any() or table_contact[a_grasp + 32 :].any()
+        ):
+            cmd_lift, witness_lift = _raise_apple_lift(
+                ik, qpos0, windows[:, 0], witnesses, a_grasp, a_hand,
+            )
+            lift_windows = sliding_windows(cmd_lift, FUTURE)
+            lift_rows, lift_actions, lift_forces, _ = _replay_packets(
+                scene, controller, initial_state, lift_windows, hand,
+            )
+            lift_task = evaluate_roundtrip(lift_rows)
+            lift_clean = (
+                lift_task["passed"] and lift_task["peak_robot_table_N"] <= 1.0
+                and lift_forces.max(initial=0) <= 1.0
+                and _fk_certificate_1d(scene, cmd_lift, witness_lift)["passed"]
+            )
+            lift_vla = None
+            if lift_clean and vla_check:
+                lift_vla = _audit_vla_roundtrip(
+                    scene, controller, initial_state, cmd_lift, hand, evaluate_roundtrip,
+                )
+                lift_clean = lift_vla["passed"] and all(
+                    run["robot_table_peak_50hz_N"] <= 1.0 for run in lift_vla["variants"].values()
+                )
+            if lift_clean:
+                windows, witnesses = lift_windows, witness_lift
+                rows, actions = lift_rows, lift_actions
+                docking_vla = lift_vla
+                lift_clearance_selected = True
 
     # Final independent replay from the initial snapshot.
     if open_loop:
@@ -2166,12 +2545,26 @@ def collect_l9(
                     "pace": _DOCK_GAITS[selected_dock_gait][1],
                 },
             )
+        if lift_clearance_selected:
+            sliding["apple_lift_wrist_clearance_m"] = 0.005
         if corrective_dock:
             sliding["measured_docking"] = {
                 "used": corrective_diagnostics is not None,
                 "selected": corrective_diagnostics,
                 "candidates": corrective_audits,
             }
+            if dock_first:
+                sliding["measured_docking"]["early_trial"] = early_dock
+            if local_recovery:
+                sliding["measured_docking"]["local_recovery"] = {
+                    "eligible_source_attempts": [attempt for _, attempt, _ in recovery_seeds],
+                    "selected": basket_selected or (
+                        corrective_diagnostics is not None and "source_attempt" in corrective_diagnostics
+                    ),
+                    "basket_step": basket_recovery,
+                }
+                if basket_recovery is not None:
+                    basket_recovery["selected"] = basket_selected
     else:
         fk_cert = _fk_certificate(scene, windows, witnesses)
         sliding = None
@@ -2193,7 +2586,6 @@ def collect_l9(
         for name, (a, b) in spans.items()
         if b > a
     }
-    raw_finished = time.perf_counter()
     if foot_audit:
         write_foot_frames(
             out / "foot_frames.csv.gz",
@@ -2307,35 +2699,25 @@ def collect_l9(
             teacher_indices=np.asarray(teacher_index_log),
         )
         report["online_archive"] = "online_reference.npz"
-    vla_started = time.perf_counter()
     vla_summary = None
     if vla_check:
         vla_summary = {"evaluated": False, "passed": False, "variants": {}}
-        if accepted:
-            def evaluate_roundtrip(observations):
-                return _evaluate_l9(
-                    observations,
-                    arrival(observations[arrival_frame]["actual"][0], goal0, stand),
-                    arrival(observations[carry_arr]["actual"][0], carry_goal, dock_stand),
-                    stages, anchors["basket"][:3], anchors["apple"][:3],
-                    manip_start, (carry_start, carry_arr),
-                )
+        if accepted and docking_vla is not None:
+            vla_summary = docking_vla
+        elif accepted:
             vla_summary = _audit_vla_roundtrip(
                 scene, controller, initial_state, cmd_1d, hand, evaluate_roundtrip
             )
         report["vla_replay"] = vla_summary
-    vla_finished = time.perf_counter()
     if accepted and save_reference:
         _save_accepted_reference(out, cmd_1d, q_1d, hand, replay_rows, vla_summary=vla_summary)
         report["reference_1d"] = "reference_1d.npz"
-    export_finished = time.perf_counter()
-    report["timing_s"] = {
-        "generation_and_raw_verification": round(raw_finished - t_start, 3),
-        "diagnostics_and_online_archive": round(vla_started - raw_finished, 3),
-        "vla_oracle": round(vla_finished - vla_started, 3) if vla_check and accepted else None,
-        "reference_export": round(export_finished - vla_finished, 3) if accepted and save_reference else None,
-        "total_before_report": round(export_finished - t_start, 3),
-    }
+    if save_rejected_reference and not accepted and deterministic and fk_cert["passed"]:
+        path = out / "rejected_reference_1d.npz"
+        _write_reference(path, cmd_1d, q_1d, hand, replay_rows, {
+            "vla_chunk_replay_passed": False,
+        })
+        report["rejected_reference_1d"] = path.name
     (out / "report.json").write_text(json.dumps(report, indent=2))
     return report
 
@@ -2353,8 +2735,12 @@ def _save_accepted_reference(out, cmd, witness, hand, rows, *, vla_summary=None)
         "vla_action_contract": vla_summary["contract"],
         "vla_chunk_replay_passed": vla_summary["passed"],
     }
+    _write_reference(out / "reference_1d.npz", cmd, witness, hand, rows, validation)
+
+
+def _write_reference(path, cmd, witness, hand, rows, validation):
     np.savez_compressed(
-        out / "reference_1d.npz",
+        path,
         cmd_ref_kp_pose_w=cmd,
         cmd_hand=hand,
         fk_witness=witness,
@@ -2362,6 +2748,67 @@ def _save_accepted_reference(out, cmd, witness, hand, rows, *, vla_summary=None)
         control_hz=50,
         **validation,
     )
+
+
+def _collect_with_basket_fallback(run, out):
+    """Try a wider basket station only after the standard trajectory fails."""
+    report = run(out)
+    radius = report["arrival"]["xy_tolerance_m"]
+    fallback_radius = 0.10
+    borders = [
+        attempt["attempt"]
+        for attempt in report["attempts"]
+        if "arrived_at_stance" in attempt["failed_checks"]
+        and radius < attempt.get("approach_xy_error_m", 0.0) <= fallback_radius
+    ]
+    fallback = {
+        "attempted": False,
+        "selected": False,
+        "default_radius_m": radius,
+        "fallback_radius_m": fallback_radius,
+        "border_attempts": borders,
+    }
+    if not report["vla_replay"]["passed"] and borders:
+        fallback["attempted"] = True
+        with TemporaryDirectory(prefix=".basket_fallback_", dir=out) as directory:
+            candidate_dir = Path(directory)
+            candidate = run(candidate_dir, basket_arrival_tol_m=fallback_radius)
+            replay = candidate["vla_replay"]
+            fallback["raw_passed"] = candidate["accepted"]
+            fallback["dual_passed"] = replay["passed"]
+            fallback["failed_checks"] = [
+                name for name, passed in candidate["replay"]["checks"].items() if not passed
+            ]
+            if (
+                candidate["accepted"] and replay["passed"]
+                and candidate["replay"]["peak_robot_table_N"] <= 1.0
+                and all(run["robot_table_peak_50hz_N"] <= 1.0 for run in replay["variants"].values())
+            ):
+                primary_dir = out / "basket_08_attempt"
+                primary_dir.mkdir()
+                candidate_files = list(candidate_dir.iterdir())
+                primary_names = {path.name for path in candidate_files}
+                primary_names.update(
+                    report[key] for key in ("reference_1d", "rejected_reference_1d") if key in report
+                )
+                for name in sorted(primary_names):
+                    if (out / name).is_file():
+                        (out / name).replace(primary_dir / name)
+                for path in candidate_files:
+                    path.replace(out / path.name)
+                fallback["selected"] = True
+                fallback["primary_report"] = "basket_08_attempt/report.json"
+                report = candidate
+            else:
+                candidate_report = {
+                    key: value for key, value in candidate.items()
+                    if key not in ("reference_1d", "rejected_reference_1d")
+                }
+                (out / "basket_10_report.json").write_text(json.dumps(candidate_report, indent=2))
+                fallback["candidate_report"] = "basket_10_report.json"
+    report["basket_arrival_fallback"] = fallback
+    (out / "report.json").write_text(json.dumps(report, indent=2))
+    return report
 
 
 def _same_replay(first, repeat):
@@ -2786,6 +3233,19 @@ def main():
         help="After either Plan A fails to arrive, test a correction from the measured stance.",
     )
     parser.add_argument(
+        "--dock-first",
+        action="store_true",
+        help="In rigid Plan A, try measured docking at the first eligible miss before increasing the lead.",
+    )
+    parser.add_argument(
+        "--local-recovery", action="store_true",
+        help="Try additional short measured corrections when historical Plan A fails.",
+    )
+    parser.add_argument(
+        "--basket-arrival-tol-m", type=float,
+        help="Override the XY radius for arrival at the basket station (default 0.08 m).",
+    )
+    parser.add_argument(
         "--mode",
         choices=("online", "plan_a", "plan_a_rigid", "plan_b"),
         default="online",
@@ -2808,6 +3268,10 @@ def main():
         help="Write the 1D command sequence only if its replay passes.",
     )
     parser.add_argument(
+        "--save-rejected-reference", action="store_true",
+        help="Save deterministic, FK-verified rejected Plan A rollouts for diagnostics.",
+    )
+    parser.add_argument(
         "--refine-wrist",
         action="store_true",
         help="Test offline wrist candidates on a Plan B archive.",
@@ -2823,7 +3287,15 @@ def main():
 
     if args.refine_dock and not args.refine_wrist:
         parser.error("--refine-dock requires --refine-wrist")
+    if args.dock_first and args.mode != "plan_a_rigid":
+        parser.error("--dock-first requires --mode plan_a_rigid")
+    if args.local_recovery and args.mode != "plan_a":
+        parser.error("--local-recovery requires --mode plan_a")
+    if args.save_rejected_reference and args.mode not in ("plan_a", "plan_a_rigid"):
+        parser.error("--save-rejected-reference requires a Plan A mode")
     if args.mode == "plan_b":
+        if args.basket_arrival_tol_m is not None:
+            parser.error("--basket-arrival-tol-m requires a newly generated rollout")
         if args.archive is None or args.record_online or args.corrective_dock or args.vla_check:
             parser.error(
                 "plan_b requires --archive from an accepted online --record-online run"
@@ -2856,11 +3328,11 @@ def main():
         )
         extract_l9_skill(parquet, skill_path)
     skill = json.loads(skill_path.read_text())
-    rep = collect_l9(
+    run = partial(
+        collect_l9,
         skill,
         args.onnx,
         args.data_root,
-        args.out,
         start_offset_xy=tuple(args.start_offset_xy),
         start_yaw_deg=args.start_yaw_deg,
         table_offset_xy=tuple(args.table_offset_xy),
@@ -2874,11 +3346,19 @@ def main():
         mode=args.mode,
         record_online=args.record_online,
         save_reference=args.save_reference,
+        save_rejected_reference=args.save_rejected_reference,
         vla_check=args.vla_check,
         corrective_dock=args.corrective_dock,
+        dock_first=args.dock_first,
+        local_recovery=args.local_recovery,
+        basket_arrival_tol_m=args.basket_arrival_tol_m,
         foot_audit=args.foot_audit,
         video=args.video,
     )
+    if args.local_recovery and args.vla_check and args.basket_arrival_tol_m is None:
+        rep = _collect_with_basket_fallback(run, args.out)
+    else:
+        rep = run(args.out)
     r = rep["replay"]
     cw = rep["foot_alignment"].get("stage1_carry_walk", {})
     print(

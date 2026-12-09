@@ -54,7 +54,7 @@ def compare_online(report, output, old_case):
     differences = [
         key
         for key, value in old.items()
-        if key not in ("elapsed_s", "timing_s", "accepted") and report.get(key) != value
+        if key not in ("elapsed_s", "accepted") and report.get(key) != value
     ]
     source_passed = (
         report["replay"]["passed"]
@@ -178,10 +178,18 @@ def run_case(case, mode, args, env):
                 options.append("--record-online")
             if mode in PLAN_A_MODES and args.legacy_source is None:
                 options.append("--save-reference")
+                if args.save_rejected_reference:
+                    options.append("--save-rejected-reference")
                 if args.vla_check:
                     options.append("--vla-check")
                 if args.corrective_dock:
                     options.append("--corrective-dock")
+                if args.dock_first and mode == "plan_a_rigid":
+                    options.append("--dock-first")
+                if args.local_recovery and mode == "plan_a":
+                    options.append("--local-recovery")
+                if args.basket_arrival_tol_m is not None:
+                    options.extend(("--basket-arrival-tol-m", str(args.basket_arrival_tol_m)))
             if args.foot_audit or (
                 args.online_baseline is not None and mode == "online"
             ):
@@ -283,6 +291,23 @@ def main():
         action="store_true",
         help="Try offline measured-stance correction in Plan A.",
     )
+    parser.add_argument(
+        "--dock-first",
+        action="store_true",
+        help="Try measured docking before rigid Plan A lead retries.",
+    )
+    parser.add_argument(
+        "--local-recovery", action="store_true",
+        help="Try additional short measured corrections in historical Plan A.",
+    )
+    parser.add_argument(
+        "--basket-arrival-tol-m", type=float,
+        help="Override the Plan A basket station XY radius in meters (default 0.08).",
+    )
+    parser.add_argument(
+        "--save-rejected-reference", action="store_true",
+        help="Save rejected Plan A references for diagnostic replay.",
+    )
     parser.add_argument("--foot-audit", action="store_true")
     parser.add_argument(
         "--vla-check",
@@ -312,6 +337,18 @@ def main():
     args = parser.parse_args()
     if args.refine_dock and not args.refine_wrist:
         parser.error("--refine-dock requires --refine-wrist")
+    if args.dock_first and "plan_a_rigid" not in args.modes:
+        parser.error("--dock-first requires plan_a_rigid in --modes")
+    if args.local_recovery and "plan_a" not in args.modes:
+        parser.error("--local-recovery requires plan_a in --modes")
+    if args.basket_arrival_tol_m is not None and (
+        args.legacy_source or not any(mode in PLAN_A_MODES for mode in args.modes)
+    ):
+        parser.error("--basket-arrival-tol-m requires a current Plan A mode")
+    if args.save_rejected_reference and (
+        args.legacy_source or not any(mode in PLAN_A_MODES for mode in args.modes)
+    ):
+        parser.error("--save-rejected-reference requires a current Plan A mode")
     if args.legacy_source:
         args.legacy_source = args.legacy_source.resolve()
         if not (
@@ -319,7 +356,7 @@ def main():
         ).is_file():
             parser.error("--legacy-source must point to the archived src directory.")
         if set(args.modes) - {"online", "plan_a"} or (
-            args.vla_check or args.corrective_dock or args.record_online
+            args.vla_check or args.corrective_dock or args.record_online or args.local_recovery
         ):
             parser.error(
                 "The archived collector supports only the original online and Plan A replays."
