@@ -9,6 +9,29 @@ from scipy.spatial.transform import Rotation
 
 @unittest.skipUnless(find_spec("osqp"), "requires the humano-a3 extra")
 class OfflineReplanTest(unittest.TestCase):
+    def test_swing_starts_from_held_pose_and_keeps_planned_landing(self):
+        from partymimic.evokeypoint.ik import _anchor_swing, rotation
+        from partymimic.evokeypoint.skill import _quintic
+
+        u = np.linspace(0, 1, 20)
+        nominal = np.c_[
+            -1.06 + 0.30 * _quintic(u),
+            np.full_like(u, 0.10),
+            0.034 + 0.10 * np.sin(np.pi * u) ** 2,
+            Rotation.from_euler("z", (0.10 + 0.13 * u)[:, None]).as_quat(scalar_first=True),
+        ]
+        original = nominal.copy()
+        held = np.r_[[-0.926, 0.1, 0.035], Rotation.from_euler("z", -0.08).as_quat(scalar_first=True)]
+        anchored = _anchor_swing(nominal, held)
+
+        np.testing.assert_allclose(anchored[0, :3], held[:3])
+        np.testing.assert_allclose(anchored[-1, :3], nominal[-1, :3])
+        self.assertLess((rotation(anchored[0, 3:]) * rotation(held[3:]).inv()).magnitude(), 1e-12)
+        self.assertLess((rotation(anchored[-1, 3:]) * rotation(nominal[-1, 3:]).inv()).magnitude(), 1e-12)
+        self.assertTrue((np.diff(anchored[:, 0]) > 0).all())
+        self.assertGreater(anchored[:, 2].max(), 0.13)
+        np.testing.assert_array_equal(nominal, original)
+
     def test_world_station_correction_is_local_to_yawed_anchor(self):
         from partymimic.evokeypoint.l9.collector import _adjusted_station, _station_goal
 

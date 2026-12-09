@@ -241,8 +241,8 @@ class WalkingIK(WholeBodyIK):
     planned base motion then follows the inverted-pendulum preview instead.
     """
 
-    def __init__(self, model, *, low_reach=False):
-        super().__init__(model)
+    def __init__(self, model, *, low_reach=False, anchor_liftoff=False):
+        super().__init__(model, anchor_liftoff=anchor_liftoff)
         self.knee_bin_pairs = []
         if low_reach:
             bin_hulls = [

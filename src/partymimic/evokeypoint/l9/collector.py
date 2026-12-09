@@ -1276,7 +1276,7 @@ def collect_l9(
         stages["apple_demo_placed_xyz"], demo_anchors["table"], table_act
     )
 
-    ik = WalkingIK(scene.model, low_reach=False)
+    ik = WalkingIK(scene.model, anchor_liftoff=mode == "plan_a")
     qpos0 = scene.data.qpos.copy()
 
     best_result = None
@@ -1694,14 +1694,27 @@ def collect_l9(
                         command_seam_translation_xy_m=gauge.tolist(),
                     )
 
-            # Registration 1: at basket pickup arrival, align lower body to measured pose
-            # and blend the IK seam smoothly in joint space (zero 1-tick jump!).
+            # Place the supported pickup in scene coordinates. A fixed command
+            # origin preserves the preceding foot position across the seam.
             if has_approach and not handoff0_done and f == arrival_frame:
                 handoff0_done = True
-                delta_xy = row["actual"][0, :2] - iter_target[f, 0, :2]
+                actual_pose = row["actual"]
+                anchor_pickup = mode == "plan_a"
+                if anchor_pickup:
+                    landed_feet = actual_pose[4:6].copy()
+                    delta_xy = (landed_feet[:, :2] - iter_target[f, 4:6, :2]).mean(axis=0)
+                    landed_feet[:, 2] = 0.034
+                    landed_feet[:, 3:7] = Rotation.from_euler(
+                        "z", np.array([_yaw(foot) for foot in landed_feet])[:, None]
+                    ).as_quat(scalar_first=True)
+                    planted_end = carry_start + 1 if has_carry_walk else n_frames
+                    iter_target[f:planted_end, 4:6] = landed_feet
+                else:
+                    delta_xy = actual_pose[0, :2] - iter_target[f, 0, :2]
                 dnorm = float(np.linalg.norm(delta_xy))
-                if dnorm > 0.005:
-                    delta_xy = delta_xy * min(1.0, reg_cap_1 / dnorm)
+                if anchor_pickup or dnorm > 0.005:
+                    if not anchor_pickup:
+                        delta_xy = delta_xy * min(1.0, reg_cap_1 / dnorm)
                     t_rem = np.arange(f, n_frames)
                     weight = np.ones(len(t_rem), dtype=float)
                     if has_carry_walk:
@@ -1718,18 +1731,23 @@ def collect_l9(
                         u_d = np.clip((t_rem - f) / 60.0, 0.0, 1.0)
                         weight = 1.0 - _quintic(u_d)
                     shift = weight[:, None] * delta_xy
-                    for k in (0, 1, 4, 5):
+                    for k in ((0, 1) if anchor_pickup else (0, 1, 4, 5)):
                         iter_target[f:, k, :2] += shift
                     q_prev = witnesses[-1][0].copy() if witnesses else None
-                    q_seed = qpos0.copy()
-                    if q_prev is not None:
+                    if anchor_pickup or q_prev is None:
+                        q_seed = scene.data.qpos.copy()
+                    else:
+                        q_seed = qpos0.copy()
                         if command_offsets is not None:
                             q_prev[:2] -= command_offsets[f - 1]
                         q_seed[ik.root_q : ik.root_q + 7] = q_prev[:7]
                         q_seed[ik.qidx] = q_prev[7:]
-                    else:
-                        q_seed = scene.data.qpos.copy()
                     tail_fk, tail_q = ik.solve(iter_target[f:], stance[f:], q_seed)
+                    if anchor_pickup and q_prev is not None:
+                        prev_midpoint = windows[-1][0, 4:6, :2].mean(axis=0)
+                        gauge = prev_midpoint - tail_fk[0, 4:6, :2].mean(axis=0)
+                        q_prev[:2] -= gauge
+                        command_offsets = np.broadcast_to(gauge, (n_frames, 2))
                     tail_fk, tail_q = _blend_ik_seam(
                         ik, q_prev, tail_q, tail_fk, qpos0, n_blend=20
                     )
