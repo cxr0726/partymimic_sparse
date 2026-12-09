@@ -1,0 +1,21 @@
+[
+  {"case": "ep2_nom_t15", "episode": 2, "table_offset_xy": [0.15, 0.0]},
+  {"case": "ep2_nom_raw", "episode": 2, "table_offset_xy": [0.0, 0.0]},
+  {"case": "ep1_nom_t15", "episode": 1, "table_offset_xy": [0.15, 0.0]},
+  {"case": "ep2_tbl_far", "episode": 2, "table_offset_xy": [0.45, 0.0]},
+  {"case": "ep2_tbl_L_yaw", "episode": 2, "table_offset_xy": [0.3, 0.25], "table_yaw_deg": 18.0},
+  {"case": "ep2_tbl_R_yaw", "episode": 2, "table_offset_xy": [0.3, -0.25], "table_yaw_deg": -18.0},
+  {"case": "ep1_tbl_far_yaw", "episode": 1, "table_offset_xy": [0.35, 0.18], "table_yaw_deg": -15.0},
+  {"case": "ep2_bsk_yawL", "episode": 2, "table_offset_xy": [0.15, 0.0], "basket_offset_xy": [-0.12, 0.2], "basket_yaw_deg": 22.0},
+  {"case": "ep2_bsk_yawR", "episode": 2, "table_offset_xy": [0.15, 0.0], "basket_offset_xy": [0.08, -0.2], "basket_yaw_deg": -22.0},
+  {"case": "ep2_apple_far", "episode": 2, "table_offset_xy": [0.15, 0.0], "apple_offset_xy": [0.09, -0.1]},
+  {"case": "ep2_apple_near", "episode": 2, "table_offset_xy": [0.15, 0.0], "apple_offset_xy": [-0.05, 0.05]},
+  {"case": "ep2_full_s301", "episode": 2, "seed": 301},
+  {"case": "ep2_full_s302", "episode": 2, "seed": 302},
+  {"case": "ep2_full_s303", "episode": 2, "seed": 303},
+  {"case": "ep2_full_s304", "episode": 2, "seed": 304},
+  {"case": "ep2_full_s305", "episode": 2, "seed": 305},
+  {"case": "ep2_full_s306", "episode": 2, "seed": 306},
+  {"case": "ep1_full_s401", "episode": 1, "seed": 401},
+  {"case": "ep1_full_s402", "episode": 1, "seed": 402}
+]

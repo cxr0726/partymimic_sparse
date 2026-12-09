@@ -13,7 +13,7 @@ from partymimic.g1.g1_constants import G1_JOINT_NAMES, motor_of
 from partymimic.motion import CONTROL_DT
 
 from .scene import BODY_NAMES
-from .skill import compose, inverse
+from .skill import _quintic, compose, inverse
 
 THIGH_TRACKING_RESERVE_M = 0.055
 MIN_NOMINAL_THIGH_CLEARANCE_M = 0.015
@@ -21,6 +21,19 @@ MIN_NOMINAL_THIGH_CLEARANCE_M = 0.015
 
 def rotation(quat):
     return Rotation.from_quat(quat, scalar_first=True)
+
+
+def _anchor_swing(nominal, foot_at_liftoff):
+    """Start at the last solved foot pose and fade its offset before touchdown."""
+    weight = 1.0 - _quintic(np.arange(len(nominal)) / max(1, len(nominal) - 1))
+    swing = nominal.copy()
+    swing[:, :3] += weight[:, None] * (foot_at_liftoff[:3] - nominal[0, :3])
+    correction = rotation(foot_at_liftoff[3:]) * rotation(nominal[0, 3:]).inv()
+    swing[:, 3:] = (
+        Rotation.from_rotvec(weight[:, None] * correction.as_rotvec())
+        * rotation(nominal[:, 3:])
+    ).as_quat(scalar_first=True)
+    return swing
 
 
 def encode_windows(windows):
@@ -47,8 +60,9 @@ def encode_windows(windows):
 
 
 class WholeBodyIK:
-    def __init__(self, model):
+    def __init__(self, model, *, anchor_liftoff=False):
         self.model = model
+        self.anchor_liftoff = anchor_liftoff
         self.data = mj.MjData(model)
         self.bodies = np.array([model.body(n).id for n in BODY_NAMES])
         joints = np.array([model.joint(n).id for n in G1_JOINT_NAMES])
@@ -192,6 +206,8 @@ class WholeBodyIK:
             raise ValueError(
                 "expected a nonempty [T,6,7] reference and [T,2] stance mask"
             )
+        if self.anchor_liftoff:
+            targets = targets.copy()
         m, d = self.model, self.data
         d.qpos[:] = initial_qpos
         poses = np.empty_like(targets, dtype=float)
@@ -218,8 +234,15 @@ class WholeBodyIK:
                     desired[4 + side] = pinned.setdefault(
                         side, desired[4 + side].copy()
                     )
-                else:
-                    pinned.pop(side, None)
+                elif pinned.pop(side, None) is not None and self.anchor_liftoff:
+                    foot_index = 4 + side
+                    later_support = np.flatnonzero(stance[frame:, side])
+                    stop = frame + later_support[0] + 1 if len(later_support) else len(targets)
+                    foot = self.bodies[foot_index]
+                    held = np.r_[d.xpos[foot], d.xquat[foot]]
+                    swing = _anchor_swing(targets[frame:stop, foot_index], held)
+                    targets[frame:stop, foot_index] = swing
+                    desired[foot_index] = swing[0]
             A, b = [], []
             for i, bid in enumerate(self.bodies):
                 jp, jr = np.empty((3, m.nv)), np.empty((3, m.nv))
@@ -292,6 +315,15 @@ class WholeBodyIK:
                 polishing=False,
             )
             result = qp.solve(raise_error=False)
+            if result.info.status_val == osqp.SolverStatus.OSQP_MAX_ITER_REACHED:
+                # Continue the same workspace with its current primal and dual iterates.
+                qp.update_settings(max_iter=9000)
+                result = qp.solve(raise_error=False)
+            if result.info.status_val == osqp.SolverStatus.OSQP_MAX_ITER_REACHED:
+                # A stalled adaptive penalty can leave a feasible problem unresolved.
+                # Change only the ADMM penalty, keeping geometry and tolerances intact.
+                qp.update_settings(max_iter=3000, rho=1.0)
+                result = qp.solve(raise_error=False)
             if result.info.status_val not in (1, 2):
                 raise ValueError(f"IK failed at frame {frame}: {result.info.status}")
             velocity = np.zeros(m.nv)

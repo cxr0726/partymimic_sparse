@@ -190,7 +190,10 @@ class L9PlanningTest(unittest.TestCase):
         self.assertLess(float(lw_loc[2]), 0.08)
 
     def test_rigid_ff_shift_preserves_joints_and_downstream_continuity(self):
-        from partymimic.evokeypoint.l9.collector import _apply_rigid_ff_shift
+        from partymimic.evokeypoint.l9.collector import (
+            _rigid_leg_translation,
+            _translate_rigid_fk,
+        )
 
         T = 40
         feas = np.stack([self._dummy_pose((0.02 * i, 0.0), 0.1) for i in range(T)])
@@ -203,7 +206,8 @@ class L9PlanningTest(unittest.TestCase):
         orig_quat = feas[:, :, 3:].copy()
         orig_j = q[:, 7:].copy()
         extra = np.array([0.20, -0.08])
-        _apply_rigid_ff_shift(feas, q, 10, 25, extra)
+        offset = _rigid_leg_translation(feas[:, 0, :2], 10, 25, extra)
+        _translate_rigid_fk(feas, q, offset)
         # Frames before a untouched; frames at/after b rigidly shifted by full extra
         np.testing.assert_allclose(feas[:11, 0, :2], np.c_[0.02 * np.arange(11), np.zeros(11)], atol=1e-12)
         np.testing.assert_allclose(
@@ -218,15 +222,14 @@ class L9PlanningTest(unittest.TestCase):
         np.testing.assert_allclose(q[:, 7:], orig_j, atol=1e-12)
 
     def test_reconstruct_plan_b_1d_matches_nav_vel_integral(self):
-        from partymimic.evokeypoint.l9.collector import reconstruct_plan_b_1d
+        from partymimic.evokeypoint.l9.replay import integrate_navigation
 
         T = 30
         base = np.stack([self._dummy_pose((0.01 * i, 0.0), 0.0) for i in range(T)])
-        windows = np.repeat(base[:, None], 11, axis=1)
-        witnesses = np.zeros((T, 11, 36))
-        witnesses[:, :, :2] = windows[:, :, 0, :2]
+        witness0 = np.zeros((T, 36))
+        witness0[:, :2] = base[:, 0, :2]
         nav_vels = np.tile(np.array([0.25, -0.10]), (T, 1))
-        cmd_int, q_int, cum_xy = reconstruct_plan_b_1d(windows, witnesses, nav_vels)
+        cmd_int, q_int, cum_xy = integrate_navigation(base, witness0, nav_vels)
         np.testing.assert_allclose(cum_xy[0], [0.0, 0.0], atol=1e-12)
         np.testing.assert_allclose(np.diff(cum_xy, axis=0), 0.02 * nav_vels[:-1], atol=1e-12)
         np.testing.assert_allclose(
@@ -234,7 +237,7 @@ class L9PlanningTest(unittest.TestCase):
             np.broadcast_to(cum_xy[:, None, :], (T, 6, 2)),
             atol=1e-12,
         )
-        np.testing.assert_allclose(q_int[:, :2] - witnesses[:, 0, :2], cum_xy, atol=1e-12)
+        np.testing.assert_allclose(q_int[:, :2] - witness0[:, :2], cum_xy, atol=1e-12)
 
 
 @unittest.skipUnless(
@@ -372,20 +375,20 @@ class L9SceneAndSkillTest(unittest.TestCase):
 
         # Plan A rigid FF shift & Plan B 1D integral both preserve exact MuJoCo FK certification
         from partymimic.evokeypoint.l9.collector import (
-            _apply_rigid_ff_shift,
             _fk_certificate_1d,
-            reconstruct_plan_b_1d,
+            _rigid_leg_translation,
+            _translate_rigid_fk,
         )
+        from partymimic.evokeypoint.l9.replay import integrate_navigation
 
         feas_ff, q_ff = feas.copy(), q.copy()
-        _apply_rigid_ff_shift(feas_ff, q_ff, 1, 8, np.array([0.18, -0.07]))
+        offset = _rigid_leg_translation(feas_ff[:, 0, :2], 1, 8, np.array([0.18, -0.07]))
+        _translate_rigid_fk(feas_ff, q_ff, offset)
         cert_a = _fk_certificate_1d(scene, feas_ff, q_ff)
         self.assertTrue(cert_a["passed"])
         self.assertLess(cert_a["max_pos_err_m"], 1e-12)
 
-        win_b = np.repeat(feas[:, None], 11, axis=1)
-        wit_b = np.repeat(q[:, None], 11, axis=1)
-        cmd_b, q_b, _ = reconstruct_plan_b_1d(win_b, wit_b, np.full((len(feas), 2), [0.2, -0.1]))
+        cmd_b, q_b, _ = integrate_navigation(feas, q, np.full((len(feas), 2), [0.2, -0.1]))
         cert_b = _fk_certificate_1d(scene, cmd_b, q_b)
         self.assertTrue(cert_b["passed"])
         self.assertLess(cert_b["max_pos_err_m"], 1e-12)
