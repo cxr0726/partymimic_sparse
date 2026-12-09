@@ -2,9 +2,22 @@
 
 > **文档用途**：本文件汇总了前期多轮深度调研、源码核查与架构讨论的核心结论，可直接作为独立上下文提供给其他对话窗口或编程智能体（Coding Agent）用于代码原型开发与实验推进。
 > **v2.4 采集与执行契约**。L-9 采集优先使用 `plan_a`，以实测站位重规划足步和操作，并把腕部修正写入单一 50 Hz 指令参考。`plan_a_rigid` 保留作步行刚体前馈对照。入库执行整轨 1D 滑窗与 Oracle 50/15、50/20 两种分块验收。[L-9 现行采集与验收](docs/vla_handoff_1d_sliding_window.md#五现行-plan-a-的采集补步和验收)。标签使用块首指令骨盆 XY、实测骨盆偏航和世界 Z。首块可以直接使用已有启动指令的骨盆 XY，后续块从旧队列同一控制拍续接。
-> **相机与时钟**。仿真头部相机统一按 `640 × 360`（16:9）落盘。动作块为 `50 步 @ 50 Hz × 53D`。MVP 关闭 RTC（`"rtc": false` / `--no-rtc`；直接调用 engine 时设 `--rtc_max_delay 0`），同步执行每块前 15–20 步。异步真机相机与 RTC 留到二期。
-> **v2.2 既有基础**：① 首选 **`λ₀-2B`（`lambda0-midtrain-100k`）**（次选对照 `GR00T N1.7-3B`）与双路状态注入；② 面向 **2–4× 48 GB RTX 4090 训练 + 本机 RTX 4070 SUPER 12 GB 推理调试** 的两阶段单/多任务训练配方与参数冻结策略；③ **50 Hz 世界系原始数据落盘契约** 与 `PartyMimic sparse5`（10 帧骨盆偏航系）精确 $\mathrm{SE}(3)$ 转换规范。
-> **目标平台**：Unitree G1（29-DoF 全身 + 双手简化 1-DoF 协同开合）｜**训练算力**：2–4× RTX 4090 (48 GB)｜**本机推理调试**：RTX 4070 SUPER (12 GB)｜**仿真引擎**：纯 MuJoCo（`mjlab` / MuJoCo 3.3+）｜**底层控制器**：[`Roboparty/PartyMimic`](https://github.com/Roboparty/PartyMimic)（`--interface sparse5`）
+> **相机与时钟**。A-3/L-9 回放已使用 `640 × 360`（16:9）第一人称画面，同步训练导出沿用该规格。动作块为 `50 步 @ 50 Hz × 53D`。MVP 关闭 RTC（`"rtc": false` / `--no-rtc`；直接调用 engine 时设 `--rtc_max_delay 0`），同步执行每块前 15–20 步。异步真机相机与 RTC 留到二期。
+> **模型与训练计划**。首选 **`λ₀-2B`（`lambda0-midtrain-100k`）**，对照 **`GR00T N1.7-3B`**。先做单任务微调与冻结策略验证，再扩展多任务。
+> **目标平台**：Unitree G1（29-DoF 全身 + DEX-3 双手，每手 1D 协同指令）｜**训练算力**：2–4× RTX 4090 (48 GB)｜**本机推理调试**：RTX 4070 SUPER (12 GB)｜**仿真引擎**：纯 MuJoCo（`mjlab` / MuJoCo 3.3+）｜**底层控制器**：[`Roboparty/PartyMimic`](https://github.com/Roboparty/PartyMimic)（`--interface sparse5`）
+
+---
+
+## 当前实现与验收（2026-12-09，`codex-dev`）
+
+| 工作项 | 状态 | 已验证范围与下一步 |
+| :--- | :--- | :--- |
+| 冻结 `sparse5` 跟踪与模块 1 原型 | **已完成原型** | 已用现有 G1 + DEX-3、MuJoCo 和冻结 `sparse5` ONNX 执行 A-3 与 L-9 的行走、操作和任务回放。[A-3 实现与验证](docs/humano_a3.md) · [L-9 采集与验收](docs/vla_handoff_1d_sliding_window.md#五现行-plan-a-的采集补步和验收) |
+| P0-Step 1，L-9 的 1D 数据与动作回归 | **已完成** | `d6da4de` 在 6 个环境中完整重跑 31 个固定布局。篮前均使用 8 cm，整轨滑窗、Oracle 50/15、Oracle 50/20、FK 和确定性均为 **31/31**。三种回放双脚互碰均为 0 N。已实现任意合法起点取 `50×53` 块及尾部掩码。Oracle 动作来自冻结指令，学习策略仍待评测。[全量复验](docs/vla_handoff_1d_sliding_window.md#d6da4de-全量复验与站位余量) |
+| P0-Step 2，A-3 迁移与同步训练导出 | **部分完成** | A-3 已有任务采集和回放。其单一 1D 参考与双时域验收仍待迁移。L-9 已有可用于动作取块的 NPZ，同步 RGB、本体状态、任务文本和接触标签的训练导出仍待接入。 |
+| P0-Step 3，训练规模数据与学习闭环 | **待实现** | 每任务 150–200 条的批量采集、通用 `T1`–`T5` 技能、λ₀ 的 53D 训练适配和首个纯视觉闭环仍待完成。IMPEL、在线安全盾、State-Fork 和闭环后训练见各节设计。 |
+
+L-9 最近一轮六并发采集与验收用时 21.0 分钟。单布局子进程均值 206.20 s，仿真动作均值 23.28 s。采集耗时包含候选重规划和回放、双时域验收、足部审计及落盘。[耗时与历史刚体前馈对照](docs/vla_handoff_1d_sliding_window.md#单条数据耗时)
 
 ---
 
@@ -18,7 +31,7 @@
      - **Head / `torso_link`（6D）**：旋转 6D（注：`sparse5` 的 `goal` 与 `kp_err` 均不使用 Head 位置）
      - **左腕、右腕、左踝、右踝（4 × 9D = 36D）**：各自位置 3D + 旋转 6D
    - 控制频率与前瞻窗口：**50 Hz**，每步输入当前及未来共 **11 帧**关键点（$f \dots f+10$，算出 510D `goal`），同时策略观测中包含 **27D `SPARSE5_ERR`（`kp_err`）** 与 **6D `rel`（`R_robot^T @ R_ref(f)`）**。
-   - **VLA 联合动作空间（`50 步 @ 50 Hz × 53D`）**：每帧 `51D sparse5` + `2D 手部 1-DoF 协同开合`（对齐 `LocoMan` / `RoboHome` 的闭链/平行夹爪简化），**整个 50 帧块统一表达在预测时刻 $t_n$ 冻结的重力对齐水平混合锚定系 $\mathcal{F}_{t_n}$（`cmd_pelvis_xy + meas_yaw`）下**，再经 3 步精确 $\mathrm{SE}(3)$ 转换送入 50 Hz `DeploySparse5`（详见 1.2.2 节）。
+   - **VLA 联合动作空间（`50 步 @ 50 Hz × 53D`）**。每帧复用 `sparse5` 的 51 个位置和旋转分量，加上双手各 1D 协同开合。整个块使用在 $t_n$ 冻结的混合锚定系 $\mathcal{F}_{t_n}$（`cmd_pelvis_xy + meas_yaw`）。解码后逐拍切出 11 帧世界系窗口送入 `DeploySparse5`，底层再计算自身的 `goal`（见 §1.2(2)）。
 
 2. **开源训练脚本边界与负载机制（2026-12-03 commit `6b71c95` 最新核查）**
    - `train.py` **现已全量开源**：`--interface sparse5`、`--terrain`、`--wrist_payload 2.0`、`--act_lag 1,4`、`--kp_skip`、`--kp_aux`、`--init`、`--dr_torsion`，以及最新开源的 **`--grip`（`src/partymimic/grip.py`）与内置 3D 负载估计器 `pi.est`（`load_est = [F/50N, N/50N, v_rel]`）**。
@@ -38,7 +51,7 @@
 
 ## 1. 瘦身版蓝图 A v2.4（`EvoKeypoint-VLA`）完整方法论
 
-> 在保留顶会级创新辨识度的前提下，剔除高风险低收益模块（如 DiffGR00T WM 梯度反传），划分为 **MVP 核心闭环**、**Phase-2/3 冲顶加分项** 与 **第 5 节后续可选扩展（FUSE + P1/P2 工程优化）**。
+> 下图为目标架构。当前已跑通模块 1 的 L-9 动作采集与物理验收，以及模块 2 的动作桥接 Oracle 回放。阶段 C 的模型部署、模块 3 和 §5 扩展按后续实验推进。
 
 ```text
 [模块 1：对象中心原子技能获取 + 物理闭环数据引擎]
@@ -55,7 +68,7 @@
   [二期可选] 感知门控 (HITCH: 不可见自动插 Scan)  ◄── MVP 框架搭建期暂不启用（Bypass），直接进下一步
        │
        ▼
-  Step 5：50 Hz 五次多项式/SLERP 插值 + 约束浮动基 WB-IK (mink / HITCH) ──► 世界系 6 关键点参考 + 2D Hand
+  Step 5：50 Hz 五次多项式/SLERP 插值 + 约束浮动基 WB-IK ──► 世界系 6 关键点参考 + 2D Hand
        │
        ▼
   Step 6：【P0 方案 A】纯 1D 开环足步重规划与腕部离线补偿 (禁用逐帧隐藏前瞻反馈)
@@ -83,6 +96,8 @@
 ```
 
 ### 1.1 模块 1：对象中心原子技能与物理闭环数据引擎
+
+> A-3 与 L-9 已各自实现任务技能和采集。L-9 已按操作事件和物体系 RDP 提纯任务技能。通用 S1/S2/S3 技能协议与 `T1`–`T5` 是扩展设计。L-9 已落地的 1D 执行与验收见 (2)。[L-9 技能提取](src/partymimic/evokeypoint/l9/demo.py)
 
 #### (1) 对象中心原子技能获取与组合流水线（S1 主线 + S2 备用 + S3 兜底）
 
@@ -155,10 +170,10 @@
   - **Step 4（仿真批量生成）：新场景随机化 + 站位导航 + 关键帧微扰增广**
     - 随机采样场景物体位姿 $T^W_{o_m}$ 与机器人初始位置；查静态 `skills/*.json` 算世界系目标站位 $T^W_{\text{stand}} = T^W_{o_m} T^{o_m}_{\text{stand}}$（叠加 $\pm 3\text{ cm}, \pm 5^\circ$ 站位扰动），调用 W1/W2 行走原语走到站位；
     - 仅对**非接触过渡关键帧**（`pre_grasp`、`lift`、`retreat`、`rdp_clearance`）施加 $\pm 1\text{–}3\text{ cm}$ 位置扰动、$\pm 5^\circ$ 姿态扰动及全段时长随机缩放 $\Delta\tau_k \leftarrow \gamma_k\Delta\tau_k$（$\gamma_k \sim \mathcal{U}[0.85, 1.20]$），**锁定 `contact_close` 帧精确不漂移**；再左乘 $T^W_{o_m}$ 映射至世界系（天然 $C^2$ 光滑，复现 `HumanoidMimicGen` 泛化跃升）。
-  - **Step 5（仿真批量生成）：50 Hz 插值 + 约束 WB-IK → 导出 `sparse5`**
-    - 按五次多项式 $s(\tau)$ + SLERP（或 `hinge_arc`）将世界系稀疏关键帧展开为 50 Hz 连续参考（连同分段手部指令 $g(t)$ 与骨盆高度 $z_{\text{pelvis}}(t)$），喂入 50 Hz 约束浮动基 WB-IK（`mink` / `HITCH ik.py`），经 FK 转换至当前帧骨盆偏航系，导出 **51D `sparse5` + 2D Hand**。
+  - **Step 5（仿真批量生成）：50 Hz 插值 + 约束 WB-IK → 世界系参考**
+    - 按五次多项式 $s(\tau)$ + SLERP（或 `hinge_arc`）将稀疏关键帧连同手部开合和骨盆高度展开到 50 Hz，求约束浮动基 WB-IK。经 FK 导出世界系 6 点位姿 `(T, 6, 7)`、手部指令 `(T, 2)` 和关节见证。底层 ONNX 从 11 帧世界系窗口内部构造骨盆偏航系的 `goal`，上层标签则按 §1.2(2) 在取块时转换为 `50×53`。
   - **Step 6（仿真批量生成）：冻结 `PartyMimic` 执行 + 方案 A 足步重规划与离线补偿 + P0 双门验收**
-    - 严禁逐帧隐藏前瞻反馈（`nav_vel=0, w_offsets=0`）；步行段以实测到站误差重新规划足步，局部补步后用实测双支撑状态重建操作，交接保持固定指令 XY 坐标偏置；操纵段前 `mj_getState` 存盘 → 冻结 `PartyMimic` 闭环执行 → 在接触锚点实测误差 $\Delta p = p_{\text{actual}} - p^*$ 与任务谓词 → 超差则 `mj_setState` 回滚并按 $p_{\text{cmd}}^{(k+1)} \leftarrow p_{\text{cmd}}^{(k)} - \alpha(p_{\text{actual}}^{(k)} - p^*)$（$\alpha \in [0.6, 0.8]$）离线修补腕部参考重跑 Step 5–6（1–3 轮收敛）→ 整轨通过 **P0 双重验收门（门 ① 纯 1D 滑窗重放 + FK 证书 + 足撞 $\le 1.0\text{ N}$；门 ② Oracle Chunked-VLA 闭环通过）** 后才允许入库 $\mathcal{D}_s$（同步记录 GT 6 点接触标签）。
+    - L-9 已实现从实测站位补步、重建操作并离线修正腕部。冻结的候选由同一条指令序列提供当前帧和未来 10 帧，经下文两道物理验收后可进入动作数据集。完整训练数据集还需同步观测与 GT 参与度标签。
 
 - **备用 S2：`T3` / `T4` 及规则铰接任务的纯几何解析参数化（Procedural Parameterization，同样离线产出 `skills/*.json`）**
   - **适用范围**：`HUMANO` / `HumanoidMimicGen` 中**没有现成示范**的任务（如双踝特色任务 **`T3 PedalBinDrop`**、**`T4 StepOverObstaclePick`**），以及 MuJoCo XML 中已明确给出 `slide`/`hinge` 轴参数的门/抽屉。
@@ -169,32 +184,33 @@
 
 - **兜底 S3（可选）**：仅对既无现成示范、几何又难以解析表达的极少数异形任务，使用 Viser 交互手标（`HuScale` 原版，约 7 分钟/技能）或录 1 条简短示范再走 S1 提纯。
 
-#### (2) “50 Hz 约束 IK + 状态回滚补偿（+ 二期感知门控）”完整执行流（MVP 极简可实现，约 300 行代码）
+#### (2) 50 Hz 约束 IK、生成期补偿与物理验收
 1. **感知门控（Perception Gate，源自 `HITCH arXiv:2611.08039`）——⚠️ MVP 框架搭建期暂不启用（Bypass）**：
    - **当前阶段策略**：在框架搭建与 `T1`–`T5` 数据引擎/VLA 闭环冒烟期**暂不启用感知门控**，直接由任务状态机按接近站位先验 $T^{o_m}_{\text{stand}}$ 衔接行走与操纵，以最小化初期调试变量、加快主链路打通。
    - **二期接入方案（Phase-1.5 开关）**：待主闭环跑通后，在调用操作原子技能前开启视觉可见性检测——将目标物体 3D 包围盒投影至头部相机像素平面并做深度/光线投射遮挡校验；若目标不在视场内或可见像素占比低于阈值，自动插入 `Scan`（原地转向/低头扫视）子阶段，直至目标进入视野后才启动抓取，从而**根治长时程/大随机化场景下的视角因果混淆（Causal Confusion）**。
-2. **50 Hz 约束浮动基全身 IK（基于 `mink` 或 `pink`）**：
+2. **50 Hz 约束浮动基全身 IK**。当前实现使用 MuJoCo 雅可比和 OSQP。[全身 IK 实现](src/partymimic/evokeypoint/ik.py)
    - **为什么必须做 IK**：`PartyMimic` 官方实验证明，直接把未经过运动学协调的目标喂给跟踪器会导致抬物成功率 0%、跌倒率 39%；加上 50 Hz 全身 IK 后，抬物成功率跃升至 92%–96%。
-   - **核心约束集**：
+   - **通用设计中的约束与姿态目标**：
      - 支撑脚位姿锚定（Stance-foot pinning）；
      - 29-DoF 关节限位与关节角速度上限（$\dot{q}_{\max}$）；
      - 自碰撞与膝部/躯干对桌沿防碰撞距离约束；
      - 质心（CoM）平面投影落入支撑多边形内部；
      - **姿态先验**：优先屈膝深蹲（Squat-over-Stoop）而非大幅前倾弯腰，保持头部相机视角稳定。
    - **输出转换**：IK 解出 50 Hz 无穿模关节轨迹 $(p_t, R_t, q_t)$ → 经正运动学（FK）导出**MuJoCo 世界系 $\mathcal{W}$ 下的 6 关键点参考位姿 `cmd.ref_kp_pose_w` + 2D Hand**，运行时实时切 11 帧窗口交给 `PartyMimic DeploySparse5` 计算 510D `goal` 与 27D `kp_err`。
-   - **强烈推荐的底层适配**：拿到合成的 IK 与行走参考轨迹后，用 `PartyMimic --init <base_ckpt>` 在仿真中做 **5–10 分钟轻量微调**（`HITCH` 实证此举可将合成 IK 参考的跟踪成功率从 27.9% 直接拉升至 97.9%）。
+   - **底层适配选项**。L-9 当前回归复用冻结 ONNX。后续任务如遇新步态或负载导致的跟踪瓶颈，可再评估 `PartyMimic --init <base_ckpt>` 微调，并在同一布局与验收口径下单独对照。
 3. **【P0 核心红线】纯 1D 开环足步重规划 + 腕部离线补偿 + 双重滑窗验收门（对齐 `RoboHome arXiv:2611.37700`）**：
    - **已实测踩坑（严禁逐帧隐藏前瞻反馈）**：实测表明，若采集器逐帧向 11 帧窗口的未来帧 $m=1\dots 10$ 偷加在线速度胡萝卜 `0.02 * m * nav_vel(f)`、逐帧变化的腕部 EMA 反馈 `w_offsets(f)` 或段末 lookahead 截断，会导致 `windows[f][m] != windows[f+m][0]`（峰值偏差 3.85–7.6 cm）；直接取第 0 帧做纯 1D 滑窗重放（对照组 `B0`），L-9 19 条通过率会从 **19/19 骤降至 0/19（步行欠走 10–17%）**。
    - **L-9 主采集路径 `plan_a`**：
      1. **彻底关闭在线逐帧反馈**（`nav_vel = 0`, `w_offsets = 0`）与段末 lookahead 截断，确保全轨是一条单一 50 Hz 1D 参考序列 `cmd_seq[0..T-1]`；
-     2. **步行和到站**。按实测站位误差重规划到篮与到桌的足步，实测双支撑后重建操作，指令 XY 在尾段保持固定坐标偏置。按名义弧长累积 XY 的 `plan_a_rigid` 作为独立对照，显式时间斜坡及相对幅值只用于对照分析。
-     3. **操纵段解耦腕部回滚补偿**：仅当步行已达标但抓取偏位（$\|\Delta p\| > 1.2\text{ cm}$ 或发生倾倒/滑落）时，回滚并按 $p_{\text{cmd}}^{(k+1)} \leftarrow p_{\text{cmd}}^{(k)} - \alpha(p_{\text{actual}}^{(k)} - p^*)$（$\alpha \in [0.6, 0.8]$）离线修补腕部参考重解 IK（1–3 轮收敛）；
-     4. **【P0 双重入库验收门】（缺一不可，必须 100% 通过才允许写入 $\mathcal{D}_s$）**：
+     2. **步行和到站**。按实测站位误差重规划到篮与到桌的足步，默认 XY 门限分别为 8 cm 和 10 cm，两处均检查偏航。持篮起摆从上一拍求解的足位与朝向接续，平滑衰减到原规划落点。交接用实测双支撑重解操作，并以固定水平坐标偏置接回既有指令。按名义弧长累积 XY 的 `plan_a_rigid` 是独立对照。
+     3. **操纵段离线补偿**。生成候选时根据实测落脚、物体与腕部误差，重解操作并在抓放事件附近尝试限幅修正。候选从同一初态复验，最终写入单一指令序列。具体候选及重试判据见 [L-9 采集与验收](docs/vla_handoff_1d_sliding_window.md#五现行-plan-a-的采集补步和验收)。
+     4. **【P0 双重验收门】**。动作标签读取器仅接受动作契约一致且双时域通过的归档。诊断可以单独保存仅通过整轨回放的参考。
         - **验收门 ①（整轨纯 1D 滑窗开环重放门）**：从初始状态用 `cmd_seq[min(f + arange(11), T - 1)]` 纯开环滑窗重放，须同时满足任务谓词通过、FK 证书通过、`deterministic == True` 与 200 Hz 双脚互撞力 $\le 1.0\text{ N}$；
         - **验收门 ②（Oracle Chunked-VLA）**。按 **1.2(2) 节**混合锚定生成 `50×53` 块，以 $T_{\text{exec}}=15$ 和 $20$ 分别反解、续接队列、混合并喂给 `DeploySparse5`。两个时域均须通过任务谓词、双足互碰力与数值检查。Oracle 使用已知指令标签，闭环策略效果另行验证。
    - **L-9 刚体前馈基线审计**。30 条双时域合格轨迹插桩复跑后，指令、FK 见证、手部与实测骨盆数组均和归档一致。49 个非零段都按现行累计弧长增长，0/49 匹配显式五次时间斜坡 $10u^3-15u^4+6u^5$。35% 比例超标 16/49 段，硬筛只保留 18/30 条（原组 16/19，扩展组 2/11）。空手与持篮最大值分别为 47.08% 与 51.96%。六个布局上做了 12 次重新生成，覆盖显式五次斜坡、35% 限幅及组合，均通过双门。部分布局的到桌误差因限幅更接近 10 cm 门限。比例作为诊断指标，显式斜坡可作为生成候选。入库继续用两道物理验收门。[实验口径与逐例结果](docs/vla_handoff_1d_sliding_window.md#刚体前馈的形状与-35-复核)
-4. **原始示范数据落盘契约（50 Hz MuJoCo 世界系 $\mathcal{W}$ Schema — 严禁在原始文件里写死单一锚定系！）**：
-   - 采集落盘时全部保存为 **MuJoCo 世界系 $\mathcal{W}$** 的原始同步时间序列（Parquet + MP4），让 DataLoader 能在任意滑动起点 $t_n$ 零重采即时投影至混合锚定系 $\mathcal{F}_{t_n}$：
+4. **原始训练数据落盘契约（动作 50 Hz，位姿保留 MuJoCo 世界系 $\mathcal{W}$）**
+   - **已实现的 L-9 动作归档**。`reference_1d.npz` 保存 `cmd_ref_kp_pose_w`、`cmd_hand`、`obs_meas_pelvis_pose_w`、`fk_witness`、`control_hz` 和双时域验收标记。`ReplayChunkSource` 从通过双门的归档按任意合法起点构造动作标签。[采集导出](src/partymimic/evokeypoint/l9/collector.py) · [动作取块](src/partymimic/evokeypoint/vla_chunk.py)
+   - **待实现的同步训练导出**。下表为 Parquet + MP4 的目标字段。保存原始世界系位姿、各自坐标系下的观测及时间对齐关系，训练读取时按 $t_n$ 投影到混合锚定系 $\mathcal{F}_{t_n}$。
 
 | 字段名 | Shape / Dtype | 坐标系 | 含义与用途（严格区分“实测偏航锚点”与“纯 1D 指令标签”） |
 | :--- | :---: | :---: | :--- |
@@ -206,9 +222,11 @@
 | **`cmd.ref_kp_pose_w`** ⭐ | `(T, 6, 7)` float32 (`xyz+wxyz`) | **MuJoCo 世界系 $\mathcal{W}$** | **通过 P0 纯 1D 滑窗验收门的单一开环 Commanded Reference 6 关键点世界位姿**（同时提供块起点水平原点 $\mathbf{o}_n^{\text{cmd}}$；顺序：`pelvis, head, l_wrist, r_wrist, l_ankle, r_ankle`） |
 | **`cmd.hand_action`** ⭐ | `(T, 2)` float32 (`[0,1]^2`) | 标量指令 | 下发给左右手 1-DoF 夹爪的目标开合度 |
 | `label.impel_engagement` | `(T, 6)` float32 (`[0,1]^6`) | 无坐标 | MuJoCo GT 自动打标的 6 通道参与度与接触标签 |
-   - **相机输入**。仿真 `T1`–`T5`、A-3/L-9 和 HUMANO 评测统一使用 `640 × 360` 源画面。训练和部署使用相同处理配置，模型内重采样由处理器完成，用实际 `image_grid_thw` 核查视觉 token 数。异步真机相机优先按时间戳取预测时刻前最近可用的图像，并记录帧龄。
+| `meta.task_prompt` | 每条轨迹一个字符串 | 无坐标 | 训练与评测使用的任务指令 |
+| `meta.stage_id`（可选） | `(T,)` int | 无坐标 | 与动作对齐的操作阶段，供诊断和阶段采样 |
+   - **相机输入**。现有 A-3/L-9 第一人称回放为 `640 × 360`，后续仿真训练与评测沿用这一源画面规格。训练和部署使用相同处理配置，用实际 `image_grid_thw` 核查视觉 token 数。异步真机相机优先取预测时刻前最近可用的图像，并记录帧龄。
 
-#### (3) `IMPEL`（`arXiv:2611.37025`）6 点参与度先验（MVP 核心必做）
+#### (3) `IMPEL`（`arXiv:2611.37025`）6 点参与度先验（MVP 计划，待实现）
 - **扩展 6 通道**：在原论文 5 通道（`Torso, Arms, Wrists, Hands, Base`）基础上新增第 6 通道 **`Feet/Ankles`**，精准对应 `sparse5` 的双脚踝自由度（用于踩踏板、跨障碍、重心切换）。
 - **零人工自动标注**：在 MuJoCo 采集阶段直接依据各部位 GT 接触力（如足底法向力、手掌接触力）与运动速率阈值自动生成每帧 6D 二值/连续参与度标签 $e_t \in [0,1]^6$。
 - **网络注入**：外挂轻量 Transformer 预测未来窗口参与度隐特征 $H_t^{\text{eng}}$（在 `λ₀` 中可缩宽至 `d=768` 对齐动作专家，经其原生 `auxiliary_features` 零初始化门控通道或每 4 层交叉注意力注入），联合损失：
@@ -225,6 +243,8 @@
 ---
 
 ### 1.2 模块 2：VLA 基座选型、训练/冻结配方、精确坐标桥接与物理安全过滤
+
+> 已实现动作标签编解码和 L-9 Oracle 物理回放。以下模型选型、归一化接入、训练配方、在线推理及安全盾属于下一阶段。
 
 #### (1) VLA 基座选型、状态注入与两阶段冻结/训练配方（面向 2–4× 48 GB 4090 + 4070 SUPER 12 GB）
 
@@ -268,16 +288,16 @@
     $$\mathbf{p}^{\mathcal{F}}_{j, k} = R_z(\psi_n^{\text{meas}})^\top\!\big(\mathbf{p}^{\mathcal{W}, \text{cmd}}_{t_n+j, k} - \mathbf{o}_n^{\text{cmd}}\big), \qquad R^{\mathcal{F}}_{j, k} = R_z(\psi_n^{\text{meas}})^\top R^{\mathcal{W}, \text{cmd}}_{t_n+j, k}$$
   - 旋转转为连续 **6D 表示**（`mat_to_6d`，彻底避免 `HuScale` 四元数 $q \equiv -q$ 符号跳变），丢弃未使用的 Head 位置，按 `pelvis(3+6) + head(6) + [lw,rw,la,ra](4×9) + hand(2)` 打包为 **$\mathbf{A}_{t_n} \in \mathbb{R}^{50 \times 53}$**。
   - **监督与归一化**。动作使用通过双门的 `Commanded Reference`，实测位姿提供观测和航向。按完整轨迹或布局划分后，先生成带块首锚定的训练标签，再汇集各块的有效动作行，在样本及时间维上共享一组 53 通道 `q01/q99`。末尾重复帧只作定长填充，置 `action.valid_mask=false`。OpenLambda 默认分位缩放在跨度加入 $10^{-6}$，精确零跨度仍能有限地归一化和逆变换。近零跨度可能放大误差，可为真实常量或近常量通道配置稳定尺度。首帧物理 XY 归零放在反归一化后执行。
-  - **归一化实测**。30 条轨迹的 30,809 个合法起点均为首帧骨盆 XY 恒零。汇总 1,503,700 个有效动作行后，骨盆 X/Y 的分位跨度分别为 0.48571 m、0.23642 m，53 通道均有非零跨度。上述数值用于验证时间维共享，训练参数须按训练划分拟合。Sparse5 的 λ₀ 适配需保留当前拍 $j=0$ 和尾块掩码。[统计及适配记录](docs/vla_handoff_1d_sliding_window.md#λ₀-归一化与相机口径)
+  - **现行 `plan_a` 动作归档复核**。31 条轨迹的 36,091 个合法起点均通过 `ReplayChunkSource` 读取检查。标签为有限的 `float32[50,53]`，首帧骨盆 XY 恒零，1,519 个尾部块的重复行均正确标为无效。汇总 1,766,575 个有效动作行，全部 53 个通道的共享分位跨度均非零，骨盆 X/Y 的 `q99−q01` 分别为 0.37606 m 和 0.26035 m。以上是固定面板审计，训练仍须按训练划分拟合。λ₀ 适配需保留当前拍 $j=0$ 和尾块掩码。[上游适配和历史对照](docs/vla_handoff_1d_sliding_window.md#λ₀-归一化与相机口径)
 - **时域安全约束**：
   - **MVP 同步无 RTC 模式**：$H_{\text{VLA}} = 50 \ge T_{\text{exec}}\,(15\text{–}20) + K_{\text{PartyMimic}}\,(10) = 25\text{–}30$（余量 20–25 帧 = 0.40–0.50 s）；
   - **二期异步 RTC 模式**：$H_{\text{VLA}} = 50 \ge d_{\text{RTC}}\,(5\text{–}8) + T_{\text{exec}}\,(15\text{–}20) + K_{\text{PartyMimic}}\,(10) = 30\text{–}38$（留 12–20 帧抗抖动余量）。
-- **MVP 阶段仿真部署：无 RTC 同步串行 3 步 $\mathrm{SE}(3)$ 转换（100% 匹配 `PartyMimic DeploySparse5` 源码，对齐 `λ₀` SIMPLE / `IMPEL` / `LocoMan` / `HUMANO` 仿真主流做法）**：
-  1. **Step ① 解码正交化 + 第 0 帧 XY 归零去抖**：每次重规划取当前观测同步推理（不传任何 `action_prefix`），对 $\hat{\mathbf{A}}_n \in \mathbb{R}^{50 \times 53}$ 中所有 6D 旋转做 Gram-Schmidt 正交化恢复合法 $\hat{R}^{\mathcal{F}}_{j, k} \in SO(3)$，拆出 2D 手部目标 $\hat{\mathbf{h}}_j \in [0, 1]^2$；对全部 50 帧、6 关键点的水平 XY 统一减去预测第 0 帧骨盆残留采样抖动 $\hat{\mathbf{p}}^{\mathcal{F}}_{0, \text{pelvis}, xy}$（通常 ±2–8 mm，确保新块起点严格位于 `(0, 0)`）；
+- **MVP 仿真部署设计，无 RTC 同步串行的三步坐标桥接**。当前三步已用于 Oracle 回放，模型预测接入与独立预测块的接缝仍待验证。
+  1. **Step ① 解码正交化 + 第 0 帧 XY 归零**。同步推理读取当前观测，省略 `action_prefix`。反归一化后，将 $\hat{\mathbf{A}}_n$ 中的 6D 旋转通过 Gram-Schmidt 恢复为 $SO(3)$，拆出 2D 手部目标。对全部关键点的水平 XY 统一减去预测第 0 帧骨盆的水平残差，使其从 `(0, 0)` 起步。
   2. **Step ② 队列 XY 续接抬升 + 轻量跨块平滑（消灭行走 `-4 cm` 回拉刹车，且真机免全局 XY！）**：
      - 首块若已有启动指令，取该指令的骨盆 XY。离线回放可直接用原始块首指令；在线可用已知站姿或仿真起点初始化。无既有指令时可用实测水平位置或固定原点初始化队列。第 $n\ge 1$ 块取上一队列**同一控制拍**的指令骨盆 XY。设该已知原点为 $\tilde{\mathbf{o}}_n=[x_n,y_n,0]^\top$，用 $\hat{\mathbf p}^{\mathcal W}_{j,k}=R_z(\psi_n^{\rm meas})\hat{\mathbf p}^{\mathcal F}_{j,k}+\tilde{\mathbf o}_n$、$\hat R^{\mathcal W}_{j,k}=R_z(\psi_n^{\rm meas})\hat R^{\mathcal F}_{j,k}$ 抬升。局部模型输出本身没有绝对 XY 信息。
-     - 用原始启动指令 XY 初始化队列的三条 L-9 布局均通过 50/15 与 50/20 Oracle。
-     - 在公共队列头部前 3–5 帧（后续可按 §5 P1 放宽至 6–10 帧）与上一块尾部残留做轻度余弦/SLERP 混合，**执行前 $T_{\text{exec}} = 15\text{–}20$ 步（0.3–0.4 s）后丢弃剩余步骤并触发下一次同步推理**（仿真暂停物理等待推理，零物理停顿间隙）；
+     - 31 布局验收的首块用实测 XY 初始化队列。另有三条代表布局用原始启动指令 XY 初始化，也通过两种时域的 Oracle。
+     - 当前 Oracle 在重叠区前 4 拍对位置做余弦加权、对旋转做 SLERP。每块执行前 $T_{\text{exec}}$ 步，将未执行的重叠区留给下一块续接。学习闭环拟在仿真暂停时同步推理。6–10 拍混合窗是 §5 的可选试验。
   3. **Step ③ 50 Hz 滑窗切片喂入 `PartyMimic`**：每 20 ms 步进当前帧索引 $j$，切出连续 11 帧窗口 $[j, j+1, \dots, j+10]$，算出 $H_j = \operatorname{yaw\_mat}(\hat{R}^{\mathcal{W}}_{j, \text{pelvis}})$：
      - **510D `goal`**（$m = 1 \dots 10$）：$\mathbf{p}^{\text{goal}}_{j,m,k} = H_j^\top(\hat{\mathbf{p}}^{\mathcal{W}}_{j+m,k} - \hat{\mathbf{p}}^{\mathcal{W}}_{j,\text{pelvis}})$，$R^{\text{goal}}_{j,m,k} = H_j^\top \hat{R}^{\mathcal{W}}_{j+m,k}$；
      - **27D `kp_err`**：机器人当前实测 FK（自身骨盆偏航系）与参考第 $j$ 帧（$H_j^\top$ 偏航系）4 肢位姿与头部旋转误差；
@@ -301,6 +321,8 @@
 ---
 
 ### 1.3 模块 3：在线规划器 State-Fork 无缝接管与闭环后训练
+
+> 本模块待实现。采集阶段用 MuJoCo 快照复验参考候选，部署时的实时失败监测和恢复另行实现。
 
 #### (1) 在线规划器 State-Fork 无缝接管（`DreamVLA 2611.10872` + `RoboHome` + `RAPID 2611.41658`）
 - **State-Fork 恢复机制**：
@@ -354,7 +376,7 @@
 
 > **关键澄清**：选用 `HUMANO` 做评测**并不意味着必须使用它用 SONIC 采集的离线数据集**。我们只需向 `src/humano/wbc/` 注册一个约 150 行的 `PartyMimicWBC` 插件，即可用我们的**模块 1 零遥操作数据引擎**在 `HUMANO` 场景中自采 `sparse5` 数据、跑模块 2/3 算法，并在论文中同时汇报：**① 同底层（均用 `PartyMimic`）严格消融对比**，以及 **② 零遥操作自采闭环系统 vs. 官方 50 条 SONIC 遥操作基线的端到端对比**。
 
-### 2.2 阶段 1（第 1–4 周）微沙盒 5 个黄金原型任务
+### 2.2 阶段 1 拟扩展的 5 个微沙盒任务
 
 专门设计以梯度验证“准静态操作 → 移动操作 → `sparse5` 双踝专属技能 → 长时程自救”：
 
@@ -367,9 +389,9 @@
 ### 2.3 关键视觉/动作工程共识与建议仓库结构
 
 - **视觉编码与动作表征共识**：
-  - 主线采用 **`λ₀-2B`（`lambda0-midtrain-100k`，`Qwen3.5-2B` + 170M 逐层动作专家）** + **重力对齐混合块锚定系 $\mathcal{F}_{t_n}$ 下的 50×53D 连续 6D 关键点表征**（水平 XY 锚定于块起点指令骨盆 `cmd_pelvis_xy(t_n)`、偏航锚定于实测 `meas_pelvis_yaw(t_n)`、严格保留世界 $Z$ 高度真值，兼得 `FetchMan` 相对平移不变性、方案 A 漂移完全抵消与 `HuScale`/`LocoMan` 脚底触地防漂移优势）；次选底座对照为纯 BF16 推理的 `GR00T N1.7-3B`。
+  - 主线计划采用 **`λ₀-2B`（`lambda0-midtrain-100k`）** 与 **重力对齐混合块锚定系 $\mathcal{F}_{t_n}$ 下的 50×53D 动作块**。水平原点取块首指令骨盆 XY，偏航取同拍实测骨盆偏航，保留世界 $Z$。块内公共常量 XY 平移会抵消，块内随时间变化的位移和跟踪偏差仍需评估。次选底座对照为 `GR00T N1.7-3B`。
   - 本机 **RTX 4070 SUPER（12 GB）** 以单路第一人称 `640 × 360` 调试 λ₀ 或 GR00T 的 BF16 推理及 MuJoCo 闭环。模型实际图像尺寸遵循相同训练配置。
-- **建议原型代码目录 (`evokeypoint_vla/`)**：
+- **目录**。当前代码位于 [`src/partymimic/evokeypoint/`](src/partymimic/evokeypoint/)。下图是后续扩展的职责划分。
   ```text
   evokeypoint_vla/
   ├── controllers/
@@ -377,7 +399,7 @@
   │   └── humano_wbc_adapter.py       # [阶段 2] 接入 HUMANO WholeBodyController
   ├── skills/                           # [离线产出] S1/S2 提纯与解析生成的静态稀疏关键帧 JSON 库
   ├── planner/
-  │   ├── wb_ik_mink.py               # 50 Hz 约束浮动基全身 IK (mink / HITCH)
+  │   ├── wb_ik.py                    # 50 Hz 约束浮动基全身 IK
   │   ├── footstep_walk_gen.py        # W1 行走原语 (落脚点 + 摆线抬脚 + 骨盆侧移 + T4 跨栏)
   │   ├── motionbricks_walk_gen.py    # [可选 W2] NVlabs/motionbricks -> FK 世界系关键点
   │   ├── perception_gate.py          # [MVP 搭建期暂不启用，二期接入] HITCH 视野可见性检测 + 自动插 Scan
@@ -511,35 +533,20 @@
    - `PartyMimic` 原生同时支持 `g1mj` 与 `rp1`，且我们的对象中心关键帧 $\mathcal{K}_m$ 与 `sparse5` 5 点相对表征天然具备高度跨本体几何不变性；后期可直接复用同一套 S1/S2 稀疏关键帧技能库在 RP1 上复跑数据引擎与 VLA，作为顶会论文的强力跨本体泛化背书。
 
 5. **后续工程优化储备清单（P1/P2，源自首轮采数联调，暂不阻塞 P0 闭环）**
-   - **① 跨块平滑窗宽与脚高保护**：将同步无 RTC 跨块混合窗由 3–5 帧放宽至 **`6–10` 帧（120–200 ms）五次样条/SLERP**（L-9 实测可将关节冲击由 `3.6°/tick` 降至 `0.44°/tick`），并给解码脚踝高度加 `ankle_z >= 0.032 m` 平滑下界保护；
-   - **② 原始落盘补存速度与元信息**：补录 `obs.qvel (29)`、`obs.base_ang_vel_b (3)`、`obs.base_lin_vel_b (3)`、`obs.hand_q`、`meta.task_prompt`、`meta.stage_id`（注：VLA 策略网络优先仅喂真机原生可得的 `q/qvel/base_ang_vel_b`，避免依赖仿真特权 `base_lin_vel_b`）；
-   - **③ `DeploySparse5` ONNX 与安全盾推理细节**：还原 `(11, 6, 7)` 时为丢弃的 `head_pos` 填充有限值（如 `ref[:, 1, :3] = ref[:, 0, :3]`）过 `isfinite` 校验；底层训练留存完整 `.pt`（含 WorldModel/Critic）；Best-of-N 采样复用 1 次 VLM 前向 KV Cache 仅批跑 170M 动作专家；
+   - **① 跨块平滑窗宽与脚高保护**。学习闭环接入后，对比当前 Oracle 使用的 4 拍和候选 **`6–10` 拍（120–200 ms）**。用独立预测块评估关节冲击、脚滑和接触时序，同时单独验证 `ankle_z >= 0.032 m` 下界在自由摆动、近地接触和低位操作中的影响。
+   - **② 同步导出的扩展状态**。按需要补录 `obs.qvel (29)`、`obs.base_ang_vel_b (3)`、`obs.base_lin_vel_b (3)` 和阶段元信息。策略状态优先选择真机原生可得的通道。
+   - **③ ONNX 与安全盾推理**。动作解码已用骨盆位置填充缺省的 `head_pos`，满足 ONNX 有限值校验。安全盾试验需另用包含 WorldModel/Critic 的完整 `.pt`，评估 Best-of-N 采样能否复用一次 VLM KV Cache。
    - **④ `λ₀-2B` 双路状态注入布局对齐消融**：在单任务上做 2 小时轻量对照（严格对齐预训练 44D 顺序的 `discrete_vlm` + 连续 `action_encoders["6"]` vs. 纯连续动作专家注入），确认最优状态通道；
    - **⑤ 轻量视觉域随机化**。基于统一的 `640 × 360` 输入验证灯光、纹理和相机外参的小幅随机化。
 
 ---
 
-## 6. 给后续对话 / 编程智能体的直接起步清单（Next Actions）
+## 6. 交接清单与下一步
 
-若将本文档交给新对话或编程智能体直接开工，按以下严格顺序推进 **P0 1D 验收闭环 → 批量采集 → Week 3–4 MVP 闭环**：
-
-1. **Day 1（零训练跑通端到端执行验证）**：
-   - 拉取 `Roboparty/PartyMimic`，先直接用现成的 `checkpoints/g1_mlp.pt`（关节模式）+ 复用 `Axellwppr/HITCH` 的 `src/wbc/helpers/ik.py` 与 `src/wbc/skills/walking/`（原生输出 29 关节 50 Hz 参考），当天在 MuJoCo 里跑通“解析行走 + 约束全身 IK → `PartyMimic` 跟踪”。
-2. **Day 2（单卡 31 分钟训出真正要用的 G1 `sparse5` 底层）**：
-   - 先用 `LAFAN1`（40 clips）+ `kneel_crawl`（56 clips）做 5 分钟冒烟验证，再基于 `g1_mix`（41 h）用新版默认部署配方（带 `--act_lag 1,4` 与静态 DR，默认 `--wrist_payload 2.0`、**不开 `--grip` 与 `--terrain`**）训练 G1 `sparse5` 权重：
-     ```bash
-     bash scripts/train.sh logs/g1_sparse5 --robot g1mj --interface sparse5 --motion_dir data/motions/g1_mix --seed 0
-     ```
-   - 封装 `controllers/partymimic_sparse5_wbc.py`（实现 `50×53D` 混合块锚定系 → 队列 XY 续接 → `DeploySparse5` 11 帧滑窗 3 步 $\mathrm{SE}(3)$ 转换），把 HITCH IK/行走输出经 FK 导出世界系 6 关键点参考，再用少量合成轨迹做 5–10 min `--init` 微调将跟踪成功率拉升至 $>95\%$。
-3. **【当前最优先 P0】1D 口径闭环测试与采集器改造推进方案（在批量采数与训 VLA 之前必须先过双门！）**：
-   - **P0-Step 1（L-9 动作回归）**。用 `plan_a --local-recovery --vla-check` 采集，验证任意起点标签、首块指令原点、50/15 与 50/20，以及尾块掩码。验收与复现命令见 [L-9 交接文档](docs/vla_handoff_1d_sliding_window.md#五现行-plan-a-的采集补步和验收)。
-   - **P0-Step 2（1–2 天，A-3 主线同步迁移 + 统一双门入库）**：将 `main` 分支 A-3 采集器同步迁移至**方案 A（纯 1D 足步重规划与腕部离线补偿）**，彻底移除逐帧隐藏前瞻反馈（在线 `nav_vel` 未来帧胡萝卜、`w_offsets` 逐帧漂移与段末 lookahead 截断）；在统一采集导出器中硬绑定 **两道入库验收门（门 ① 整轨 1D 滑窗重放 + FK 证书 + 足撞 $\le 1.0\text{ N}$；门 ② Oracle Chunked-VLA 闭环通过）**。
-   - **P0-Step 3（批量采数）**：在 L-9、A-3 及 `T1`–`T5`（从 `NVlabs/humanoidmimicgen` / `HUMANO` / `BiGym2` 组装，离线 S1/S2 产出静态 `skills/*.json`，MVP 期先 Bypass `perception_gate`）上批量合成每任务 **150–200 条**全部通过 P0 双门的干净 1D 轨迹，按 **1.1 节 50 Hz 世界系 $\mathcal{W}$ Schema** 落盘。
-4. **Week 3–4（`λ₀-2B` 无 RTC 极简闭环微调 + 安全盾 + 闭环自救提点 + `HUMANO` 主实验）**：
-   - 基于 `LambdaHumanoid/openlambda` 与 **`lambda-humanoid/lambda0-midtrain-100k`**，通过 `extend_specs()` 新增 `id=6` (`robot_partymimic_sparse5`, 50 步 @ 50 Hz × 53D) + 开启双路状态注入 + 挂接 `IMPEL` 6 点先验；**MVP 期统一关闭训练期 RTC（`runner` 传 `"rtc": false` / `--no-rtc`，`engine` 传 `--rtc_max_delay 0`）**，仅保留一/二阶时序平滑正则（归一化沿块内时间共享，见 §1.2(2)）；
-   - **阶段 A 快跑（建议先拿最稳的 L-9 单任务打通首个纯视觉闭环！）**：在 4× 48 GB 4090 上并行单任务微调（`--freeze_vlm --no-rtc --trainable_action_space_ids 6`，2–4 h/任务），在本机 4070 SUPER (12 GB) 上拉回 BF16 权重（~5 GB）联调纯 MuJoCo **无 RTC 同步串行闭环**（每块预测 50 步、执行前 $T_{\text{exec}}=15\text{–}20$ 步 + 第 0 帧 XY 归零 + 队列 XY 续接混合）；
-   - **阶段 B 主表**：合并 5–8 任务（750–1,600 条）在 4× 4090 上联合训练（`--no-rtc`，`freeze_steps=2000` 后放开 VLM `vlm_lr_coef=0.1` 或 LoRA），并在 1–2 个任务补 `GR00T N1.7-3B` 纯 BF16 底座无关对照；
-   - 接入冻结 `PartyMimic WorldModel + Critic` 零梯度 Best-of-$N$ 安全盾验证防跌倒收益；
-   - 启动 `state_fork_runner.py` 采集在线失败与恢复数据，**切回 `--freeze_vlm --no-rtc`** 依次验证 **Phase 1 `Sim-OPD`**（$\rho=0.3$）与 **Phase 2 `AFIL` 负向排斥头**；
-   - 编写 ~150 行 `humano_wbc_adapter.py` 切入 `HUMANO` + `HUMANO-Plus` 刷顶会主实验表；
-   - **可选二期 / 真机演进项**。扩展混合窗、速度字段和视觉域随机化。在大随机化场景验证 `perception_gate.py`。异步 RTC 按 §1.2(2) 搬运旧队列前缀，并在 50 Hz 动作和 30 Hz 相机下实测时延。
+- [x] **底层执行与 A-3 原型**。复用现有冻结 G1 `sparse5` 权重与 DEX-3 仿真，已跑通足步、全身 IK、跟踪和操作回放。复现优先使用既有的 `results/humano_a3/sparse5.onnx` 与同名 YAML，检查点导出方式见 [A-3 运行文档](docs/humano_a3.md#从仓库根目录运行)。
+- [x] **P0-Step 1，L-9 固定面板动作回归**。现行 `plan_a --local-recovery --vla-check` 在 8 cm 篮前门限下通过整轨、50/15 和 50/20 各 **31/31**。已复核任意合法起点、混合锚定和尾块掩码，现有启动指令的首块接续另经三例 Oracle 验证。后续修改采集器或动作桥接时复跑。[复现命令与面板](docs/vla_handoff_1d_sliding_window.md#31-布局复现)
+- [ ] **P0-Step 2a，L-9 同步训练导出与 λ₀ 接口**。先用少量通过双门的 L-9 轨迹打通 `640 × 360` RGB、本体状态、任务文本和动作的同步导出。接入 §1.2(2) 的 53D 适配，验证从当前拍取样、尾块掩码、按轨迹或布局划分，以及按训练集有效动作行拟合共享归一化统计。
+- [ ] **P0-Step 2b，A-3 的 1D 迁移**。将 A-3 的在线前瞻改为冻结指令参考，接入整轨滑窗、FK、200 Hz 足间力与两种 Oracle 分块验收。在 A-3 代表布局复跑后再加入统一训练集。该任务可与 2a 并行。[A-3 的前瞻窗口问题](docs/vla_handoff_1d_sliding_window.md#13-main-分支a-3核查结论)
+- [ ] **P0-Step 3，规模采集**。同步导出验通后，用 `plan_a` 优先扩充 L-9，按场景布局留出验证集。A-3 和 `T1`–`T5` 各自在技能和任务验收就绪后加入。每任务 150–200 条是采集目标。
+- [ ] **首个学习闭环**。先用 L-9 微调 `λ₀-2B`，关闭 RTC，验证 50/15 和 50/20 下模型独立预测块的接缝、到站、抓取和投递。按 §1.2 配置 53D action space、冻结视觉主干与双路状态对照。用同布局的 Oracle 回放作动作桥接基线，并在留出布局评估策略成功率。
+- [ ] **多任务与接触后训练**。单任务跑通后按 §1.2–§1.3 推进多任务、GR00T 对照、IMPEL、安全盾、HUMANO 评测适配及 State-Fork。§5 的跨块窗宽、视觉域随机化和 RTC 在独立预测与延迟实测中验证。
