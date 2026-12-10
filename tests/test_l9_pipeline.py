@@ -393,6 +393,117 @@ class L9SceneAndSkillTest(unittest.TestCase):
         self.assertTrue(cert_b["passed"])
         self.assertLess(cert_b["max_pos_err_m"], 1e-12)
 
+    def test_pre_basket_hygiene_trim_bridge_shift_and_clearance_gate(self):
+        from scipy.spatial.transform import Rotation
+
+        from partymimic.evokeypoint.l9.collector import (
+            _evaluate_l9,
+            _join_approach_to_manip,
+            _shift_stage1c_basket_place,
+            _trim_stage1a_leading_idle,
+        )
+        from partymimic.evokeypoint.l9.demo import expand_l9_keyframes
+
+        # 1. Leading idle trim removes ep2's 33 static frames and keeps 3 lead frames.
+        anchors = {k: np.asarray(v, dtype=float) for k, v in self.skill["initial"]["anchors"].items()}
+        p_lift, h_lift = expand_l9_keyframes(
+            self.skill["keyframes"]["stage1a_lift"]["items"], anchors["basket"]
+        )
+        b_grasp = int(self.skill["stages"]["basket_grasp"])
+        p_trim, h_trim, n_trim = _trim_stage1a_leading_idle(p_lift, h_lift, b_grasp)
+        self.assertEqual(n_trim, 33)
+        self.assertEqual(len(p_trim), len(p_lift) - 33)
+        spd = 50.0 * np.linalg.norm(np.diff(p_trim[:, :, :3], axis=0), axis=-1).max(axis=1)
+        self.assertEqual(int(np.flatnonzero(spd >= 0.05)[0]), 3)
+
+        # 2. Compact pre-basket bridge has exact length and pins double-support feet.
+        walk = np.repeat(p_trim[:1], 10, axis=0)
+        walk[:, 4:6, :2] += np.array([0.02, -0.01])
+        walk_s = np.ones((10, 2), dtype=bool)
+        manip_s = np.ones((len(p_trim), 2), dtype=bool)
+        joined, sup, manip_start = _join_approach_to_manip(
+            walk, walk_s, p_trim, manip_s, bridge_ticks=12
+        )
+        self.assertEqual(manip_start, 10 + 11)
+        self.assertTrue(sup[10:21].all())
+        np.testing.assert_allclose(joined[10:21, 4:6], np.repeat(walk[-1:, 4:6], 11, axis=0))
+
+        # 3. Leftward Stage 1c shift moves basket wrist by +0.09 m along table +Y and decays by a_grasp.
+        p_s1c, _ = expand_l9_keyframes(
+            self.skill["keyframes"]["stage1c_place"]["items"], anchors["table"]
+        )
+        p_s2, _ = expand_l9_keyframes(
+            self.skill["keyframes"]["stage2_apple"]["items"], anchors["table"]
+        )
+        p_tbl = np.concatenate((p_s1c, p_s2[1:]))
+        t_rot = Rotation.from_euler("z", np.deg2rad(15.0)).as_matrix()
+        b_rel = int(self.skill["stages"]["basket_release"]) - int(self.skill["stages"]["place_onset"])
+        a_grasp = int(self.skill["stages"]["apple_grasp"]) - int(self.skill["stages"]["place_onset"])
+        shifted = _shift_stage1c_basket_place(p_tbl, t_rot, 2, b_rel, a_grasp, 0.09)
+        y_axis = t_rot[:2, 1]
+        np.testing.assert_allclose(shifted[0, 0], p_tbl[0, 0], atol=1e-12)
+        np.testing.assert_allclose(shifted[:, 4:6], p_tbl[:, 4:6], atol=1e-12)
+        self.assertAlmostEqual(
+            float((shifted[b_rel, 2, :2] - p_tbl[b_rel, 2, :2]) @ y_axis), 0.09, places=6
+        )
+        self.assertAlmostEqual(
+            float((shifted[a_grasp, 2, :2] - p_tbl[a_grasp, 2, :2]) @ y_axis), 0.0, places=6
+        )
+        self.assertAlmostEqual(
+            float((shifted[a_grasp, 0, :2] - p_tbl[a_grasp, 0, :2]) @ y_axis), 0.0, places=6
+        )
+
+        # 4. Clearance gate rejects <0.26 m and accepts >=0.26 m settled basket-apple distance.
+        def _fake_rows(basket_xy):
+            base_actual = np.zeros((6, 7), dtype=float)
+            base_actual[:, 3] = 1.0
+            base_actual[0, 2] = 0.78
+            rows = []
+            for i in range(25):
+                in_pick = i >= 12
+                rows.append(
+                    {
+                        "actual": base_actual,
+                        "basket": np.array(
+                            [basket_xy[0], basket_xy[1], 0.50, 1, 0, 0, 0]
+                            if i >= 2
+                            else [0.0, 0.0, 0.10, 1, 0, 0, 0]
+                        ),
+                        "apple": np.array([0.0, 0.0, 0.55 if in_pick else 0.45, 1, 0, 0, 0]),
+                        "foot_ground_N": np.array([150.0, 150.0]),
+                        "basket_left_N": 10.0 if i == 1 else 0.0,
+                        "basket_right_N": 0.0,
+                        "basket_table_N": 3.0 if i >= 2 else 0.0,
+                        "apple_left_N": 0.0,
+                        "apple_right_N": 5.0 if i == 12 else 0.0,
+                        "apple_basket_N": 1.0 if i >= 14 else 0.0,
+                        "robot_table_N": 0.0,
+                        "unexpected_robot_N": 0.0,
+                        "basket_on_table": i >= 2,
+                        "apple_in_basket": i >= 14,
+                    }
+                )
+            return rows
+
+        ok_arr = {"passed": True, "xy_error_m": 0.0, "yaw_error_deg": 0.0}
+        st = {"basket_hand": 0, "apple_hand": 1}
+        fail_eval = _evaluate_l9(
+            _fake_rows((0.0, 0.22)), ok_arr, ok_arr, st,
+            np.array([0.0, 0.0, 0.10]), np.array([0.0, 0.0, 0.45]),
+            min_basket_apple_clearance_m=0.26,
+        )
+        self.assertFalse(fail_eval["checks"]["basket_apple_clearance"])
+        self.assertFalse(fail_eval["passed"])
+        self.assertAlmostEqual(fail_eval["settled_basket_apple_dist_m"], 0.22, places=6)
+
+        pass_eval = _evaluate_l9(
+            _fake_rows((0.0, 0.28)), ok_arr, ok_arr, st,
+            np.array([0.0, 0.0, 0.10]), np.array([0.0, 0.0, 0.45]),
+            min_basket_apple_clearance_m=0.26,
+        )
+        self.assertTrue(pass_eval["checks"]["basket_apple_clearance"])
+        self.assertTrue(pass_eval["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

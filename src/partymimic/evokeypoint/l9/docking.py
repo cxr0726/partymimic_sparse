@@ -66,7 +66,9 @@ def _bake(target, body, first, event, last, delta):
     target[t, body, :3] += weight[:, None] * _bounded(delta, 0.085)
 
 
-def _wrist_refinement(rows, checks, ideal, start, frames, basket_body, apple_body):
+def _wrist_refinement(
+    rows, checks, ideal, start, frames, basket_body, apple_body, table=None
+):
     basket_release = frames["basket_release_frame"]
     apple_grasp = frames["apple_grasp_frame"]
     apple_release = frames["apple_release_frame"]
@@ -76,6 +78,9 @@ def _wrist_refinement(rows, checks, ideal, start, frames, basket_body, apple_bod
             - rows[basket_release]["actual"][basket_body, :3]
         )
         return 0, _bounded(0.55 * error, 0.045)
+    if not checks.get("basket_apple_clearance", True) and table is not None:
+        y_axis = rotation(table[3:]).as_matrix()[:, 1]
+        return 0, np.array([y_axis[0], y_axis[1], 0.0]) * 0.035
     if not checks["apple_lifted"]:
         pre_contact = slice(apple_grasp - 5, apple_grasp + 1)
         commanded = ideal[
@@ -216,6 +221,7 @@ def try_measured_docking(
             new_frames,
             basket_body,
             apple_body,
+            table=table,
         )
         if refinement is None:
             break
@@ -391,10 +397,24 @@ def try_fresh_measured_docking(
             basket = settled["basket"]
             axis = rotation(basket[3:]).as_matrix()[:2, 0]
             pocket = basket[:2] + np.copysign(0.108, (actual[0, :2] - basket[:2]) @ axis) * axis
-            drop = _bounded(pocket - apple_drop_world[:2] - apple_shift, 0.22)
+            drop = _bounded(pocket - apple_drop_world[:2] - apple_shift, 0.28)
             drop_shift = apple_shift + drop
-            release_ramp = _quintic(np.clip((t[post:] - a_grasp - 40) / max(1, a_rel - a_grasp - 48), 0, 1))
+            release_u = np.clip((t[post:] - a_grasp - 40) / max(1, a_rel - a_grasp - 48), 0, 1)
+            release_ramp = _quintic(release_u)
             suffix[:, apple_body, :2] += release_ramp[:, None] * drop
+            drop_norm = float(np.linalg.norm(drop))
+            if drop_norm > 0.05:
+                lean = drop * min(0.35, 0.065 / drop_norm)
+                suffix[:, 0, :2] += release_ramp[:, None] * lean
+                suffix[:, 1, :2] += release_ramp[:, None] * lean
+            transit = (t[post:] >= a_grasp + 40) & (t[post:] <= a_rel)
+            if transit.any():
+                rim_clear_z = float(basket[2] + 0.245)
+                transit_peak = float(suffix[transit, apple_body, 2].max())
+                z_boost = float(np.clip(rim_clear_z - transit_peak + 0.05, 0.0, 0.085))
+                if z_boost > 0.005:
+                    bell = np.sin(np.pi * release_u) ** 1.2
+                    suffix[:, apple_body, 2] += z_boost * bell + 0.025 * release_ramp
             physical[post:] = suffix
             new_cmd, new_q, _ = solve_tail(
                 suffix, bridge_support[post:], settled["qpos"], new_cmd[:observed_end],
@@ -427,6 +447,7 @@ def try_fresh_measured_docking(
             return None
         refinement = _wrist_refinement(
             audit["rows"], task["checks"], physical, cut, new_frames, basket_body, apple_body,
+            table=table,
         )
         if refinement is None:
             return None

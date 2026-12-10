@@ -39,7 +39,6 @@ from ..walking import (
     _walk_leg,
     _yaw,
     arrival,
-    join_manipulation,
     planar_approach,
 )
 from .demo import TASK, expand_l9_keyframes, extract_l9_skill
@@ -58,6 +57,13 @@ LIFT_SETTLE_TICKS = 36
 SETTLE_TAIL_TICKS = 45
 # Safer nominal table shift (+15 cm along +X) gives ~25 cm basket-to-table clearance on lift.
 DEFAULT_TABLE_OFFSET_XY = (0.15, 0.0)
+# Compact L-9 pre-basket handoff (0.24 s bridge + <= 0.06 s Stage 1a lead) removes the
+# 1.58 s static dwell that created a Markovian deadlock attractor for VLA policies.
+DEFAULT_PRE_BASKET_BRIDGE_TICKS = 12
+DEFAULT_STAGE1A_KEEP_LEAD_TICKS = 3
+# Leftward table-local +Y shift for left-hand basket placement (ep2/ep0) + clearance gate.
+DEFAULT_BASKET_PLACE_Y_SHIFT_M = 0.09
+DEFAULT_MIN_BASKET_APPLE_CLEARANCE_M = 0.26
 
 
 class BimanualFeasibleReference:
@@ -458,6 +464,104 @@ def _build_lift_to_carry(lift_end_pose, demo_w1_pose, b_hand: int, n_ticks: int 
     return seg, carry
 
 
+def _trim_stage1a_leading_idle(
+    poses,
+    hand,
+    b_grasp_local: int,
+    *,
+    speed_thresh: float = 0.05,
+    keep_lead_ticks: int | None = DEFAULT_STAGE1A_KEEP_LEAD_TICKS,
+):
+    """Trim redundant leading static teleop frames from Stage 1a before basket reach."""
+    poses = np.asarray(poses, dtype=float)
+    hand = np.asarray(hand, dtype=float)
+    if keep_lead_ticks is None or keep_lead_ticks < 0 or len(poses) <= 35:
+        return poses.copy(), hand.copy(), 0
+    spd = 50.0 * np.linalg.norm(np.diff(poses[:, :, :3], axis=0), axis=-1).max(axis=1)
+    moving = np.flatnonzero(spd >= speed_thresh)
+    if not len(moving):
+        return poses.copy(), hand.copy(), 0
+    first_move = int(moving[0])
+    max_safe = max(0, int(b_grasp_local) - 30)
+    hand_changed = np.flatnonzero(np.any(np.abs(hand - hand[0]) > 0.01, axis=1))
+    if len(hand_changed):
+        max_safe = min(max_safe, max(0, int(hand_changed[0]) - 1))
+    trim = max(0, min(first_move - int(keep_lead_ticks), max_safe))
+    if trim <= 0:
+        return poses.copy(), hand.copy(), 0
+    return poses[trim:].copy(), hand[trim:].copy(), int(trim)
+
+
+def _join_approach_to_manip(
+    walk_poses,
+    walk_stance,
+    manip_poses,
+    manip_stance,
+    *,
+    bridge_ticks: int = DEFAULT_PRE_BASKET_BRIDGE_TICKS,
+):
+    """Insert a compact double-support handoff before Stage 1a without A-3's 1.2 s pause."""
+    ticks = int(bridge_ticks)
+    if ticks <= 1:
+        poses = np.concatenate((walk_poses, manip_poses))
+        support = np.concatenate((walk_stance, manip_stance))
+        return poses, support, len(walk_poses)
+    u = _quintic(np.arange(1, ticks) / ticks)
+    bridge = np.stack(
+        [_interpolate(walk_poses[-1], manip_poses[0], float(s)) for s in u]
+    )
+    bridge[:, 4:6] = walk_poses[-1, 4:6]
+    poses = np.concatenate((walk_poses, bridge, manip_poses))
+    support = np.concatenate(
+        (walk_stance, np.ones((ticks - 1, 2), dtype=bool), manip_stance)
+    )
+    return poses, support, len(walk_poses) + len(bridge)
+
+
+def _shift_stage1c_basket_place(
+    p_table,
+    table_rot,
+    b_body: int,
+    b_rel_in_table: int,
+    a_grasp_in_table: int,
+    y_shift_m: float,
+):
+    """Shift Stage 1c basket placement along table-local +Y (leftward, away from apple).
+
+    Keeps the docking stance (`p_table[0, 0]` and feet `4:6`) unchanged so Stage 2
+    right-hand apple reachability is preserved even on extreme right-shifted apples,
+    while shifting the basket-carrying wrist by the full offset with a gentle,
+    zero-at-t0 pelvis/torso lean that decays cleanly before Stage 2 apple grasp.
+    """
+    poses = np.asarray(p_table, dtype=float).copy()
+    if abs(float(y_shift_m)) < 1e-6 or len(poses) == 0:
+        return poses
+    y_axis = np.asarray(table_rot, dtype=float)[:2, 1]
+    t_idx = np.arange(len(poses))
+    hold_end = min(len(poses) - 1, max(1, int(b_rel_in_table) + 12))
+    decay_target = min(int(a_grasp_in_table) - 20, int(b_rel_in_table) + 52)
+    decay_end = min(len(poses) - 1, max(hold_end + 15, decay_target))
+
+    weight = np.zeros(len(poses), dtype=float)
+    weight[: hold_end + 1] = 1.0
+    if decay_end > hold_end:
+        sel = (t_idx > hold_end) & (t_idx <= decay_end)
+        u = (t_idx[sel] - hold_end) / (decay_end - hold_end)
+        weight[sel] = 1.0 - _quintic(u)
+
+    # Smooth zero-at-t0 lean ramp so dock_stand (computed from p_table[0, 0]) is untouched.
+    lean_in_end = min(hold_end, max(1, min(18, int(b_rel_in_table) // 2)))
+    lean_weight = weight.copy()
+    sel_in = t_idx <= lean_in_end
+    lean_weight[sel_in] = _quintic(t_idx[sel_in] / lean_in_end)
+
+    poses[:, b_body, :2] += (weight * float(y_shift_m))[:, None] * y_axis
+    body_shift = 0.28 * float(y_shift_m)
+    poses[:, 0, :2] += (lean_weight * body_shift)[:, None] * y_axis
+    poses[:, 1, :2] += (lean_weight * body_shift)[:, None] * y_axis
+    return poses
+
+
 def _join_carry_to_place(
     carry_walk,
     carry_stance,
@@ -752,6 +856,8 @@ def _evaluate_l9(
     apple_init_pos,
     manip_start: int = 0,
     carry_span: tuple[int, int] = (0, 0),
+    *,
+    min_basket_apple_clearance_m: float = 0.0,
 ):
     actual = np.stack([r["actual"] for r in rows])
     baskets = np.stack([r["basket"] for r in rows])
@@ -802,6 +908,29 @@ def _evaluate_l9(
         else:
             streak = 0
 
+    # Measure settled basket-to-apple XY clearance while basket sits on table before apple pickup.
+    apple_untouched = (
+        np.linalg.norm(apples[:, :3] - apple_init_pos[:3], axis=1) <= 0.02
+    )
+    settled_pre_pick = [
+        i
+        for i, r in enumerate(rows)
+        if r["basket_on_table"] and bool(apple_untouched[i])
+    ]
+    if settled_pre_pick:
+        use_idx = (
+            settled_pre_pick[5:] if len(settled_pre_pick) > 5 else settled_pre_pick
+        )
+        settled_basket_apple_dist_m = float(
+            np.linalg.norm(
+                baskets[use_idx, :2] - apples[use_idx, :2], axis=1
+            ).min()
+        )
+    else:
+        settled_basket_apple_dist_m = float(
+            np.linalg.norm(baskets[-1, :2] - apple_init_pos[:2])
+        )
+
     upright = 1.0 - 2.0 * np.sum(actual[:, 0, 4:6] ** 2, axis=1)
     standing = bool(upright.min() > 0.4 and actual[:, 0, 2].min() > 0.34)
     finite = bool(
@@ -823,6 +952,10 @@ def _evaluate_l9(
         "standing": standing,
         "finite": finite,
     }
+    if min_basket_apple_clearance_m > 0.0:
+        checks["basket_apple_clearance"] = bool(
+            settled_basket_apple_dist_m >= float(min_basket_apple_clearance_m)
+        )
     return {
         "passed": all(checks.values()),
         "checks": checks,
@@ -834,6 +967,7 @@ def _evaluate_l9(
         "apple_lift_m": a_lift,
         "basket_hand_peak_N": b_peak_N,
         "apple_hand_peak_N": a_peak_N,
+        "settled_basket_apple_dist_m": settled_basket_apple_dist_m,
         "max_success_hold_ticks": int(best_streak),
         "final_basket_xyz": baskets[-1, :3].tolist(),
         "final_apple_xyz": apples[-1, :3].tolist(),
@@ -930,6 +1064,10 @@ def collect_l9(
     dock_first: bool = False,
     local_recovery: bool = False,
     basket_arrival_tol_m: float | None = None,
+    pre_basket_bridge_ticks: int = DEFAULT_PRE_BASKET_BRIDGE_TICKS,
+    stage1a_keep_lead_ticks: int | None = DEFAULT_STAGE1A_KEEP_LEAD_TICKS,
+    basket_place_y_shift_m: float | None = None,
+    min_basket_apple_clearance_m: float = DEFAULT_MIN_BASKET_APPLE_CLEARANCE_M,
     foot_audit: bool = True,
     video: bool = False,
 ):
@@ -1082,6 +1220,15 @@ def collect_l9(
         t_hand_raw = demo_hand[place_onset:].copy()
         carry_ref_pose = demo_poses[w1]
 
+    # Trim redundant leading idle frames from Stage 1a (e.g. ep2's 36-frame teleop wait).
+    p_lift, h_lift, stage1a_lead_trim = _trim_stage1a_leading_idle(
+        p_lift,
+        h_lift,
+        int(stages["basket_grasp"]),
+        keep_lead_ticks=stage1a_keep_lead_ticks,
+    )
+    b_grasp_in_lift = int(stages["basket_grasp"]) - stage1a_lead_trim
+
     # --- Build Stage 1a: Lift ground basket in double support + calm rise-to-carry ---
     rise_seg, carry_start_pose = _build_lift_to_carry(
         p_lift[-1], carry_ref_pose, b_hand, n_ticks=LIFT_SETTLE_TICKS
@@ -1125,6 +1272,21 @@ def collect_l9(
         )
     )
     a_rel_in_table = a_grasp_in_table + a_rel_delta
+
+    # Shift left-hand basket placement leftward (+Y in table frame) to keep rim clear of apple.
+    resolved_basket_y_shift = (
+        float(basket_place_y_shift_m)
+        if basket_place_y_shift_m is not None
+        else (DEFAULT_BASKET_PLACE_Y_SHIFT_M if b_hand == 0 else 0.0)
+    )
+    p_table = _shift_stage1c_basket_place(
+        p_table,
+        table_rot,
+        b_body,
+        b_rel_in_table,
+        a_grasp_in_table,
+        resolved_basket_y_shift,
+    )
 
     # Append calm post-release settling tail with gentle wrist retraction clear of the basket handle.
     tail_poses = np.repeat(p_table[-1:], SETTLE_TAIL_TICKS, axis=0)
@@ -1211,8 +1373,12 @@ def collect_l9(
         )
         has_approach = len(walk0_poses) > 1
         if has_approach:
-            target, stance, manip_start = join_manipulation(
-                walk0_poses, walk0_stance, full_manip_poses, full_manip_stance
+            target, stance, manip_start = _join_approach_to_manip(
+                walk0_poses,
+                walk0_stance,
+                full_manip_poses,
+                full_manip_stance,
+                bridge_ticks=pre_basket_bridge_ticks,
             )
             hand = np.concatenate(
                 (np.repeat(h_lift[:1], manip_start, axis=0), full_manip_hand)
@@ -1228,7 +1394,7 @@ def collect_l9(
         carry_start = manip_start + carry_start_rel
         carry_arr = manip_start + carry_arr_rel
         table_start = manip_start + table_start_rel
-        b_grasp = manip_start + int(stages["basket_grasp"])
+        b_grasp = manip_start + b_grasp_in_lift
         b_rel = table_start + b_rel_in_table
         a_grasp = table_start + a_grasp_in_table
         a_rel = table_start + a_rel_in_table
@@ -1370,6 +1536,7 @@ def collect_l9(
                 anchors["apple"][:3],
                 source.manip_start,
                 (source.carry_start, d),
+                min_basket_apple_clearance_m=min_basket_apple_clearance_m,
             )
             return task, arr, dock
 
@@ -1748,8 +1915,9 @@ def collect_l9(
                         gauge = prev_midpoint - tail_fk[0, 4:6, :2].mean(axis=0)
                         q_prev[:2] -= gauge
                         command_offsets = np.broadcast_to(gauge, (n_frames, 2))
+                    seam_blend = min(20, max(10, manip_start - arrival_frame))
                     tail_fk, tail_q = _blend_ik_seam(
-                        ik, q_prev, tail_q, tail_fk, qpos0, n_blend=20
+                        ik, q_prev, tail_q, tail_fk, qpos0, n_blend=seam_blend
                     )
                     if rigid:
                         # No frame after arrival was emitted. Recompute only
@@ -2055,6 +2223,7 @@ def collect_l9(
             anchors["apple"][:3],
             manip_start,
             (carry_start, carry_arr),
+            min_basket_apple_clearance_m=min_basket_apple_clearance_m,
         )
         candidate_passed = audit["passed"]
         if open_loop:
@@ -2069,6 +2238,7 @@ def collect_l9(
                         arrival(observations[carry_arr]["actual"][0], carry_goal, dock_stand),
                         stages, anchors["basket"][:3], anchors["apple"][:3],
                         manip_start, (carry_start, carry_arr),
+                        min_basket_apple_clearance_m=min_basket_apple_clearance_m,
                     )
 
                 vla = _audit_vla_roundtrip(
@@ -2291,6 +2461,11 @@ def collect_l9(
                 (a_body, a_rel),
             )
             ready_for_apple = carry_arr_info["passed"] and checks["basket_on_table"]
+            clearance_failed = (
+                carry_arr_info["passed"]
+                and checks["basket_on_table"]
+                and not checks.get("basket_apple_clearance", True)
+            )
             refine = (
                 arr_info["passed"]
                 and checks["pregrasp_undisturbed"]
@@ -2310,6 +2485,10 @@ def collect_l9(
                     wrist_delta[idx] = _bounded_vector(
                         wrist_delta[idx] + correction, 0.085
                     )
+            if clearance_failed and not refine[1]:
+                # Nudge basket release leftward (+table Y) to open clearance from apple.
+                nudge = np.array([table_rot[0, 1], table_rot[1, 1], 0.0]) * 0.035
+                wrist_delta[1] = _bounded_vector(wrist_delta[1] + nudge, 0.085)
             trials_on_gait += 1
             stalled = geometry == (
                 stations_xy.tobytes(),
@@ -2458,6 +2637,7 @@ def collect_l9(
             arrival(observations[carry_arr]["actual"][0], carry_goal, dock_stand),
             stages, anchors["basket"][:3], anchors["apple"][:3],
             manip_start, (carry_start, carry_arr),
+            min_basket_apple_clearance_m=min_basket_apple_clearance_m,
         )
 
     lift_clearance_selected = False
@@ -2523,6 +2703,7 @@ def collect_l9(
         anchors["apple"][:3],
         manip_start,
         (carry_start, carry_arr),
+        min_basket_apple_clearance_m=min_basket_apple_clearance_m,
     )
     if open_loop:
         cmd_1d = np.asarray(windows)[:, 0]
@@ -2664,6 +2845,10 @@ def collect_l9(
         "stages": {
             "basket_hand": "left" if b_hand == 0 else "right",
             "apple_hand": "left" if a_hand == 0 else "right",
+            "pre_basket_bridge_ticks": int(pre_basket_bridge_ticks),
+            "stage1a_lead_trim_ticks": int(stage1a_lead_trim),
+            "basket_place_y_shift_m": float(resolved_basket_y_shift),
+            "min_basket_apple_clearance_m": float(min_basket_apple_clearance_m),
             "basket_grasp_frame": b_grasp,
             "carry_start_frame": carry_start,
             "carry_arrival_frame": carry_arr,
@@ -3264,6 +3449,30 @@ def main():
         help="Override the XY radius for arrival at the basket station (default 0.08 m).",
     )
     parser.add_argument(
+        "--pre-basket-bridge-ticks",
+        type=int,
+        default=DEFAULT_PRE_BASKET_BRIDGE_TICKS,
+        help="Double-support handoff bridge ticks before Stage 1a (default 12 = 0.24 s).",
+    )
+    parser.add_argument(
+        "--stage1a-keep-lead-ticks",
+        type=int,
+        default=DEFAULT_STAGE1A_KEEP_LEAD_TICKS,
+        help="Leading idle ticks retained before first Stage 1a motion (default 3 = 0.06 s; <0 disables).",
+    )
+    parser.add_argument(
+        "--basket-place-y-shift-m",
+        type=float,
+        default=None,
+        help="Override leftward (+table Y) basket placement shift in meters (default +0.09 for left hand, 0 for right).",
+    )
+    parser.add_argument(
+        "--min-basket-apple-clearance-m",
+        type=float,
+        default=DEFAULT_MIN_BASKET_APPLE_CLEARANCE_M,
+        help="Minimum settled basket-to-apple XY clearance before apple pick (default 0.26 m; 0 disables).",
+    )
+    parser.add_argument(
         "--mode",
         choices=("online", "plan_a", "plan_a_rigid", "plan_b"),
         default="online",
@@ -3370,6 +3579,10 @@ def main():
         dock_first=args.dock_first,
         local_recovery=args.local_recovery,
         basket_arrival_tol_m=args.basket_arrival_tol_m,
+        pre_basket_bridge_ticks=args.pre_basket_bridge_ticks,
+        stage1a_keep_lead_ticks=args.stage1a_keep_lead_ticks,
+        basket_place_y_shift_m=args.basket_place_y_shift_m,
+        min_basket_apple_clearance_m=args.min_basket_apple_clearance_m,
         foot_audit=args.foot_audit,
         video=args.video,
     )
