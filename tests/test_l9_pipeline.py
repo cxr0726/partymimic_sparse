@@ -397,6 +397,7 @@ class L9SceneAndSkillTest(unittest.TestCase):
         from scipy.spatial.transform import Rotation
 
         from partymimic.evokeypoint.l9.collector import (
+            _apply_apple_grasp_z_offset,
             _evaluate_l9,
             _join_approach_to_manip,
             _shift_stage1c_basket_place,
@@ -452,6 +453,15 @@ class L9SceneAndSkillTest(unittest.TestCase):
         self.assertAlmostEqual(
             float((shifted[a_grasp, 0, :2] - p_tbl[a_grasp, 0, :2]) @ y_axis), 0.0, places=6
         )
+
+        # 3b. Deeper apple-grasp Z offset lowers right wrist at a_grasp and returns to 0 by a_rel.
+        a_rel = int(self.skill["stages"]["apple_release"]) - int(self.skill["stages"]["place_onset"])
+        lowered = _apply_apple_grasp_z_offset(p_tbl, 3, b_rel, a_grasp, a_rel, -0.008)
+        self.assertAlmostEqual(float(lowered[a_grasp, 3, 2] - p_tbl[a_grasp, 3, 2]), -0.008, places=6)
+        self.assertAlmostEqual(float(lowered[a_grasp + 10, 3, 2] - p_tbl[a_grasp + 10, 3, 2]), -0.008, places=6)
+        self.assertAlmostEqual(float(lowered[b_rel, 3, 2] - p_tbl[b_rel, 3, 2]), 0.0, places=6)
+        self.assertAlmostEqual(float(lowered[a_rel, 3, 2] - p_tbl[a_rel, 3, 2]), 0.0, places=6)
+        np.testing.assert_allclose(lowered[0], p_tbl[0], atol=1e-12)
 
         # 4. Clearance gate rejects <0.26 m and accepts >=0.26 m settled basket-apple distance.
         def _fake_rows(basket_xy):

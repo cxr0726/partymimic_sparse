@@ -64,6 +64,8 @@ DEFAULT_STAGE1A_KEEP_LEAD_TICKS = 3
 # Leftward table-local +Y shift for left-hand basket placement (ep2/ep0) + clearance gate.
 DEFAULT_BASKET_PLACE_Y_SHIFT_M = 0.09
 DEFAULT_MIN_BASKET_APPLE_CLEARANCE_M = 0.26
+# Deeper apple-grasp Z offset (-8 mm on right-hand bimanual ep2/ep0) for firmer finger wrap.
+DEFAULT_APPLE_GRASP_Z_OFFSET_M = -0.008
 
 
 class BimanualFeasibleReference:
@@ -559,6 +561,44 @@ def _shift_stage1c_basket_place(
     body_shift = 0.28 * float(y_shift_m)
     poses[:, 0, :2] += (lean_weight * body_shift)[:, None] * y_axis
     poses[:, 1, :2] += (lean_weight * body_shift)[:, None] * y_axis
+    return poses
+
+
+def _apply_apple_grasp_z_offset(
+    p_table,
+    a_body: int,
+    b_rel_in_table: int,
+    a_grasp_in_table: int,
+    a_rel_in_table: int,
+    z_offset_m: float,
+):
+    """Apply a smooth vertical offset around Stage 2 apple grasp for deeper finger wrap.
+
+    Ramps in before `a_grasp`, holds across finger closure (`a_grasp - 2 .. a_grasp + 12`),
+    and smoothly returns to 0 before transit over the basket rim.
+    """
+    poses = np.asarray(p_table, dtype=float).copy()
+    if abs(float(z_offset_m)) < 1e-6 or len(poses) == 0:
+        return poses
+    n = len(poses)
+    ag = int(np.clip(a_grasp_in_table, 0, n - 1))
+    s0 = max(0, min(ag - 1, max(int(b_rel_in_table) + 25, ag - 35)))
+    in_end = max(s0 + 1, min(ag, ag - 2))
+    hold_end = min(n - 1, ag + 12)
+    s1 = min(n - 1, max(hold_end + 1, min(int(a_rel_in_table) - 10, ag + 42)))
+
+    t_idx = np.arange(n)
+    w = np.zeros(n, dtype=float)
+    sel_in = (t_idx >= s0) & (t_idx <= in_end)
+    w[sel_in] = _quintic((t_idx[sel_in] - s0) / max(1, in_end - s0))
+    sel_hold = (t_idx > in_end) & (t_idx <= hold_end)
+    w[sel_hold] = 1.0
+    sel_out = (t_idx > hold_end) & (t_idx <= s1)
+    w[sel_out] = 1.0 - _quintic((t_idx[sel_out] - hold_end) / max(1, s1 - hold_end))
+
+    poses[:, a_body, 2] += w * float(z_offset_m)
+    poses[:, 0, 2] += w * (0.4 * float(z_offset_m))
+    poses[:, 1, 2] += w * (0.4 * float(z_offset_m))
     return poses
 
 
@@ -1068,6 +1108,7 @@ def collect_l9(
     stage1a_keep_lead_ticks: int | None = DEFAULT_STAGE1A_KEEP_LEAD_TICKS,
     basket_place_y_shift_m: float | None = None,
     min_basket_apple_clearance_m: float = DEFAULT_MIN_BASKET_APPLE_CLEARANCE_M,
+    apple_grasp_z_offset_m: float | None = None,
     foot_audit: bool = True,
     video: bool = False,
 ):
@@ -1286,6 +1327,19 @@ def collect_l9(
         b_rel_in_table,
         a_grasp_in_table,
         resolved_basket_y_shift,
+    )
+    resolved_apple_z_offset = (
+        float(apple_grasp_z_offset_m)
+        if apple_grasp_z_offset_m is not None
+        else (DEFAULT_APPLE_GRASP_Z_OFFSET_M if b_hand != a_hand else 0.0)
+    )
+    p_table = _apply_apple_grasp_z_offset(
+        p_table,
+        a_body,
+        b_rel_in_table,
+        a_grasp_in_table,
+        a_rel_in_table,
+        resolved_apple_z_offset,
     )
 
     # Append calm post-release settling tail with gentle wrist retraction clear of the basket handle.
@@ -2849,6 +2903,7 @@ def collect_l9(
             "stage1a_lead_trim_ticks": int(stage1a_lead_trim),
             "basket_place_y_shift_m": float(resolved_basket_y_shift),
             "min_basket_apple_clearance_m": float(min_basket_apple_clearance_m),
+            "apple_grasp_z_offset_m": float(resolved_apple_z_offset),
             "basket_grasp_frame": b_grasp,
             "carry_start_frame": carry_start,
             "carry_arrival_frame": carry_arr,
@@ -3473,6 +3528,12 @@ def main():
         help="Minimum settled basket-to-apple XY clearance before apple pick (default 0.26 m; 0 disables).",
     )
     parser.add_argument(
+        "--apple-grasp-z-offset-m",
+        type=float,
+        default=None,
+        help="Override vertical Z offset around Stage 2 apple grasp in meters (default -0.008 for bimanual ep2/ep0, 0 for single-hand).",
+    )
+    parser.add_argument(
         "--mode",
         choices=("online", "plan_a", "plan_a_rigid", "plan_b"),
         default="online",
@@ -3583,6 +3644,7 @@ def main():
         stage1a_keep_lead_ticks=args.stage1a_keep_lead_ticks,
         basket_place_y_shift_m=args.basket_place_y_shift_m,
         min_basket_apple_clearance_m=args.min_basket_apple_clearance_m,
+        apple_grasp_z_offset_m=args.apple_grasp_z_offset_m,
         foot_audit=args.foot_audit,
         video=args.video,
     )
