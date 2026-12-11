@@ -45,6 +45,43 @@ def _numbers(values):
     return " ".join(map(str, values))
 
 
+def _add_workcell_appearance(root):
+    """Match the tabletop, carpet and fixed lighting in A-3 ego footage."""
+    assets = root.find("asset")
+    texture_dir = Path(__file__).resolve().with_name("textures")
+    ET.SubElement(
+        assets, "texture", name="carpet", type="2d",
+        file=str(texture_dir / "blue_gray_carpet.png"),
+    )
+    ET.SubElement(
+        assets, "material", name="workcell_floor", texture="carpet",
+        texrepeat="5 5", texuniform="true", specular="0", shininess="0",
+    )
+    ET.SubElement(
+        assets, "texture", name="table_finish", type="cube",
+        file=str(texture_dir / "matte_tan_table.png"),
+    )
+    ET.SubElement(
+        assets, "material", name="workcell_table", texture="table_finish",
+        texuniform="true", specular="0.07", shininess="0.12",
+    )
+    visual = ET.SubElement(root, "visual")
+    ET.SubElement(visual, "map", shadowclip="2")
+    ET.SubElement(
+        visual, "headlight", ambient="0.32 0.32 0.32", diffuse="0.20 0.20 0.20",
+        specular="0 0 0",
+    )
+    # Replace the pelvis-tracking lamp so the floor and table stay evenly lit as G1 walks.
+    pelvis = root.find(".//body[@name='pelvis']")
+    for light in pelvis.findall("light[@mode='trackcom']"):
+        pelvis.remove(light)
+    ET.SubElement(
+        root.find("worldbody"), "light", name="workcell_light",
+        pos="0 0 3.5", dir="0 0.4 -1", directional="true", castshadow="true",
+        diffuse="0.66 0.66 0.66", specular="0.17 0.17 0.17",
+    )
+
+
 def _add_dex3(root, resources):
     """Graft the downloaded palm, all seven joints/side and their motors at each wrist."""
     xml = resources / "robots/g1_sonic/g1_29dof_with_hand.xml"
@@ -57,10 +94,15 @@ def _add_dex3(root, resources):
             geom.set("solref", "0.005 1")
     defaults = root.find("default")
     defaults.append(dex.find(".//default[@class='finger_motor']"))
+    assets = root.find("asset")
+    ET.SubElement(
+        assets, "material", name="dex3_graphite", rgba="0.075 0.078 0.081 1",
+        specular="0.24", shininess="0.24",
+    )
     for mesh in dex.findall("asset/mesh"):
         if "_hand_" in mesh.get("name"):
             mesh.set("file", str(xml.parent / "meshes" / mesh.get("file")))
-            root.find("asset").append(mesh)
+            assets.append(mesh)
     for side in SIDES:
         name = f"{side}_wrist_yaw_link"
         wrist = root.find(f".//body[@name='{name}']")
@@ -78,6 +120,10 @@ def _add_dex3(root, resources):
             if elem.tag == "body" or elem.get("mesh") == f"{side}_hand_palm_link":
                 if elem.get("mesh") and elem.get("contype") != "0":
                     elem.set("name", f"{side}_dex3_palm_collision")
+                # Paint the palm and fingers, including the visible thumb pad.
+                for geom in elem.iter("geom"):
+                    geom.attrib.pop("rgba", None)
+                    geom.set("material", "dex3_graphite")
                 wrist.append(elem)
         for motor in dex.findall("actuator/motor"):
             if motor.get("joint").startswith(f"{side}_hand_"):
@@ -146,6 +192,7 @@ def _scene_model(robot, resources, anchors, table_size):
         mesh.set("file", str(Path(spec.modelfiledir) / spec.meshdir / mesh.get("file")))
     root.find("compiler").attrib.pop("meshdir", None)
     _add_dex3(root, resources)
+    _add_workcell_appearance(root)
     for name in OBJECTS:
         _add_object(root, name, resources, anchors[name])
     world = root.find("worldbody")
@@ -155,7 +202,7 @@ def _scene_model(robot, resources, anchors, table_size):
         name="ground",
         type="plane",
         size="0 0 1",
-        rgba="0.48 0.5 0.48 1",
+        material="workcell_floor",
         friction="1 0.005 0.0001",
     )
     pose = anchors["table"]
@@ -171,7 +218,7 @@ def _scene_model(robot, resources, anchors, table_size):
         condim="6",
         priority="10",
         friction="2 0.04 0.0005",
-        rgba="0.42 0.27 0.16 1",
+        material="workcell_table",
     )
     # Left eye at the identity camera offset in HUMANO's calibrated head-stereo rig.
     hand_camera = np.empty(4)
@@ -195,14 +242,6 @@ def _scene_model(robot, resources, anchors, table_size):
         pos="1.65 -2.35 1.75",
         xyaxes="0.746 0.666 0 -0.217 0.244 0.945",
         fovy="42",
-    )
-    ET.SubElement(
-        world,
-        "light",
-        pos="0 -1.5 3",
-        dir="0 0 -1",
-        directional="true",
-        castshadow="false",
     )
     model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
     # Four source-rate 5 ms physics steps for each 50 Hz tracker command. Elliptic

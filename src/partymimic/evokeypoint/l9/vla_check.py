@@ -1,5 +1,7 @@
 """Round-trip recorded L-9 actions through the deployed VLA chunk clock."""
 
+from itertools import repeat
+
 import numpy as np
 
 from ..ik import rotation
@@ -7,6 +9,16 @@ from ..skill import _interpolate
 from ..vla_chunk import CHUNK_FRAMES, decode_queued_chunk, encode_chunk
 
 _POSITION_BODIES = [0, 2, 3, 4, 5]
+
+
+def hold_last_vla_step(steps, ticks):
+    """Continue with the final decoded packet after the recorded chunk stream ends."""
+    final = None
+    for final in steps:
+        yield final
+    if final is None:
+        raise ValueError("A terminal hold requires at least one decoded step")
+    yield from repeat(final, ticks)
 
 
 def vla_command_steps(

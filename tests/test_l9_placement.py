@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 
 from partymimic.evokeypoint.l9.placement import (
+    apple_centering_offsets,
     apple_grasp_offsets,
     apple_release_offsets,
     wrist_phase_ids,
@@ -12,6 +13,22 @@ from partymimic.evokeypoint.l9.placement import (
 
 
 class OfflinePlacementTest(unittest.TestCase):
+    def test_centering_offsets_only_the_active_wrist_toward_the_measured_apple(self):
+        pose = np.zeros((6, 7))
+        pose[:, 3] = 1
+        # Turn the across-finger Z axis into world X.
+        pose[3, 3:] = [np.sqrt(0.5), 0, np.sqrt(0.5), 0]
+        command = np.repeat(pose[None], 120, axis=0)
+        rows = [{"actual": pose, "apple": np.array([0.037, 0, 0, 1, 0, 0, 0])} for _ in command]
+        offsets, report = apple_centering_offsets(
+            command, rows, 55, 105, 22, 1, (np.zeros(3), np.array([0, 0, 1])),
+        )
+        self.assertAlmostEqual(report["initial_lateral_error_m"], 0.037)
+        np.testing.assert_allclose(offsets[55, 1], [0.022, 0, 0], atol=1e-10)
+        np.testing.assert_array_equal(offsets[:, 0], 0)
+        np.testing.assert_array_equal(offsets[:23], 0)
+        np.testing.assert_array_equal(offsets[97:], 0)
+
     def test_release_moves_apple_towards_pocket_and_preserves_other_wrist(self):
         release = 45
         # Basket x faces world y. Local (-0.104, -0.025, 0.116) -> world.

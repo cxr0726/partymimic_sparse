@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from partymimic.evokeypoint.l9.vla_check import vla_command_steps
+from partymimic.evokeypoint.l9.vla_check import hold_last_vla_step, vla_command_steps
 from partymimic.evokeypoint.vla_chunk import ACTION_CONTRACT, ReplayChunkSource
 
 
@@ -24,6 +24,21 @@ def _reference(length):
 
 
 class VlaScheduleTest(unittest.TestCase):
+    def test_observation_hold_does_not_change_the_chunk_clock(self):
+        raw, hand, measured = _reference(54)
+        headings = iter(measured[::15])
+        audit = {}
+        steps = vla_command_steps(
+            raw, hand, lambda: next(headings), execute=15, future=10, blend=4, audit=audit,
+        )
+        commands = list(hold_last_vla_step(steps, 70))
+        self.assertEqual(len(commands), len(raw) + 70)
+        self.assertEqual(audit["chunks"], 4)
+        np.testing.assert_array_equal([act for _, act in commands[:len(raw)]], hand)
+        for packet, hands in commands[len(raw):]:
+            np.testing.assert_array_equal(packet, commands[len(raw) - 1][0])
+            np.testing.assert_array_equal(hands, hand[-1])
+
     def test_50_15_and_50_20_rebase_and_pad_controller_window(self):
         raw, hand, measured = _reference(51)
         for execute in (15, 20):

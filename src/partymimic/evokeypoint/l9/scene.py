@@ -19,6 +19,7 @@ from ..scene import (
     HAND_KP,
     SIDES,
     _add_dex3,
+    _add_workcell_appearance,
     _numbers,
 )
 
@@ -102,6 +103,7 @@ def _l9_scene_model(robot, resources, anchors, table_size):
         mesh.set("file", str(Path(spec.modelfiledir) / spec.meshdir / mesh.get("file")))
     root.find("compiler").attrib.pop("meshdir", None)
     _add_dex3(root, resources)
+    _add_workcell_appearance(root)
     for name in ("apple", "basket"):
         _add_l9_object(root, name, resources, anchors[name])
     world = root.find("worldbody")
@@ -111,7 +113,7 @@ def _l9_scene_model(robot, resources, anchors, table_size):
         name="ground",
         type="plane",
         size="0 0 1",
-        rgba="0.48 0.5 0.48 1",
+        material="workcell_floor",
         friction="1 0.005 0.0001",
     )
     pose = anchors["table"]
@@ -127,7 +129,7 @@ def _l9_scene_model(robot, resources, anchors, table_size):
         condim="6",
         priority="10",
         friction="2 0.04 0.0005",
-        rgba="0.42 0.27 0.16 1",
+        material="workcell_table",
     )
     hand_camera = np.empty(4)
     mj.mju_mulQuat(
@@ -150,14 +152,6 @@ def _l9_scene_model(robot, resources, anchors, table_size):
         pos="-2.25 -1.85 1.65",
         xyaxes="0.62 -0.785 0 0.34 0.27 0.90",
         fovy="44",
-    )
-    ET.SubElement(
-        world,
-        "light",
-        pos="-0.5 -1.5 3",
-        dir="0.2 0.3 -1",
-        directional="true",
-        castshadow="false",
     )
     model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
     model.opt.timestep = 0.005

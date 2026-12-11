@@ -1,9 +1,80 @@
-"""Offline refinements from an L-9 physical replay near apple release."""
+"""Offline refinements of apple grasp and release from an L-9 physical replay."""
 
+import mujoco as mj
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from ..ik import rotation
+from ..scene import HAND_CLOSED, SIDES
 from ..skill import _quintic
+from ..walking import _angle_difference, _yaw
+
+
+def apple_grasp_span_geometry(scene, side):
+    """Locate the Dex3 grasp cavity and across-finger axis in the wrist frame."""
+    model = scene.model
+    data = mj.MjData(model)
+    data.qpos[scene.hand_q[side]] = 0.5 * HAND_CLOSED[side]
+    mj.mj_kinematics(model, data)
+    hand = SIDES[side]
+    wrist = data.body(f"{hand}_wrist_yaw_link")
+    pads = []
+    for finger in ("thumb_2", "index_1", "middle_1"):
+        body = model.body(f"{hand}_hand_{finger}_link").id
+        collision = (model.geom_bodyid == body) & (model.geom_contype != 0)
+        pads.append(data.geom_xpos[collision].mean(axis=0))
+    thumb, index, middle = pads
+    basis = wrist.xmat.reshape(3, 3).T
+    center = basis @ (0.5 * thumb + 0.25 * (index + middle) - wrist.xpos)
+    direction = basis @ (index - middle)
+    return center, direction / np.linalg.norm(direction)
+
+
+def apple_grasp_span_error(rows, grasp, side, geometry):
+    """Measure signed apple offset across the hand before the closing command."""
+    center, local_span = geometry
+    samples = rows[max(0, grasp - 6) : grasp]
+    wrist = np.stack([row["actual"][2 + side] for row in samples])
+    apple = np.stack([row["apple"][:3] for row in samples])
+    orientations = rotation(wrist[:, 3:])
+    planar_span = orientations.apply(local_span)[:, :2]
+    lengths = np.linalg.norm(planar_span, axis=1)
+    if np.min(lengths) < 0.5:
+        return None
+    planar_span /= lengths[:, None]
+    delta = apple[:, :2] - wrist[:, :2] - orientations.apply(center)[:, :2]
+    error = float(np.median(np.sum(delta * planar_span, axis=1)))
+    return error, planar_span[-1]
+
+
+def apple_centering_offsets(command, rows, grasp, release, earliest, side, geometry):
+    approach = apple_grasp_span_error(rows, grasp, side, geometry)
+    if approach is None:
+        return None, {"reason": "span_axis_nearly_vertical"}
+    error, direction = approach
+    diagnostics = {"initial_lateral_error_m": error}
+    if abs(error) <= 0.010:
+        return None, {**diagnostics, "reason": "already_centered"}
+
+    start = max(earliest, grasp - 38)
+    ready = grasp - 8
+    leave = min(grasp + 45, release - 8)
+    hold = min(grasp + 16, leave - 1)
+    if start >= ready or hold < grasp:
+        return None, {**diagnostics, "reason": "insufficient_pregrasp_window"}
+
+    # The tracker's planar reference can carry a separate origin. Rotate the
+    # measured correction into its heading, without using the world XY gap.
+    yaw = _angle_difference(_yaw(command[grasp - 1, 0]), _yaw(rows[grasp - 1]["actual"][0]))
+    shift = Rotation.from_euler("z", yaw).apply(
+        np.r_[np.clip(0.8 * error, -0.022, 0.022) * direction, 0.0],
+    )
+    ticks = np.arange(len(command))
+    rise = _quintic(np.clip((ticks - start) / (ready - start), 0.0, 1.0))
+    fall = 1 - _quintic(np.clip((ticks - hold) / (leave - hold), 0.0, 1.0))
+    offsets = np.zeros((len(command), 2, 3))
+    offsets[:, side] = (rise * fall)[:, None] * shift
+    return offsets, {**diagnostics, "requested_wrist_shift_m": shift.tolist(), "start_frame": start}
 
 
 def apple_release_offsets(rows, release, side):

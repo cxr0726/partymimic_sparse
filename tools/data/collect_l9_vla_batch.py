@@ -118,8 +118,10 @@ def run_one_case(
     cpu_fallback: bool = False,
     basket_arrival_tol_m: float | None = None,
     settled_delivery: bool = False,
+    center_apple_grasp: bool = False,
 ) -> dict[str, Any]:
     from partymimic.evokeypoint.l9.collector import (
+        SETTLED_DELIVERY_AUDIT_ONLY_TICKS,
         SETTLED_DELIVERY_EXTRA_TICKS,
         _collect_with_basket_fallback,
         collect_l9,
@@ -155,11 +157,15 @@ def run_one_case(
             if is_cuda != (_runtime.predictor is not None and not cpu_fallback):
                 return result(False, report, "existing_report_has_different_backend", resumed=True)
             expected_hold_ticks = SETTLED_DELIVERY_EXTRA_TICKS if settled_delivery else 0
+            expected_audit_ticks = SETTLED_DELIVERY_AUDIT_ONLY_TICKS if settled_delivery else 0
             if (
                 bool(report.get("settled_delivery")) != settled_delivery
                 or report.get("delivery_hold_ticks", 0) != expected_hold_ticks
+                or report.get("delivery_audit_only_ticks", 0) != expected_audit_ticks
             ):
                 return result(False, report, "existing_report_has_different_delivery_gate", resumed=True)
+            if bool(report.get("center_apple_grasp")) != center_apple_grasp:
+                return result(False, report, "existing_report_has_different_apple_centering", resumed=True)
             if (
                 basket_arrival_tol_m is not None
                 and report.get("arrival", {}).get("xy_tolerance_m") != basket_arrival_tol_m
@@ -175,6 +181,7 @@ def run_one_case(
         collect_l9, _skills[case["episode"]], onnx, data_root, runtime=_runtime,
         use_cpu=cpu_fallback, basket_arrival_tol_m=basket_arrival_tol_m,
         settled_delivery=settled_delivery,
+        center_apple_grasp=center_apple_grasp,
         mode="plan_a", local_recovery=True, vla_check=True,
         save_reference=True, foot_audit=foot_audit,
         save_rejected_reference=save_rejected_reference, **layout_options(case),
@@ -219,6 +226,10 @@ def main() -> int:
     parser.add_argument(
         "--settled-delivery", action="store_true",
         help="Use the post-release occupancy, speed and short contact gap acceptance rule.",
+    )
+    parser.add_argument(
+        "--center-apple-grasp", action="store_true",
+        help="Test a measured lateral Dex3 wrist correction before apple closure.",
     )
     parser.add_argument(
         "--basket-arrival-tol-m", type=float,
@@ -350,6 +361,7 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
                         foot_audit=args.foot_audit, save_rejected_reference=args.save_rejected_reference,
                         cpu_fallback=retry, basket_arrival_tol_m=args.basket_arrival_tol_m,
                         settled_delivery=args.settled_delivery,
+                        center_apple_grasp=args.center_apple_grasp,
                     )
                     pending[future] = (case, retry, submitted)
                 peak_in_flight = max(peak_in_flight, len(pending))
@@ -395,6 +407,7 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
         "foot_audit": args.foot_audit,
         "basket_arrival_tol_m": args.basket_arrival_tol_m,
         "settled_delivery": args.settled_delivery,
+        "center_apple_grasp": args.center_apple_grasp,
         "wall_time_s": round(time.monotonic() - started, 2),
         "accepted_cases": [r["case"] for r in accepted_ordered],
         "accepted_run_dirs": [r["run_dir"] for r in accepted_ordered],
