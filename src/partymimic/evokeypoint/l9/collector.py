@@ -1106,21 +1106,55 @@ def _audit_vla_roundtrip(scene, controller, initial_state, command, hand, evalua
 
 
 class L9CollectionRuntime:
-    """Reuse a compiled scene and the frozen ONNX within one collector process."""
+    """Reuse a compiled scene and the selected learner within one collector process."""
 
-    def __init__(self):
+    def __init__(self, predictor=None):
+        self.predictor = predictor
         self._loaded = None
+        self._cpu = None
 
     def prepare(self, asset_root, anchors, table_size, onnx):
         key = Path(asset_root).resolve(), tuple(table_size), Path(onnx).resolve()
         if self._loaded is None or key != self._loaded[0]:
             scene = L9Scene(asset_root, anchors, table_size=table_size)
-            controller = Sparse5Controller(onnx, scene)
+            controller = Sparse5Controller(onnx, scene, predictor=self.predictor)
             self._loaded = key, scene, controller
         else:
             _, scene, controller = self._loaded
             scene.set_layout(anchors)
         return scene, controller
+
+    def cpu_controller(self, onnx, scene):
+        if self._cpu is None or self._cpu.scene is not scene:
+            self._cpu = Sparse5Controller(onnx, scene)
+        return self._cpu
+
+
+def _certify_cpu_reference(scene, controller, initial_state, windows, hand, evaluate, strict_table):
+    """Replay a GPU-generated command on the CPU target, with the original admission gates."""
+    started = time.perf_counter()
+    first = _replay_packets(scene, controller, initial_state, windows, hand)
+    second = _replay_packets(scene, controller, initial_state, windows, hand)
+    rows, _, forces, _ = first
+    task = evaluate(rows)
+    peak = float(forces.max(initial=0.0))
+    deterministic = _same_replay(first[:3], second[:3])
+    raw = bool(task["passed"] and deterministic and peak <= 1.0)
+    vla = _audit_vla_roundtrip(scene, controller, initial_state, windows[:, 0], hand, evaluate)
+    contacts_ok = not strict_table or (
+        task["peak_robot_table_N"] <= 1.0
+        and all(variant["robot_table_peak_50hz_N"] <= 1.0 for variant in vla["variants"].values())
+    )
+    return rows, {
+        "passed": raw and vla["passed"] and contacts_ok,
+        "raw_passed": raw,
+        "deterministic": deterministic,
+        "interfoot_peak_200hz_N": peak,
+        "strict_table_contacts_passed": contacts_ok,
+        "replay": task,
+        "vla_replay": vla,
+        "wall_time_s": round(time.perf_counter() - started, 3),
+    }
 
 
 def collect_l9(
@@ -1258,6 +1292,8 @@ def collect_l9(
 
     if runtime is None:
         runtime = L9CollectionRuntime()
+    if runtime.predictor is not None and (mode != "plan_a" or not vla_check):
+        raise ValueError("CUDA collection requires Plan A and both VLA replay horizons")
     scene, controller = runtime.prepare(asset_root, anchors, table_size, onnx)
     scene.reset(
         spawn_root,
@@ -3089,10 +3125,33 @@ def collect_l9(
                 scene, controller, initial_state, cmd_1d, hand, evaluate_roundtrip
             )
         report["vla_replay"] = vla_summary
-    if accepted and save_reference:
-        _save_accepted_reference(out, cmd_1d, q_1d, hand, replay_rows, vla_summary=vla_summary)
+    archive_rows, archive_vla = replay_rows, vla_summary
+    archive_passed = accepted
+    if runtime.predictor is not None:
+        report["search_backend"] = "torch_cuda_fp32"
+        report["cpu_certification"] = {"passed": False, "evaluated": False}
+        if accepted:
+            strict_table = (
+                corrective_diagnostics is not None or basket_selected or lift_clearance_selected
+                or basket_arrival_tol_m == 0.10
+            )
+            archive_rows, certification = _certify_cpu_reference(
+                scene, runtime.cpu_controller(onnx, scene), initial_state,
+                windows, hand, evaluate_roundtrip, strict_table,
+            )
+            certification["evaluated"] = True
+            gpu_xy = np.stack([row["actual"][0, :2] for row in replay_rows])
+            cpu_xy = np.stack([row["actual"][0, :2] for row in archive_rows])
+            certification["max_gpu_cpu_pelvis_gap_m"] = float(
+                np.linalg.norm(gpu_xy - cpu_xy, axis=-1).max()
+            )
+            report["cpu_certification"] = certification
+            archive_vla = certification["vla_replay"]
+        archive_passed = bool(vla_summary["passed"] and report["cpu_certification"]["passed"])
+    if archive_passed and save_reference:
+        _save_accepted_reference(out, cmd_1d, q_1d, hand, archive_rows, vla_summary=archive_vla)
         report["reference_1d"] = "reference_1d.npz"
-    if save_rejected_reference and not accepted and deterministic and fk_cert["passed"]:
+    if save_rejected_reference and not archive_passed and deterministic and fk_cert["passed"]:
         path = out / "rejected_reference_1d.npz"
         _write_reference(path, cmd_1d, q_1d, hand, replay_rows, {
             "vla_chunk_replay_passed": False,
@@ -3148,7 +3207,10 @@ def _collect_with_basket_fallback(run, out):
         "fallback_radius_m": fallback_radius,
         "border_attempts": borders,
     }
-    if not report["vla_replay"]["passed"] and borders:
+    if (
+        not (report["vla_replay"]["passed"] and report.get("cpu_certification", {}).get("passed", True))
+        and borders
+    ):
         fallback["attempted"] = True
         with TemporaryDirectory(prefix=".basket_fallback_", dir=out) as directory:
             candidate_dir = Path(directory)
@@ -3161,6 +3223,7 @@ def _collect_with_basket_fallback(run, out):
             ]
             if (
                 candidate["accepted"] and replay["passed"]
+                and candidate.get("cpu_certification", {}).get("passed", True)
                 and candidate["replay"]["peak_robot_table_N"] <= 1.0
                 and all(run["robot_table_peak_50hz_N"] <= 1.0 for run in replay["variants"].values())
             ):

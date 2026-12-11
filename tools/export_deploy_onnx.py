@@ -30,11 +30,12 @@ import torch.nn as nn
 
 import partymimic.networks as networks
 from partymimic.kinematics import Kinematics
-from partymimic.mdp import MDP, obs_dim, obs_err_dim
+from partymimic.mdp import MDP, obs_err_dim
 from partymimic.motion import CONTROL_DT, MotionLib, load_npz
-from partymimic.networks import Policy, policy_kwargs
-from partymimic.robot import get_robot
+from partymimic.networks import Policy
 from partymimic.rotations import mat_to_6d, mat_to_quat, mm3, mv3, quat_to_mat, quat_to_rotvec, so3_log, yaw_mat
+
+from partymimic.sparse5_deploy import DeploySparse5, load_deploy_policy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from deploy_yaml import build_blink, build_blink_robot, build_sparse5  # noqa: E402
@@ -103,66 +104,11 @@ class DeployBlink(nn.Module):
                        self.goal(ref_joint_pos, ref_root)).reshape(self.J)
 
 
-class DeploySparse5(nn.Module):
-    """--interface sparse5 policy on the keypoint poses ref_kp of frames f..f+W (W the farthest goal frame); the error
-    block is computed from the newest proprio step (joint encoders + default pose) and robot root orientation."""
-
-    def __init__(self, pi: Policy, hist: int, K: int, J: int, kin: Kinematics, kp: list[int], q0: list[float]):
-        super().__init__()
-        self.pi, self.H, self.K, self.W, self.J, self.kin, self.kp = pi, hist, K, K, J, kin, kp
-        self.register_buffer("q0", torch.tensor(q0, dtype=torch.float32))
-        self.register_buffer("sel", torch.arange(1, K + 1))
-
-    def _kp(self, ref_kp):
-        x = ref_kp.view(self.W + 1, len(self.kp), 7)
-        return x[..., :3], quat_to_mat(x[..., 3:])
-
-    def goal(self, ref_kp):
-        p, R = self._kp(ref_kp)
-        Ht = yaw_mat(R[0, 0]).transpose(-1, -2)
-        pf = mv3(Ht, p[self.sel] - p[0, 0])  # (K,6,3)
-        rf = mat_to_6d(mm3(Ht, R[self.sel]))  # (K,6,6)
-        return torch.cat((pf[:, 0], rf[:, 0], rf[:, 1], torch.cat((pf[:, 2:], rf[:, 2:]), -1).flatten(-2)), -1).reshape(1, -1)
-
-    def err(self, proprio, root_quat_hist, ref_kp):
-        q = proprio.view(self.H, P)[-1, : self.J] + self.q0
-        R = quat_to_mat(root_quat_hist.view(self.H, 8)[-1, :4])
-        bp, bR = self.kin.pose(mm3(yaw_mat(R).transpose(-1, -2), R), q, self.kp[1:])
-        p, Rk = self._kp(ref_kp)
-        Ht = yaw_mat(Rk[0, 0]).transpose(-1, -2)
-        rp, rR = mv3(Ht, p[0, 1:] - p[0, 0]), mm3(Ht, Rk[0, 1:])
-        e_R = so3_log(mm3(rR.transpose(-1, -2), bR))
-        return torch.cat(((bp - rp)[1:].flatten(), e_R[1:].flatten(), e_R[0]))
-
-    def obs(self, proprio, root_quat_hist, ref_kp):
-        qh = root_quat_hist.view(self.H, 8)
-        rel = mat_to_6d(mm3(quat_to_mat(qh[:, :4]).transpose(-1, -2), quat_to_mat(qh[:, 4:])))
-        e = self.err(proprio, root_quat_hist, ref_kp).expand(self.H, -1)  # the policy reads the newest step's only
-        return torch.cat((proprio.view(self.H, P), rel, e), -1).unsqueeze(0)
-
-    def forward(self, proprio, root_quat_hist, ref_kp):
-        return self.pi(self.obs(proprio, root_quat_hist, ref_kp), self.goal(ref_kp)).reshape(self.J)
-
-
 def load(ckpt: str) -> tuple[Policy, dict]:
     global SPEC, P
-    ck = torch.load(ckpt, map_location="cpu", weights_only=False)
-    a = ck["args"]
-    SPEC = get_robot(a.get("robot", "g1"))
+    pi, args, SPEC = load_deploy_policy(ckpt)
     P = 3 * len(SPEC.joint_names) + 6
-    if a.get("wm_contact", 0) or a.get("pi_arch", "mlp") != "mlp":
-        raise SystemExit("unsupported policy architecture")
-    widths = lambda key, default: tuple(int(x) for x in a.get(key, default).split(","))  # noqa: E731
-    J = len(SPEC.joint_names)
-    K = a["goal_frames"]
-    interface = a.get("interface", "joint")
-    from partymimic.motion import SPARSE5_FRAME
-
-    goal_dim = K * SPARSE5_FRAME if interface == "sparse5" else K * (15 + 2 * J)
-    pi = Policy(obs_dim(J, interface, a.get("obs_err", "none")), goal_dim, J, hist=a["hist"], enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
-                dec_hidden=widths("dec_hidden", "2048,1024,512,256"), **policy_kwargs(a, SPEC))
-    pi.load_state_dict(ck["pi"])
-    return pi.eval(), a
+    return pi, args
 
 
 def kp_window(motion: MotionLib, f: int, W: int) -> torch.Tensor:

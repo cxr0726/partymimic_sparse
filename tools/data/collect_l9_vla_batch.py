@@ -13,7 +13,7 @@ import sys
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from functools import partial
 from multiprocessing import get_context
 from pathlib import Path
@@ -77,6 +77,8 @@ def is_vla_accepted(run_dir: Path) -> tuple[bool, dict[str, Any] | None, str]:
         and variants.get("50_20", {}).get("passed")
     ):
         return False, report, "vla_replay_failed"
+    if not report.get("cpu_certification", {}).get("passed", True):
+        return False, report, "cpu_certification_failed"
     if not ref_path.is_file():
         return False, report, "missing_reference_npz"
     return True, report, "ok"
@@ -90,11 +92,16 @@ def _on_deadline(_signum, _frame):
     raise _CaseTimeout
 
 
-def _init_worker(skills):
+def _init_worker(skills, gpu_args):
     from partymimic.evokeypoint.l9.collector import L9CollectionRuntime
 
+    predictor = None
+    if gpu_args is not None:
+        from partymimic.evokeypoint.sparse5_gpu import connect_gpu_worker
+
+        predictor = connect_gpu_worker(gpu_args)
     global _skills, _runtime
-    _skills, _runtime = skills, L9CollectionRuntime()
+    _skills, _runtime = skills, L9CollectionRuntime(predictor)
     signal.signal(signal.SIGALRM, _on_deadline)
 
 
@@ -106,6 +113,7 @@ def run_one_case(
     onnx: Path,
     timeout: float,
     foot_audit: bool,
+    save_rejected_reference: bool,
 ) -> dict[str, Any]:
     from partymimic.evokeypoint.l9.collector import _collect_with_basket_fallback, collect_l9
 
@@ -134,6 +142,9 @@ def run_one_case(
     if (out_dir / "report.json").is_file():
         ok, report, reason = is_vla_accepted(out_dir)
         if report is not None:
+            is_cuda = report.get("search_backend") == "torch_cuda_fp32"
+            if is_cuda != (_runtime.predictor is not None):
+                return result(False, report, "existing_report_has_different_backend", resumed=True)
             return result(ok, report, reason, resumed=True)
 
     # A worker may have been interrupted before finishing the archive.
@@ -143,7 +154,8 @@ def run_one_case(
     run = partial(
         collect_l9, _skills[case["episode"]], onnx, data_root, runtime=_runtime,
         mode="plan_a", local_recovery=True, vla_check=True,
-        save_reference=True, foot_audit=foot_audit, **layout_options(case),
+        save_reference=True, foot_audit=foot_audit,
+        save_rejected_reference=save_rejected_reference, **layout_options(case),
     )
     with logfile.open("w", encoding="utf-8") as log, redirect_stdout(log), redirect_stderr(log):
         try:
@@ -178,9 +190,23 @@ def main() -> int:
     parser.add_argument("--onnx", type=Path, default=REPO / "results/humano_a3/sparse5.onnx")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--foot-audit", action="store_true", help="Also save per-frame sole diagnostics.")
+    parser.add_argument("--save-rejected-reference", action="store_true")
+    parser.add_argument(
+        "--sparse5-pt", type=Path,
+        help="Use a resident FP32 CUDA tracker for search, with independent CPU ONNX admission.",
+    )
+    parser.add_argument("--gpu-device", default="cuda:0")
+    parser.add_argument("--gpu-batch-wait-us", type=float, default=100.0)
+    parser.add_argument("--gpu-eager-geometry", action="store_true", help="Capture unfused geometry in CUDA Graph.")
     args = parser.parse_args()
     if min(args.target, args.workers, args.timeout) <= 0 or not math.isfinite(args.timeout):
         parser.error("--target, --workers and --timeout must be positive")
+    if not 0 <= args.gpu_batch_wait_us <= 1000:
+        parser.error("--gpu-batch-wait-us must be in [0, 1000]")
+    if args.sparse5_pt is not None:
+        args.sparse5_pt = args.sparse5_pt.resolve()
+        if not args.sparse5_pt.is_file():
+            parser.error("--sparse5-pt must exist")
 
     cases = load_cases(args.manifest, None)
     if len(cases) < args.target:
@@ -223,9 +249,25 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
     cursor = 0
     wave = 0
 
-    with ProcessPoolExecutor(
-        max_workers=min(args.workers, args.target), mp_context=get_context("spawn"),
-        initializer=_init_worker, initargs=(skills,),
+    workers = min(args.workers, args.target)
+    ctx = get_context("spawn")
+    service = nullcontext()
+    if args.sparse5_pt is not None:
+        import yaml
+
+        from partymimic.evokeypoint.l9.collector import FUTURE
+        from partymimic.evokeypoint.sparse5_gpu import Sparse5GpuService
+
+        cfg = yaml.safe_load(onnx.with_suffix(".yaml").read_text())
+        history = cfg["observation"]["proprio"]["proprio"]["history_steps"]
+        widths = (history * 93, history * 8, (FUTURE + 1) * 42)
+        service = Sparse5GpuService(
+            ctx, workers, args.sparse5_pt, onnx, args.gpu_device, widths,
+            args.gpu_batch_wait_us * 1e-6, not args.gpu_eager_geometry,
+        )
+    with service as gpu, ProcessPoolExecutor(
+        max_workers=workers, mp_context=ctx, initializer=_init_worker,
+        initargs=(skills, None if gpu is None else gpu.worker_args),
     ) as pool:
         while cursor < len(cases):
             accepted = sum(r["vla_accepted"] for r in results_by_case.values())
@@ -250,6 +292,7 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
                     onnx=onnx,
                     timeout=args.timeout,
                     foot_audit=args.foot_audit,
+                    save_rejected_reference=args.save_rejected_reference,
                 )
                 for case in batch
             ]
@@ -288,6 +331,13 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
         ],
         "results": ordered_results,
     }
+    if args.sparse5_pt is not None:
+        summary["gpu_inference"] = {
+            "checkpoint": str(args.sparse5_pt),
+            "device": args.gpu_device,
+            "batch_wait_us": args.gpu_batch_wait_us,
+            "service_stats": service.stats,
+        }
     summary_path = plan_dir.parent / "collection_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(

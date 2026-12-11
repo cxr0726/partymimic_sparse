@@ -1,4 +1,4 @@
-"""Frozen PartyMimic deploy-ONNX adapter for native MuJoCo at 50 Hz."""
+"""Frozen PartyMimic Sparse5 adapter for native MuJoCo at 50 Hz."""
 
 from pathlib import Path
 
@@ -10,7 +10,7 @@ from .scene import BODY_NAMES, A3Scene
 
 
 class Sparse5Controller:
-    def __init__(self, onnx: Path | str, scene: A3Scene):
+    def __init__(self, onnx: Path | str, scene: A3Scene, *, predictor=None):
         self.scene = scene
         onnx = Path(onnx)
         cfg = yaml.safe_load(onnx.with_suffix(".yaml").read_text())
@@ -27,13 +27,21 @@ class Sparse5Controller:
         np.testing.assert_allclose(
             [cfg["action_scale"][j] for j in scene.robot.joint_names], scene.scale
         )
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 1
-        options.inter_op_num_threads = 1
-        self.session = ort.InferenceSession(
-            str(onnx), options, providers=["CPUExecutionProvider"]
-        )
-        dims = {i.name: i.shape for i in self.session.get_inputs()}
+        if predictor is None:
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 1
+            options.inter_op_num_threads = 1
+            self.session = ort.InferenceSession(
+                str(onnx), options, providers=["CPUExecutionProvider"]
+            )
+            dims = {i.name: i.shape for i in self.session.get_inputs()}
+            predictor = self._onnx_action
+        else:
+            dims = {
+                name: [size]
+                for name, size in zip(("proprio", "root_quat_hist", "ref_kp"), predictor.widths, strict=True)
+            }
+        self.predict = predictor
         self.history = dims["proprio"][0] // 93
         self.future = dims["ref_kp"][0] // 42 - 1
         if dims != {
@@ -43,6 +51,11 @@ class Sparse5Controller:
         }:
             raise ValueError(f"Unexpected deploy input dimensions: {dims}")
         self.reset()
+
+    def _onnx_action(self, proprio, orientation, reference):
+        return self.session.run(["action"], {
+            "proprio": proprio, "root_quat_hist": orientation, "ref_kp": reference,
+        })[0]
 
     def reset(self):
         self.proprio = np.zeros((self.history, 93), np.float32)
@@ -92,12 +105,7 @@ class Sparse5Controller:
             self.orientations[:-1] = self.orientations[1:]
             self.proprio[-1] = proprio
             self.orientations[-1] = orientations
-        inputs = {
-            "proprio": self.proprio.ravel(),
-            "root_quat_hist": self.orientations.ravel(),
-            "ref_kp": ref.ravel(),
-        }
-        action = self.session.run(["action"], inputs)[0]
+        action = self.predict(self.proprio.ravel(), self.orientations.ravel(), ref.ravel())
         if not np.isfinite(action).all():
             raise FloatingPointError("Nonfinite sparse5 action")
         self.previous[:] = action

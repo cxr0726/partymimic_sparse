@@ -260,6 +260,11 @@ def _validate_run_for_vla_export(run_dir: Path) -> tuple[dict[str, Any], ReplayC
         raise ValueError(f"{run_dir.name} failed FK certificate")
     if float(report.get("interfoot_peak_200hz_N", 999.0)) > 1.0:
         raise ValueError(f"{run_dir.name} exceeded 1.0 N interfoot force")
+    if (
+        report.get("search_backend") == "torch_cuda_fp32"
+        and not report.get("cpu_certification", {}).get("passed")
+    ):
+        raise ValueError(f"{run_dir.name} must pass CPU ONNX certification before export")
     vla = report.get("vla_replay", {})
     variants = vla.get("variants", {})
     if not (
