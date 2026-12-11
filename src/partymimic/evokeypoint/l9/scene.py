@@ -33,6 +33,16 @@ BASKET_PLACE_TOL_M = 0.30
 BASKET_STABLE_Z_M = 0.095
 BASKET_INSIDE_HALF_EXTENTS = np.array([0.14, 0.11], dtype=float)
 BASKET_INSIDE_Z_RANGE = (-0.08, 0.18)
+APPLE_HAND_FREE_FORCE_N = 0.05
+
+
+def apple_center_inside_basket(local):
+    """Test the apple center in the basket frame, for one or many poses."""
+    return (
+        np.all(np.abs(local[..., :2]) <= BASKET_INSIDE_HALF_EXTENTS, axis=-1)
+        & (local[..., 2] >= BASKET_INSIDE_Z_RANGE[0])
+        & (local[..., 2] <= BASKET_INSIDE_Z_RANGE[1])
+    )
 
 
 def _add_l9_object(root, name, resources, pose):
@@ -382,9 +392,5 @@ class L9Scene:
         a_pos = self.data.body("apple").xpos
         b_rot = Rotation.from_quat(b_body.xquat, scalar_first=True).as_matrix()
         local = b_rot.T @ (a_pos - b_body.xpos)
-        inside = bool(
-            np.all(np.abs(local[:2]) <= BASKET_INSIDE_HALF_EXTENTS)
-            and BASKET_INSIDE_Z_RANGE[0] <= float(local[2]) <= BASKET_INSIDE_Z_RANGE[1]
-        )
-        hand_free = max(contacts["apple_left"], contacts["apple_right"]) <= 0.05
-        return bool(inside and contacts["apple_basket_contact"] and hand_free)
+        hand_free = max(contacts["apple_left"], contacts["apple_right"]) <= APPLE_HAND_FREE_FORCE_N
+        return bool(apple_center_inside_basket(local) and contacts["apple_basket_contact"] and hand_free)

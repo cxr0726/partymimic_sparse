@@ -2,7 +2,7 @@
 
 > **适用范围**：`EvoKeypoint-VLA` 模块 1 物理闭环数据引擎（重点覆盖 HUMANO L-9 `plan_a --local-recovery --vla-check` 采集链路，以及后续 A-3 与 `T1`–`T5` 批量合成与同步训练导出）。
 > **对应基线与源码快照**：基于 [EvoKeypoint_VLA_BlueprintA_v2_4_Handoff.md](EvoKeypoint_VLA_BlueprintA_v2_4_Handoff.md)、[docs/vla_handoff_1d_sliding_window.md](docs/vla_handoff_1d_sliding_window.md#L298-L310) 以及 `partymimic_sparse`（`agy-dev` @ `c516c37`）源码审计结果。
-> 第六节记录 `speed-up` 的实装和分项实测。前五节保留优化前的审计及估算。
+> 第六节记录 P0 实测，第七节记录六环境 CUDA 对照，第八节记录十二环境回退调度和稳定投递回归。前三节中的方案估算按对应实测复核。
 
 ---
 
@@ -173,7 +173,7 @@
 
 | 计算模块 | 是否推荐上 GPU | $B=1$ 串行上 GPU | 批量并行（$B=32\text{–}512$）上 GPU | 技术结论、最新工具与核心避坑点 |
 | :--- | :---: | :---: | :---: | :--- |
-| **1. `Sparse5` 底层策略推理（~9M 参数 MLP）** | **✅ 极强烈推荐（最高 ROI）** | 略快（CUDA Graph ~0.1 ms vs CPU 1.5–3.5 ms） | **🔥 100–300× 加速**（$B=32\text{–}64$ 单次 ~0.2 ms → **~3–6 µs/步**） | **最干净、零物理漂移的 GPU 切入点！** RTX 4070 SUPER（504 GB/s）与 RTX 4090（1,008 GB/s）显存带宽远超 CPU 主存。用 1 个常驻 PyTorch GPU 推理服务（`DeploySparse5` FP32 + CUDA Graph）聚合 16–32 个 CPU MuJoCo worker；且 [`Policy.encode(goal)`](src/partymimic/networks.py#L372-L374)（占 44% 权重）仅依赖参考轨迹，可整段一次性在 GPU 上预计算。 |
+| **1. `Sparse5` 底层策略推理（~9M 参数 MLP）** | 已实装原 `.pt` FP32 + CUDA Graph | 低延迟取决于合批、拷贝与进程间通信 | 大批量模型吞吐待测。12 槽对照实测平均 1.66 个有效请求/批 | MuJoCo 仍在 CPU 执行。GPU 与 ONNX 的浮点差异可改变落物接触，入库使用 CPU ONNX 复验。冻结参考的 `encode(goal)` 与 `kp2q(goal)` 可单独评估缓存。 |
 | **2. 全身约束 IK（`ik.py`）** | **⚠️ 先改 CPU，超大规模再考虑 GPU** | **❌ 变慢！**（$n=35$ 过小且时间串行，kernel launch 开销反超计算） | **✅ 批量可行**：**`cuPIQP`**（arXiv:2610.41021，GPU 批量内点法 QP，最高 16,384 并行）、**`PyRoKi`**（JAX 批量 LM，比 cuRobo 快 1.4–1.7×）、**`cuRoboV2`**、**`ReLU-QP`** | **关键判断**：在 CPU 上修掉双 `mj_forward` + 60% 废尾求解 + 换 `DAQP`/Cholesky 快通道后，单条 1,164 帧 IK 将从 ~5 s 暴降至 **~0.1–0.2 s**（占总耗时 <2%），**单卡采 200 条/任务完全无需为 IK 维护 GPU 求解栈**；仅当未来要一次性并行生成数千条轨迹候选时，才值得引入 `cuPIQP` 或 `PyRoKi`。 |
 | **3. MuJoCo 物理仿真（`L9Scene`）** | **⚠️ 有条件可行（`MuJoCo-Warp`）** | **❌ 变慢！**（官方文档明确 MJWarp 针对高吞吐而非低延迟） | **🔥 10–50× 总吞吐**（单卡 4090 并行 128–512 环境；项目 `uv.lock` 已含 `mujoco-warp==3.11.0` 与 `mjlab==1.6.0`） | **必须警惕的两大硬坑**：<br>① `mujoco_warp` **不支持 `noslip_iterations > 0`**（官方 GitHub Issue #87 已关闭且不计划实现，因 noslip 为串行 PGS 后处理），而 [`l9/scene.py`](src/partymimic/evokeypoint/l9/scene.py#L155-L157) 依赖 `elliptic + impratio=10 + noslip_iterations=2` 抑制 Dex3 抓苹果/提篮滑脱。<br>② `mujoco_warp` 为 **FP32**（CPU MuJoCo 为 FP64），凸包 narrowphase 与椭圆摩擦存在微小 parity 差异（Issue #1415/#1885/#2090），不能 1-bit 替代 CPU 确定性验收。<br>**可行路线**：① **GPU 批量粗筛 + CPU 精确过门**（4090 并行扫数百个布局×站位/步态/补步候选，仅胜出者过 1 遍 CPU 门）；或 ② 先实测将 `L9Scene` 物理统一为 **`pyramidal + noslip=0`**（与 [env.py](src/partymimic/env.py#L77-L86) 中 `PartyMimic` 训练配置完全一致），若 Dex3 抓握稳健则可直接全链路原生 GPU 并行。 |
 | **4. 视觉 RGB 渲染与导出（`vla_export.py`）** | **✅ 建议 GPU 渲染 + 硬编** | EGL 已在 GPU 渲染 | 多进程 EGL + `h264_nvenc` | 采数阶段已设 `MUJOCO_GL=disable` 不耗时；但导出 200+ 条 `640×360 @ 50Hz` MP4 时，改用 `h264_nvenc` 硬编并向量化 [vla_export.py](src/partymimic/evokeypoint/l9/vla_export.py#L596-L602) 的 `q01/q99` 双重循环可显著压缩导出时间。 |
@@ -194,7 +194,7 @@
 | **方案 B：从 `.pt` 重导动态 Batch ONNX** | 导出 `sparse5_batched.onnx`（可选拆 `encoder` / `decoder` 两个 ONNX） | 需换装 `onnxruntime-gpu`（或 TensorRT） | **✅ 支持批量**（拆分后可预计算 `z`） | 需保留纯 ONNX / C++ 跨语言部署契约 |
 | **方案 C：手头仅有一份 `sparse5.onnx`（无 `.pt`）** | ① 直接跑现成 `.onnx`（仅 `B=1`）；<br>② **推荐**：把 `.onnx` 权重直接读回 PyTorch 批量模型 | ① 换装 `onnxruntime-gpu`；<br>② 仅用 `onnx` 包读权重进现成 `torch` | ① ❌ 仅 `B=1`；<br>② **✅ 全部支持** | 暂时拿不到原 `.pt` 时的最佳替代 |
 
-- **方案 A 实施要点（最推荐）**：仓内已有 [`export_deploy_onnx.load()`](tools/export_deploy_onnx.py#L147-L165) 与原生支持 Batch + CUDA 的 [`Kinematics`](src/partymimic/kinematics.py#L18-L113)。仅需编写约 40 行 `BatchedDeploySparse5(nn.Module)`（将 [`DeploySparse5`](tools/export_deploy_onnx.py#L106-L145) 中的 `.view(self.W+1, ...)` 等改为前导 batch 维 `[B, ...]`，去掉 `.unsqueeze(0)`），在单张 GPU 上配合 `torch.cuda.CUDAGraph`（或 `torch.compile(mode="reduce-overhead")`）运行；对静态 1D 参考轨还可直接批量调用 [`pi.encode(goal)`](src/partymimic/networks.py#L372-L374) 预计算整轨 `z[0..T-1]`，推理循环只跑 Decoder。
+- **方案 A 实装**使用带前导 batch 维的 [`DeploySparse5`](src/partymimic/sparse5_deploy.py) 与单进程 CUDA Graph。冻结参考的 `encode(goal)` 和 `kp2q(goal)` 都可进一步评估预计算。缓存要匹配实际下发的完整前瞻窗口，实测本体特征继续逐帧计算。
 - **方案 B 实施要点（动态 Batch ONNX）**：基于上述 `BatchedDeploySparse5` 重新导出，传入动态 batch 轴并在推理端配合 `CUDAExecutionProvider` + `IOBinding`：
   ```python
   torch.onnx.export(
@@ -216,7 +216,7 @@
 - **方案 C 实施要点（无 `.pt` 复用现成 `.onnx`）**：现行 `sparse5.onnx` 仅含标准 `Linear + ELU + RunningNorm` 与运动学张量运算（无自定义算子，全部权重位于 `graph.initializer`），可直接解析 initializer 权重灌入 PyTorch `BatchedDeploySparse5`（或经 `onnx2torch` 转换），无需原 `.pt` 即可获得与方案 A 等同的批量 GPU 推理与 `z` 预计算能力。
 - **精度与验收两条实战铁律**：
   1. **坚持 FP32，不要盲目开 FP16/BF16**：`Sparse5` 仅 ~9M 参数（~35–46 MB），在 4070 SUPER / 4090 上 FP32 批量前向仅 ~0.2 ms、显存仅占几十 MB；保持 FP32 可把 GPU 与 CPU ONNX 的单步误差压在 $\sim 10^{-6}$。
-  2. **搜索走 GPU，终验对齐部署后端**：由于长时程复杂接触具混沌放大效应，极少数边界例可能因 $10^{-6}$ 浮点差异出现分叉，因此建议**候选搜索阶段全程跑 GPU 批量推理，胜出轨迹在最终入库门再用目标部署后端（如 CPU `sparse5.onnx`）跑 1 遍独立确定性复验**。
+  2. **搜索走 GPU，终验对齐部署后端**。胜出参考用 CPU `sparse5.onnx` 两次整轨复验确定性，并各跑一次 50/15 与 50/20。浮点差异对接触的影响见第七、八节。
 
 > **方案 A 已接入实验采集入口。** 同一份原始 `.pt` 由单个 GPU 进程加载，CPU worker 通过共享内存传送观测。当前实现使用固定大小的 CUDA Graph 和编译后的运动学，GPU 搜索、同后端确定性以及 CPU ONNX 入库复验详见第七节。本节的显存、批量吞吐和延迟数字是选型估算。
 
@@ -228,7 +228,7 @@
 
 ## 四、分优先级优化落地路线图
 
-按 **“收益 / 工程改动量”** 从高到低分三梯队推进；走完 P0 + P1 预计整体可提速 **8×–20×**（单条 206 s → ~10–25 s，16 核单卡等效吞吐 **~1–2 s/条**，采 200 条从 2.2 小时压至 **5–10 分钟**）：
+按实测收益安排后续工作。P0 和 FP32 CUDA 推理已经实现。十二环境运行的采集吞吐和单布局工作时间分别看第八节。早期的 `8×–20×`、`10–25 s/条` 与 `200 条 5–10 分钟` 均为规划估算，当前面板的实现收益以批次墙钟为准。
 
 ### P0（初版预计提速 3.5×–6×，本机组合复测 1.60×，见第六节）
 
@@ -249,18 +249,19 @@
    - 批量采 VLA 数据时默认关闭 `--foot-audit`（省去 `SoleMeasurements` 逐帧距离/雅可比与 gzip 落盘，仍保留 200 Hz `interfoot_force <= 1.0 N` 验收门）；
    - 任务清单按 `||start_offset_xy|| + ||table_offset_xy|| + |start_yaw_deg|` 降序提交（LPT 调度），消灭末尾长尾空转。
 
-### P1（1–2 天｜GPU 批量策略推理 + 替换 OSQP 求解器｜再提速 **2×–4×**：降到 ~10–25 s/条）
+### P1（CUDA 与同池回退已实现，后续优先减少物理重放）
 
 1. **`Sparse5` 底层策略迁移至常驻 GPU 批量推理服务**（[src/partymimic/evokeypoint/controller.py](src/partymimic/evokeypoint/controller.py)，模型选型与导出细节见 **§3.1 方案 A/B/C**）：
    - 优先按 **§3.1 方案 A** 直接用 PyTorch GPU 加载原 `.pt` 构建 `BatchedDeploySparse5`（FP32 + `torch.cuda.CUDAGraph`，零新依赖；无 `.pt` 时按方案 C 从现有 `sparse5.onnx` 读取权重灌入，或按方案 B 导出带 `dynamic_axes` 的 `sparse5_batched.onnx`）；
-   - 16–32 个 CPU MuJoCo worker 通过共享内存环形缓冲提交观测，服务端凑成 batch 一次前向（单步摊销 <10 µs），彻底释放 CPU 内存带宽；
-   - 进一步利用 [`Policy.encode(goal)`](src/partymimic/networks.py#L372-L374) 与本体状态无关的特性，对整条 1D 静态序列一次性在 GPU 上批量预计算 `z[0..T-1]`，推理步只跑 Decoder（再省 44% 算力）；
-   - 最终入库验收（L2734 & L2966）保留 CPU `sparse5.onnx` 复核选项，确保与现有部署契约 100% 一致。
+   - 当前 worker 用固定槽位的共享内存提交观测。实测批大小与合批等待影响后续收益，可扫 `--gpu-batch-wait-us` 并对照请求分布和验收质量。
+   - 进一步评估 [`Policy.encode(goal)`](src/partymimic/networks.py#L372-L374) 和 `kp2q(goal)` 的冻结参考缓存。
+   - CPU `sparse5.onnx` 继续独立复核。CPU 回退与 GPU 搜索共用工作进程池，拒收后可立即交给空闲进程。
 2. **用“Cholesky 快通道 + 对偶有效集稠密 QP”替换 OSQP**（[src/partymimic/evokeypoint/ik.py](src/partymimic/evokeypoint/ik.py#L300-L328)）：
    - 每帧先做 $35 \times 35$ 稠密 Cholesky 求解 $x_u = -P^{-1}q$ 并检查 $l \le C x_u \le u$，满足则直接精确返回；
    - 约束激活时调用 **`daqp`**（或 **`proxsuite` ProxQP dense**，或升级 MuJoCo 4.1 后直接调原生 C 接口 **`mujoco.mju_QP`**）并跨帧热启动有效集。单条布局总 IK 耗时压至 **< 1 s**，同时根除 `ep2_full_s304` 类 ADMM 收敛卡死。
-3. **物理与搜索策略精简**：
-   - [`L9Scene.step_ctrl`](src/partymimic/evokeypoint/l9/scene.py#L259-L271) 改用 `mj_step2` + `mj_step1` 消除第 5 次多余 `mj_forward`；
+3. **优先评估物理与搜索策略精简**。
+   - 优先复用更多候选的冻结前缀，对已经无法过门且无需保留救援状态的候选提前停止。
+   - 对 [`L9Scene.step_ctrl`](src/partymimic/evokeypoint/l9/scene.py) 的 `mj_forward` 做调用顺序实验，逐拍验证 implicitfast 状态、接触力及两个 Oracle 回放。
    - [`interfoot_force`](src/partymimic/evokeypoint/gait_metrics.py#L7-L17) 先按预计算足部 geom 掩码做向量化初筛，命中双脚接触才调 `mj_contactForce`；
    - 主循环搜索加入 Fail-Fast 早停（如到篮超差且不满足回滚前提时提前终止），并评估在 `plan_a` 中引入类似 `--dock-first` 的早期局部补步策略，将均值主尝试次数从 6.52 次压到 ~2–3 次。
 
@@ -374,6 +375,67 @@ GPU 搜索加 CPU 复验将墙钟缩短 39.28%，单条均值由 159.98 s 降至
 - `ep1_stress_01` 第 1,251 帧开始出现超过 1 mm 的苹果位置差，发生在放手之前。CPU 整轨曾达到连续 25 拍，末帧苹果位置仍在篮内几何范围，果篮接触力降为 0 N，GPU 对应帧约 0.677 N。同参考最大骨盆水平差约 1.41 mm。[冻结参考复验](results/humano_l9/sparse5_gpu_20261211/ep1_stress_01_frozen_replay.json)
 - `ep1_full_s401` 第 913 帧下发释放，第 919 帧苹果位置差超过 1 mm。两后端都在第 923 帧首次检测到果篮接触，随后弹跳路径分开。CPU 的苹果最终落至篮外，GPU 第 942 帧起保持篮内判定。同参考最大骨盆水平差仅 0.054 mm。[冻结参考复验](results/humano_l9/sparse5_gpu_20261211/ep1_full_s401_frozen_replay.json)
 
-加 `--gpu-cpu-fallback` 可在 GPU 批次结束后，只对缺少合格样本的布局用旧 CPU 采集器从初态重新搜索。GPU 的拒收报告和参考保留在原目录，CPU 回退产物置于 `cpu_fallback/plan_a`，合并后的可入库路径写入 `collection_summary_fallback.json`。对已完成的 GPU 输出目录执行补采时，2/2 回退成功，两条 NPZ 的 SHA-256 均与 CPU 基线对应布局一致。CPU 回退阶段用 113.34 s，含重新初始化和续跑检查的整次补采用 124.79 s。将两次运行相加为 664.14 s，比 CPU 基线节省 25.23%，即相同入库数量下吞吐快 1.34 倍。[CPU 回退汇总](results/humano_l9/sparse5_gpu_20261211/gpu/collection_summary_fallback.json)
+这轮六环境试验在 GPU 批次结束后执行 `--gpu-cpu-fallback`，用原 CPU 采集器从初态补采拒收布局。2/2 回退成功，两条 NPZ 的 SHA-256 均与 CPU 基线对应布局一致。CPU 回退阶段用 113.34 s，含重新初始化和续跑检查的整次补采用 124.79 s。将两次运行相加为 664.14 s，比 CPU 基线节省 25.23%，即相同入库数量下吞吐快 1.34 倍。当前参数的同池调度见第八节。[历史 CPU 回退汇总](results/humano_l9/sparse5_gpu_20261211/gpu/collection_summary_fallback.json)
 
 合并后的 31 条里，29 条来自 GPU 搜索，2 条来自 CPU 回退。以同一组布局的实测 CPU 轨迹比较，持篮 49 拍指令／实测骨盆 XY 位移向量误差的逐布局中位数在两种方案中都约为 3.12 cm。桌前操作时的世界系骨盆 XY 间距中位数为 CPU 基线 24.02 cm、组合 22.64 cm。三种 CPU 回放下，逐布局的触桌峰值变化均小于 0.00024 N。组合数据满足已有动作与物理验收，GPU 生成的 29 条参考文件与 CPU 基线存在数值差异。[逐布局对照](results/humano_l9/sparse5_gpu_20261211/per_layout.csv)
+
+## 八、十二环境同池回退与稳定投递（2026-12-11）
+
+`--gpu-cpu-fallback` 现在把拒收布局排到待执行队列前面。GPU 搜索和 CPU 重采共用一组常驻进程，`--workers` 是两类任务合计的环境数上限，默认 12。CPU 重采从原位姿重新搜索，复用该进程的 MuJoCo 模型和 CPU ONNX 会话。GPU 拒收报告保留在 `plan_a`，CPU 重采写入 `cpu_fallback/plan_a`，合并后的入库记录在 `collection_summary_fallback.json`。
+
+`--settled-delivery` 为采集验收实验选项。规划和候选筛选仍使用原来的时序和谓词。在选定的一维参考之后重复 120 拍末端指令及其 FK 见证，提供 2.40 s 稳定观察，并对整条长参考执行确定性、FK、整轨和两种分块验收。重复指令也写入训练参考。终点窗为脱手指令后最近 0.30 s 的 16 次观测，篮子须一直在桌上，苹果中心须一直在篮坐标系几何范围内，手对苹果的力须 ≤ 0.05 N。相邻两组各 8 帧的篮内平均位置用于计算相对速度，门限为 0.03 m/s，窗内任意两点的相对位移最多 2 cm。短暂失接最多连续两拍。各时域同时报告同一条回放的旧接触规则结果。
+
+先导试验发现，在候选搜索里使用稳定门限会改变部分到站和抓取解。只有 0.80 s 的定长观察也仍有多条轨迹在篮内滚动。对旧调度的 31 条合格参考逐时域复放，追加 1.80 s 后还有两个时域超过稳定门限。`ep2_bsk_yawL` 的 CPU 50/20 在 0.30 s 窗内移动了 5.4 cm，追加 2.40 s 后已停稳。`ep1_full_s401` 旧 GPU 参考的 CPU 50/15 在加长观察后依然落在篮外。这两类结果分别由速度与几何连续性识别。 [冻结参考观测](results/humano_l9/speed_up_eager_settled_20261211/motion_traces_extended)
+
+### 同一面板的采集墙钟
+
+Intel Core i7-14700K、RTX 4070 SUPER，合并同一组 31 个固定布局。每轮 12 个环境，关闭视频与视觉导出。下表的回放通过数以最终 CPU ONNX 目标为准。
+
+| 配置 | 批次墙钟 | GPU 产物直接入库 | CPU 回退通过 | 最终 CPU 整轨 / 50/15 / 50/20 |
+| --- | ---: | ---: | ---: | --- |
+| 未优化 CPU `37fda02` | 1134.44 s | — | — | 31 / 31 / 31 |
+| 四项 P0，CPU ONNX | 742.98 s | — | — | 31 / 31 / 31 |
+| GPU + 批末 CPU 回退，旧投递验收 | 508.70 s | 30/31 | 1/1 | 31 / 31 / 31 |
+| GPU + 同池 CPU 回退，旧投递验收 | 422.82 s | 30/31 | 1/1 | 31 / 31 / 31 |
+| GPU + 同池 CPU 回退，稳定投递验收 | **481.67 s** | **30/31** | **1/1** | **31 / 31 / 31** |
+
+只改调度使相同验收的墙钟减少 85.88 s（16.9%），31 条训练 NPZ 的 SHA-256 与批末回退逐例一致。`ep1_full_s401` 在 114.35 s 被 CPU 50/15 拒收并由同一个 worker 接手回退，303.45 s 通过。回退本身在并发下耗时 189.10 s，完全重叠在 GPU 批次内，最后一条 GPU 任务在 419.53 s 结束。日志记录的最大在途任务为 12，结果来自 12 个不同的 worker PID。两轮最终归档均使用 8 cm 篮前门限，200 Hz 双脚互碰为 0 N。 [原十二环境对照](results/humano_l9/gpu12_contact_audit_20261211/timing_and_regression_summary.json) · [同池回退对照](results/humano_l9/speed_up_eager_settled_20261211/eager_strict/collection_summary_fallback.json)
+
+稳定验收比同池旧验收多用 58.85 s（13.9%），比批末回退的旧实现少用 27.03 s（5.3%）。稳定验收在 GPU 搜索的三个时域均为 31/31，GPU 参考的第一轮 CPU 复验为 31/30/31。唯一回退由同一 worker 在 125.92 s 接手，333.57 s 通过，最后的其他 GPU 布局在 478.38 s 完成。最终 31 条的 FK、确定性均通过，全部使用 8 cm 篮前半径，无双脚互碰。三种 CPU 回放合计触桌峰值约 4.823 N，与旧对照一致。在同一条加长后的回放上，旧投递谓词也达到 31/31、31/31 和 31/31。 [三组结果](results/humano_l9/speed_up_eager_settled_20261211/panel_comparison.json) · [逐布局](results/humano_l9/speed_up_eager_settled_20261211/per_layout_comparison.csv)
+
+31 条参考的旧控制帧、FK 见证和整轨 CPU 实测骨盆前缀逐条一致，只有末端多出 120 拍恒定指令。样本中位长度由 1069 帧增至 1189 帧。 [参考前缀对拍](results/humano_l9/speed_up_eager_settled_20261211/reference_prefix_validation.json)
+
+### 重点布局
+
+- `ep1_stress_01` 在新批次原地延长原参考，GPU 参考经 CPU 的整轨、50/15、50/20 都直接通过。三个 CPU 时域各有 16/16 帧保持脱手和篮内几何，最大的平滑相对速度约 0.048 cm/s。
+- `ep1_full_s401` 的 GPU 参考在 CPU 50/15 仍有 0/16 帧在篮且脱手。苹果已在篮外停稳，速度低也不能过门。切到 CPU 从初态重采后，三个时域各有 16/16 帧通过连续在篮和脱手检查。 [重点布局明细](results/humano_l9/speed_up_eager_settled_20261211/per_layout_comparison.json)
+
+对历史冻结参考另做同起点的 CPU 复验。六槽 `ep1_stress_01` 在旧末帧接触为 0，追加保持后三个时域都满足稳定验收。六槽 `ep1_full_s401` 的整轨和十二槽同布局的 50/15 均真正落在篮外，追加保持后仍拒收。L-9 的 56 项测试和 Sparse5 批量对拍测试均通过。 [历史冻结参考复验](results/humano_l9/speed_up_eager_settled_20261211/frozen_delivery_comparison.json)
+
+### 复现
+
+以下命令按 [L-9 交接文档](docs/vla_handoff_1d_sliding_window.md#31-布局复现) 的顺序合并固定清单。显式传入 0.08 m 固定篮前半径，整批使用同一个门限。
+
+```bash
+PANEL=results/humano_l9/plan_a_settled_panel.json
+.venv/bin/python - "$PANEL" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+paths = [Path(f"manifests/humano_l9_{kind}_validation.json") for kind in ("module1", "extended")]
+cases = [case for path in paths for case in json.loads(path.read_text())]
+assert len(cases) == len({case["case"] for case in cases}) == 31
+output = Path(sys.argv[1])
+output.parent.mkdir(parents=True, exist_ok=True)
+output.write_text(json.dumps(cases, indent=2) + "\n")
+PYTHON
+CKPT=logs/g1_sparse5_flat_bones_reset32_pd20_lag02_std1_200k_s0/ckpt_200000.pt
+.venv/bin/python -u tools/data/collect_l9_vla_batch.py \
+  --manifest "$PANEL" --target 31 --workers 12 --timeout 2400 \
+  --sparse5-pt "$CKPT" --gpu-cpu-fallback --basket-arrival-tol-m 0.08 \
+  --settled-delivery --save-rejected-reference \
+  --out results/humano_l9/plan_a_settled_delivery
+```
+
+复现旧投递门限对照时，省略 `--settled-delivery` 并使用独立输出目录。

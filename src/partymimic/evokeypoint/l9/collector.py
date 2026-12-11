@@ -28,6 +28,8 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from partymimic.motion import CONTROL_DT
+
 from ..controller import Sparse5Controller
 from ..foot_audit import SoleMeasurements, write_foot_frames
 from ..gait_metrics import foot_alignment, interfoot_force
@@ -49,12 +51,17 @@ from .replay import (
     save_online_reference,
     sliding_windows,
 )
-from .scene import L9Scene
+from .scene import APPLE_HAND_FREE_FORCE_N, L9Scene, apple_center_inside_basket
 
 FUTURE = 10
 HOLD_SUCCESS_TICKS = 10
 LIFT_SETTLE_TICKS = 36
 SETTLE_TAIL_TICKS = 45
+SETTLED_DELIVERY_EXTRA_TICKS = 120
+SETTLED_DELIVERY_WINDOW_TICKS = 15
+SETTLED_DELIVERY_MAX_SPEED_MPS = 0.03
+SETTLED_DELIVERY_MAX_TRAVEL_M = 0.02
+SETTLED_DELIVERY_MAX_CONTACT_GAP_TICKS = 2
 # Safer nominal table shift (+15 cm along +X) gives ~25 cm basket-to-table clearance on lift.
 DEFAULT_TABLE_OFFSET_XY = (0.15, 0.0)
 # Compact L-9 pre-basket handoff (0.24 s bridge + <= 0.06 s Stage 1a lead) removes the
@@ -906,11 +913,61 @@ def _observe(scene: L9Scene):
         "apple_left_N": c["apple_left"],
         "apple_right_N": c["apple_right"],
         "apple_basket_N": c["apple_basket"],
+        "apple_basket_contact": c["apple_basket_contact"],
         "robot_table_N": c["robot_table_N"],
         "unexpected_robot_N": c["unexpected_robot_force"],
         "basket_on_table": b_ok,
         "apple_in_basket": a_ok,
     }
+
+
+def _settled_apple_delivery(rows, baskets, apples, release_frame):
+    # Use one more observation than control intervals. Observation f precedes action f.
+    count = SETTLED_DELIVERY_WINDOW_TICKS + 1
+    first = max(release_frame + 1, len(rows) - count)
+    tail = rows[first:]
+    if len(tail) < count:
+        return {"passed": False, "held": False, "window_observations": len(tail)}
+
+    basket_rot = Rotation.from_quat(baskets[first:, 3:], scalar_first=True)
+    local = basket_rot.inv().apply(apples[first:, :3] - baskets[first:, :3])
+    hand_free_and_placed = [
+        row["basket_on_table"]
+        and max(row["apple_left_N"], row["apple_right_N"]) <= APPLE_HAND_FREE_FORCE_N
+        for row in tail
+    ]
+    inside = apple_center_inside_basket(local) & hand_free_and_placed
+    held = bool(inside.all())
+    midpoint = count // 2
+    drift = local[midpoint:].mean(axis=0) - local[:midpoint].mean(axis=0)
+    speed = float(np.linalg.norm(drift) / (midpoint * CONTROL_DT))
+    # Bound the excursion as well, so a large bounce cannot pass on low net drift.
+    travel = float(np.linalg.norm(local[:, None] - local[None, :], axis=-1).max())
+    terminal_speed = float(np.linalg.norm(local[-1] - local[-2]) / CONTROL_DT)
+    contact = [row["apple_basket_contact"] for row in tail]
+    contact_indices = np.flatnonzero([True, *contact, True])
+    max_gap = int(np.diff(contact_indices).max()) - 1
+    return {
+        "passed": (
+            held
+            and speed <= SETTLED_DELIVERY_MAX_SPEED_MPS
+            and travel <= SETTLED_DELIVERY_MAX_TRAVEL_M
+            and max_gap <= SETTLED_DELIVERY_MAX_CONTACT_GAP_TICKS
+        ),
+        "held": held,
+        "window_observations": len(tail),
+        "inside_and_free_observations": int(inside.sum()),
+        "contact_observations": int(sum(contact)),
+        "longest_contact_gap_ticks": max_gap,
+        "terminal_relative_speed_mps": terminal_speed,
+        "averaged_relative_speed_mps": speed,
+        "window_relative_travel_m": travel,
+    }
+
+
+def _with_delivery_hold(sequence):
+    """Repeat the frozen endpoint without changing the original lookahead windows."""
+    return np.concatenate((sequence, np.repeat(sequence[-1:], SETTLED_DELIVERY_EXTRA_TICKS, axis=0)))
 
 
 def _evaluate_l9(
@@ -924,6 +981,7 @@ def _evaluate_l9(
     carry_span: tuple[int, int] = (0, 0),
     *,
     min_basket_apple_clearance_m: float = 0.0,
+    apple_release_frame: int | None = None,
 ):
     actual = np.stack([r["actual"] for r in rows])
     baskets = np.stack([r["basket"] for r in rows])
@@ -1022,6 +1080,16 @@ def _evaluate_l9(
         checks["basket_apple_clearance"] = bool(
             settled_basket_apple_dist_m >= float(min_basket_apple_clearance_m)
         )
+    delivery = {}
+    if apple_release_frame is not None:
+        settled = (
+            _settled_apple_delivery(rows, baskets, apples, apple_release_frame)
+            if finite else {"passed": False, "held": False}
+        )
+        delivery = {"legacy_contact_task_passed": all(checks.values()), "settled_delivery": settled}
+        checks["apple_in_basket"] = settled["passed"]
+        checks.pop("l9_hold_10_ticks")
+        checks["settled_delivery_hold"] = settled["held"]
     return {
         "passed": all(checks.values()),
         "checks": checks,
@@ -1039,6 +1107,7 @@ def _evaluate_l9(
         "final_apple_xyz": apples[-1, :3].tolist(),
         "min_pelvis_height_m": float(actual[:, 0, 2].min()),
         "peak_robot_table_N": float(max(r["robot_table_N"] for r in rows)),
+        **delivery,
     }
 
 
@@ -1097,6 +1166,11 @@ def _audit_vla_roundtrip(scene, controller, initial_state, command, hand, evalua
             "success_hold_ticks": task["max_success_hold_ticks"],
             **metrics,
         }
+        if "settled_delivery" in task:
+            reports[f"50_{execute}"].update(
+                settled_delivery=task["settled_delivery"],
+                legacy_contact_passed=bool(task["legacy_contact_task_passed"] and peak <= 1 and bridge_ok),
+            )
     return {
         "contract": ACTION_CONTRACT,
         "evaluated": True,
@@ -1112,17 +1186,22 @@ class L9CollectionRuntime:
         self.predictor = predictor
         self._loaded = None
         self._cpu = None
+        self._gpu = None
 
-    def prepare(self, asset_root, anchors, table_size, onnx):
+    def prepare(self, asset_root, anchors, table_size, onnx, *, use_cpu=False):
         key = Path(asset_root).resolve(), tuple(table_size), Path(onnx).resolve()
         if self._loaded is None or key != self._loaded[0]:
             scene = L9Scene(asset_root, anchors, table_size=table_size)
-            controller = Sparse5Controller(onnx, scene, predictor=self.predictor)
-            self._loaded = key, scene, controller
+            self._loaded = key, scene
+            self._cpu = self._gpu = None
         else:
-            _, scene, controller = self._loaded
+            _, scene = self._loaded
             scene.set_layout(anchors)
-        return scene, controller
+        if use_cpu or self.predictor is None:
+            return scene, self.cpu_controller(onnx, scene)
+        if self._gpu is None:
+            self._gpu = Sparse5Controller(onnx, scene, predictor=self.predictor)
+        return scene, self._gpu
 
     def cpu_controller(self, onnx, scene):
         if self._cpu is None or self._cpu.scene is not scene:
@@ -1131,7 +1210,7 @@ class L9CollectionRuntime:
 
 
 def _certify_cpu_reference(scene, controller, initial_state, windows, hand, evaluate, strict_table):
-    """Replay a GPU-generated command on the CPU target, with the original admission gates."""
+    """Replay a GPU-generated command on the CPU target with the selected admission gates."""
     started = time.perf_counter()
     first = _replay_packets(scene, controller, initial_state, windows, hand)
     second = _replay_packets(scene, controller, initial_state, windows, hand)
@@ -1190,6 +1269,8 @@ def collect_l9(
     foot_audit: bool = True,
     video: bool = False,
     runtime: L9CollectionRuntime | None = None,
+    use_cpu: bool = False,
+    settled_delivery: bool = False,
 ):
     """Generate L-9 feedback packets or select a certified open-loop sequence."""
     if mode not in ("online", "plan_a", "plan_a_rigid"):
@@ -1209,6 +1290,8 @@ def collect_l9(
         raise ValueError("Online capture requires mode=online")
     open_loop = mode != "online"
     rigid = mode == "plan_a_rigid"
+    if settled_delivery and not open_loop:
+        raise ValueError("Settled delivery requires a frozen Plan A reference")
     if (save_reference or save_rejected_reference) and not open_loop:
         raise ValueError("Training commands require a sliding-window acceptance gate")
     if rounds is None:
@@ -1292,9 +1375,10 @@ def collect_l9(
 
     if runtime is None:
         runtime = L9CollectionRuntime()
-    if runtime.predictor is not None and (mode != "plan_a" or not vla_check):
+    use_cuda = runtime.predictor is not None and not use_cpu
+    if use_cuda and (mode != "plan_a" or not vla_check):
         raise ValueError("CUDA collection requires Plan A and both VLA replay horizons")
-    scene, controller = runtime.prepare(asset_root, anchors, table_size, onnx)
+    scene, controller = runtime.prepare(asset_root, anchors, table_size, onnx, use_cpu=use_cpu)
     scene.reset(
         spawn_root,
         initial["joint_pos"],
@@ -1309,6 +1393,14 @@ def collect_l9(
     a_hand = int(stages["apple_hand"])
     b_body = 2 + b_hand
     a_body = 2 + a_hand
+
+    def evaluate_task(rows, at_basket, at_table, manip_start, carry_start, carry_arrival, *, apple_release=None):
+        return _evaluate_l9(
+            rows, at_basket, at_table, stages, anchors["basket"][:3], anchors["apple"][:3],
+            manip_start, (carry_start, carry_arrival),
+            min_basket_apple_clearance_m=min_basket_apple_clearance_m,
+            apple_release_frame=apple_release,
+        )
 
     # Stage-1 walk slice boundaries in demo frames.
     w0 = int(stages.get("stage1_walk_start", stages["basket_grasp"] + 70))
@@ -1669,16 +1761,8 @@ def collect_l9(
         def evaluate_docking(result, d):
             arr = arrival(result[source.arrival_frame]["actual"][0], goal0, stand)
             dock = arrival(result[d]["actual"][0], carry_goal, dock_stand)
-            task = _evaluate_l9(
-                result,
-                arr,
-                dock,
-                stages,
-                anchors["basket"][:3],
-                anchors["apple"][:3],
-                source.manip_start,
-                (source.carry_start, d),
-                min_basket_apple_clearance_m=min_basket_apple_clearance_m,
+            task = evaluate_task(
+                result, arr, dock, source.manip_start, source.carry_start, d,
             )
             return task, arr, dock
 
@@ -2426,16 +2510,8 @@ def collect_l9(
             ):
                 basket_seed = attempt, stations_xy.copy(), wrist_delta.copy(), dock_gait
         carry_arr_info = arrival(rows[carry_arr]["actual"][0], carry_goal, dock_stand)
-        audit = _evaluate_l9(
-            rows,
-            arr_info,
-            carry_arr_info,
-            stages,
-            anchors["basket"][:3],
-            anchors["apple"][:3],
-            manip_start,
-            (carry_start, carry_arr),
-            min_basket_apple_clearance_m=min_basket_apple_clearance_m,
+        audit = evaluate_task(
+            rows, arr_info, carry_arr_info, manip_start, carry_start, carry_arr,
         )
         candidate_passed = audit["passed"]
         if open_loop:
@@ -2444,13 +2520,11 @@ def collect_l9(
             candidate_passed &= audit["peak_robot_table_N"] <= 1.0
             if candidate_passed and vla_check:
                 def evaluate_basket_recovery(observations):
-                    return _evaluate_l9(
+                    return evaluate_task(
                         observations,
                         arrival(observations[arrival_frame]["actual"][0], goal0, stand),
                         arrival(observations[carry_arr]["actual"][0], carry_goal, dock_stand),
-                        stages, anchors["basket"][:3], anchors["apple"][:3],
-                        manip_start, (carry_start, carry_arr),
-                        min_basket_apple_clearance_m=min_basket_apple_clearance_m,
+                        manip_start, carry_start, carry_arr,
                     )
 
                 vla = _audit_vla_roundtrip(
@@ -2842,14 +2916,12 @@ def collect_l9(
         basket_settle_frame,
     ) = timing
 
-    def evaluate_roundtrip(observations):
-        return _evaluate_l9(
+    def evaluate_roundtrip(observations, *, apple_release=None):
+        return evaluate_task(
             observations,
             arrival(observations[arrival_frame]["actual"][0], goal0, stand),
             arrival(observations[carry_arr]["actual"][0], carry_goal, dock_stand),
-            stages, anchors["basket"][:3], anchors["apple"][:3],
-            manip_start, (carry_start, carry_arr),
-            min_basket_apple_clearance_m=min_basket_apple_clearance_m,
+            manip_start, carry_start, carry_arr, apple_release=apple_release,
         )
 
     lift_clearance_selected = False
@@ -2886,36 +2958,48 @@ def collect_l9(
                 lift_clearance_selected = True
 
     # Final independent replay from the initial snapshot.
+    selected_ticks = len(hand)
     if open_loop:
         # Rebuild windows from the selected static sequence, including the endpoint padding.
-        windows = sliding_windows(np.asarray(windows)[:, 0], FUTURE)
+        command = np.asarray(windows)[:, 0]
+        if settled_delivery:
+            # Keep planning and candidate selection independent of the admission tail.
+            command = _with_delivery_hold(command)
+            hand = _with_delivery_hold(hand)
+            witnesses = _with_delivery_hold(witnesses)
+            if foot_audit:
+                final_target = _with_delivery_hold(final_target)
+                stance = _with_delivery_hold(stance)
+            docking_vla = None
+        windows = sliding_windows(command, FUTURE)
     replay_rows, replay_actions, foot_forces, sole_measurements = _replay_packets(
         scene, controller, initial_state, windows, hand, foot_audit=foot_audit
     )
-    max_action_err = float(np.max(abs(np.asarray(replay_actions) - actions)))
+    compared_rows = replay_rows[:selected_ticks + 1] if settled_delivery else replay_rows
+    compared_actions = replay_actions[:selected_ticks] if settled_delivery else replay_actions
+    max_action_err = float(np.max(abs(np.asarray(compared_actions) - actions)))
     max_pose_diff = float(
         np.max(
             [
                 np.max(abs(a["actual"] - b["actual"]))
-                for a, b in zip(rows, replay_rows, strict=True)
+                for a, b in zip(rows, compared_rows, strict=True)
             ]
         )
     )
     deterministic = bool(max_action_err == 0.0 and max_pose_diff == 0.0)
+    if settled_delivery and deterministic:
+        # The appended interval also needs an independent repeat for determinism.
+        repeat = _replay_packets(scene, controller, initial_state, windows, hand)
+        deterministic = _same_replay((replay_rows, replay_actions, foot_forces), repeat[:3])
+    release_for_admission = a_rel if settled_delivery else None
+    evaluate_admission = partial(evaluate_roundtrip, apple_release=release_for_admission)
     replay_arr = arrival(replay_rows[arrival_frame]["actual"][0], goal0, stand)
     replay_carry_arr = arrival(
         replay_rows[carry_arr]["actual"][0], carry_goal, dock_stand
     )
-    replay_audit = _evaluate_l9(
-        replay_rows,
-        replay_arr,
-        replay_carry_arr,
-        stages,
-        anchors["basket"][:3],
-        anchors["apple"][:3],
-        manip_start,
-        (carry_start, carry_arr),
-        min_basket_apple_clearance_m=min_basket_apple_clearance_m,
+    replay_audit = evaluate_task(
+        replay_rows, replay_arr, replay_carry_arr, manip_start, carry_start, carry_arr,
+        apple_release=release_for_admission,
     )
     if open_loop:
         cmd_1d = np.asarray(windows)[:, 0]
@@ -2988,11 +3072,11 @@ def collect_l9(
     if has_carry_walk:
         spans["stage1_carry_walk"] = (carry_start, carry_arr)
     spans["stage1_place"] = (carry_arr, b_rel + 25)
-    spans["stage2_apple"] = (b_rel + 25, len(actions))
+    spans["stage2_apple"] = (b_rel + 25, len(replay_actions))
 
     fa_report = {
         name: foot_alignment(
-            actual_arr, ground_arr, foot_forces, a, min(b, len(actions))
+            actual_arr, ground_arr, foot_forces, a, min(b, len(replay_actions))
         )
         for name, (a, b) in spans.items()
         if b > a
@@ -3024,6 +3108,8 @@ def collect_l9(
     report = {
         "task": TASK,
         "mode": mode,
+        "settled_delivery": settled_delivery,
+        "delivery_hold_ticks": SETTLED_DELIVERY_EXTRA_TICKS if settled_delivery else 0,
         "sliding_window": sliding,
         "episode_index": skill["provenance"]["episode_index"],
         "instruction": skill["provenance"]["instruction"],
@@ -3122,12 +3208,12 @@ def collect_l9(
             vla_summary = docking_vla
         elif accepted:
             vla_summary = _audit_vla_roundtrip(
-                scene, controller, initial_state, cmd_1d, hand, evaluate_roundtrip
+                scene, controller, initial_state, cmd_1d, hand, evaluate_admission
             )
         report["vla_replay"] = vla_summary
     archive_rows, archive_vla = replay_rows, vla_summary
     archive_passed = accepted
-    if runtime.predictor is not None:
+    if use_cuda:
         report["search_backend"] = "torch_cuda_fp32"
         report["cpu_certification"] = {"passed": False, "evaluated": False}
         if accepted:
@@ -3137,7 +3223,7 @@ def collect_l9(
             )
             archive_rows, certification = _certify_cpu_reference(
                 scene, runtime.cpu_controller(onnx, scene), initial_state,
-                windows, hand, evaluate_roundtrip, strict_table,
+                windows, hand, evaluate_admission, strict_table,
             )
             certification["evaluated"] = True
             gpu_xy = np.stack([row["actual"][0, :2] for row in replay_rows])
@@ -3680,6 +3766,10 @@ def main():
         "--vla-check", action="store_true",
         help="Physically replay accepted Plan A references through the float32 VLA action codec.",
     )
+    parser.add_argument(
+        "--settled-delivery", action="store_true",
+        help="Require terminal basket occupancy and low apple speed after release, allowing brief loss of contact.",
+    )
     parser.add_argument("--rounds", type=int)
     parser.add_argument(
         "--corrective-dock",
@@ -3777,6 +3867,8 @@ def main():
         parser.error("--local-recovery requires --mode plan_a")
     if args.save_rejected_reference and args.mode not in ("plan_a", "plan_a_rigid"):
         parser.error("--save-rejected-reference requires a Plan A mode")
+    if args.settled_delivery and args.mode not in ("plan_a", "plan_a_rigid"):
+        parser.error("--settled-delivery requires a Plan A mode")
     if args.mode == "plan_b":
         if args.basket_arrival_tol_m is not None:
             parser.error("--basket-arrival-tol-m requires a newly generated rollout")
@@ -3825,6 +3917,7 @@ def main():
         save_reference=args.save_reference,
         save_rejected_reference=args.save_rejected_reference,
         vla_check=args.vla_check,
+        settled_delivery=args.settled_delivery,
         corrective_dock=args.corrective_dock,
         dock_first=args.dock_first,
         local_recovery=args.local_recovery,

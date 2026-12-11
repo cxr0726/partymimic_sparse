@@ -21,6 +21,65 @@ HAS_L9_DEMO = (
 
 @unittest.skipUnless(find_spec("osqp"), "requires the humano-a3 extra")
 class L9PlanningTest(unittest.TestCase):
+    def test_delivery_hold_does_not_change_the_original_lookahead(self):
+        from partymimic.evokeypoint.l9.collector import (
+            FUTURE,
+            SETTLED_DELIVERY_EXTRA_TICKS,
+            _with_delivery_hold,
+        )
+        from partymimic.evokeypoint.l9.replay import sliding_windows
+
+        command = np.arange(12 * 6 * 7).reshape(12, 6, 7)
+        held = _with_delivery_hold(command)
+        self.assertEqual(len(held), len(command) + SETTLED_DELIVERY_EXTRA_TICKS)
+        np.testing.assert_array_equal(
+            sliding_windows(held, FUTURE)[:len(command)], sliding_windows(command, FUTURE),
+        )
+
+    def test_settled_delivery_uses_basket_frame_and_allows_brief_terminal_contact_loss(self):
+        from partymimic.evokeypoint.l9.collector import SETTLED_DELIVERY_WINDOW_TICKS, _settled_apple_delivery
+
+        count = SETTLED_DELIVERY_WINDOW_TICKS + 2
+        rotations = Rotation.from_rotvec(np.linspace(0.0, 1.0, count)[:, None] * np.array([0.0, 0.0, 1.0]))
+        translations = np.linspace(0.0, 0.4, count)[:, None] * np.array([1.0, 0.0, 0.0])
+        baskets = np.c_[translations, rotations.as_quat(scalar_first=True)]
+        apples = baskets.copy()
+        apples[:, :3] += rotations.apply([0.08, -0.01, -0.04])
+        rows = [
+            dict(basket_on_table=True, apple_left_N=0.0, apple_right_N=0.0,
+                 apple_basket_contact=i < count - 2)
+            for i in range(count)
+        ]
+
+        accepted = _settled_apple_delivery(rows, baskets, apples, release_frame=0)
+        self.assertTrue(accepted["passed"])
+        self.assertEqual(accepted["longest_contact_gap_ticks"], 2)
+        self.assertLess(accepted["terminal_relative_speed_mps"], 1e-10)
+        self.assertFalse(_settled_apple_delivery(rows, baskets, apples, release_frame=1)["passed"])
+
+        rows[-3]["apple_basket_contact"] = False
+        self.assertFalse(_settled_apple_delivery(rows, baskets, apples, release_frame=0)["passed"])
+        rows[-3]["apple_basket_contact"] = True
+
+        moving_apples = apples.copy()
+        drift = np.linspace(0.0, 0.015, count)[:, None] * np.array([1.0, 0.0, 0.0])
+        moving_apples[:, :3] += rotations.apply(drift)
+        moving = _settled_apple_delivery(rows, baskets, moving_apples, release_frame=0)
+        self.assertTrue(moving["held"])
+        self.assertFalse(moving["passed"])
+
+        jittered = apples.copy()
+        jittered[:, 0] += 0.002 * (-1.0) ** np.arange(count)
+        self.assertTrue(_settled_apple_delivery(rows, baskets, jittered, release_frame=0)["passed"])
+        jittered[:, 0] += 0.012 * (-1.0) ** np.arange(count)
+        self.assertFalse(_settled_apple_delivery(rows, baskets, jittered, release_frame=0)["passed"])
+
+        rows[-4]["apple_right_N"] = 0.1
+        self.assertFalse(_settled_apple_delivery(rows, baskets, apples, release_frame=0)["held"])
+        rows[-4]["apple_right_N"] = 0.0
+        apples[-4, :3] = translations[-4] + rotations[-4].apply([0.2, 0.0, -0.04])
+        self.assertFalse(_settled_apple_delivery(rows, baskets, apples, release_frame=0)["held"])
+
     def _dummy_pose(self, xy=(0.0, 0.0), yaw=0.0):
         rot = Rotation.from_euler("z", yaw)
         pose = np.zeros((6, 7))

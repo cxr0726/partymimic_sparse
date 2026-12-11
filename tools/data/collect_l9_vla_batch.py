@@ -12,7 +12,8 @@ import signal
 import sys
 import time
 import traceback
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from functools import partial
 from multiprocessing import get_context
@@ -114,8 +115,15 @@ def run_one_case(
     timeout: float,
     foot_audit: bool,
     save_rejected_reference: bool,
+    cpu_fallback: bool = False,
+    basket_arrival_tol_m: float | None = None,
+    settled_delivery: bool = False,
 ) -> dict[str, Any]:
-    from partymimic.evokeypoint.l9.collector import _collect_with_basket_fallback, collect_l9
+    from partymimic.evokeypoint.l9.collector import (
+        SETTLED_DELIVERY_EXTRA_TICKS,
+        _collect_with_basket_fallback,
+        collect_l9,
+    )
 
     name = case["case"]
     out_dir = plan_dir / name
@@ -132,6 +140,7 @@ def run_one_case(
             "reason": reason,
             "elapsed_s": float(report.get("elapsed_s", 0.0)),
             "wall_time_s": 0.0 if resumed else round(time.monotonic() - started, 2),
+            "worker_pid": os.getpid(),
             "run_dir": str(out_dir),
             "interfoot_peak_200hz_N": float(report.get("interfoot_peak_200hz_N", -1.0)),
             "basket_arrival_fallback": bool(
@@ -143,8 +152,19 @@ def run_one_case(
         ok, report, reason = is_vla_accepted(out_dir)
         if report is not None:
             is_cuda = report.get("search_backend") == "torch_cuda_fp32"
-            if is_cuda != (_runtime.predictor is not None):
+            if is_cuda != (_runtime.predictor is not None and not cpu_fallback):
                 return result(False, report, "existing_report_has_different_backend", resumed=True)
+            expected_hold_ticks = SETTLED_DELIVERY_EXTRA_TICKS if settled_delivery else 0
+            if (
+                bool(report.get("settled_delivery")) != settled_delivery
+                or report.get("delivery_hold_ticks", 0) != expected_hold_ticks
+            ):
+                return result(False, report, "existing_report_has_different_delivery_gate", resumed=True)
+            if (
+                basket_arrival_tol_m is not None
+                and report.get("arrival", {}).get("xy_tolerance_m") != basket_arrival_tol_m
+            ):
+                return result(False, report, "existing_report_has_different_basket_radius", resumed=True)
             return result(ok, report, reason, resumed=True)
 
     # A worker may have been interrupted before finishing the archive.
@@ -153,6 +173,8 @@ def run_one_case(
 
     run = partial(
         collect_l9, _skills[case["episode"]], onnx, data_root, runtime=_runtime,
+        use_cpu=cpu_fallback, basket_arrival_tol_m=basket_arrival_tol_m,
+        settled_delivery=settled_delivery,
         mode="plan_a", local_recovery=True, vla_check=True,
         save_reference=True, foot_audit=foot_audit,
         save_rejected_reference=save_rejected_reference, **layout_options(case),
@@ -165,7 +187,10 @@ def run_one_case(
                 # fallback finish. A timeout can never expose a half-run report.
                 with TemporaryDirectory(prefix=f".{name}.", dir=plan_dir) as directory:
                     rollout = Path(directory) / "rollout"
-                    _collect_with_basket_fallback(run, rollout)
+                    if basket_arrival_tol_m is None:
+                        _collect_with_basket_fallback(run, rollout)
+                    else:
+                        run(rollout)
                     rollout.replace(out_dir)
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
@@ -184,13 +209,21 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--target", type=int, default=100)
-    parser.add_argument("--workers", type=int, default=14)
+    parser.add_argument("--workers", type=int, default=12, help="Total environment workers, including CPU retries.")
     parser.add_argument("--timeout", type=float, default=900.0)
     parser.add_argument("--data-root", type=Path, default=REPO / "data/humano_l9")
     parser.add_argument("--onnx", type=Path, default=REPO / "results/humano_a3/sparse5.onnx")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--foot-audit", action="store_true", help="Also save per-frame sole diagnostics.")
     parser.add_argument("--save-rejected-reference", action="store_true")
+    parser.add_argument(
+        "--settled-delivery", action="store_true",
+        help="Use the post-release occupancy, speed and short contact gap acceptance rule.",
+    )
+    parser.add_argument(
+        "--basket-arrival-tol-m", type=float,
+        help="Fix the XY arrival radius at the basket, skipping the optional wider-radius retry.",
+    )
     parser.add_argument(
         "--sparse5-pt", type=Path,
         help="Use a resident FP32 CUDA tracker for search, with independent CPU ONNX admission.",
@@ -200,11 +233,15 @@ def main() -> int:
     parser.add_argument("--gpu-eager-geometry", action="store_true", help="Capture unfused geometry in CUDA Graph.")
     parser.add_argument(
         "--gpu-cpu-fallback", action="store_true",
-        help="After CUDA collection, rerun rejected layouts with the original CPU collector if still below target.",
+        help="Give rejected CUDA layouts to idle workers for CPU collection within the same worker limit.",
     )
     args = parser.parse_args()
     if min(args.target, args.workers, args.timeout) <= 0 or not math.isfinite(args.timeout):
         parser.error("--target, --workers and --timeout must be positive")
+    if args.basket_arrival_tol_m is not None and (
+        not math.isfinite(args.basket_arrival_tol_m) or args.basket_arrival_tol_m <= 0
+    ):
+        parser.error("--basket-arrival-tol-m must be positive and finite")
     if not 0 <= args.gpu_batch_wait_us <= 1000:
         parser.error("--gpu-batch-wait-us must be in [0, 1000]")
     if args.gpu_cpu_fallback and args.sparse5_pt is None:
@@ -257,16 +294,10 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
 
     workers = min(args.workers, args.target)
     ctx = get_context("spawn")
-
-    def submit(pool, batch, dest):
-        return [
-            pool.submit(
-                run_one_case, case, plan_dir=dest, data_root=data_root, onnx=onnx,
-                timeout=args.timeout, foot_audit=args.foot_audit,
-                save_rejected_reference=args.save_rejected_reference,
-            )
-            for case in batch
-        ]
+    fallback_dir = plan_dir.parent / "cpu_fallback" / "plan_a"
+    gpu_accepted = fallback_attempted = fallback_accepted = peak_in_flight = 0
+    last_search_finished = last_fallback_finished = 0.0
+    first_fallback_submitted = None
 
     service = nullcontext()
     if args.sparse5_pt is not None:
@@ -300,45 +331,53 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
                 f"(accepted so far: {accepted}/{args.target}, workers={args.workers}) ===",
                 flush=True,
             )
-            futs = submit(pool, batch, plan_dir)
-            for fut in as_completed(futs):
-                res = fut.result()
-                results_by_case[res["case"]] = res
-                total_done = len(results_by_case)
-                total_ok = sum(1 for r in results_by_case.values() if r["vla_accepted"])
-                elapsed = time.monotonic() - started
-                print(
-                    f"[{total_done:3d} done | pass={total_ok:3d}/{args.target} | "
-                    f"elapsed={elapsed:6.1f}s] {res['case']} -> "
-                    f"{'PASS' if res['vla_accepted'] else 'FAIL'} ({res['reason']}, {res['wall_time_s']:.1f}s)",
-                    flush=True,
-                )
-
-    gpu_accepted = sum(r["vla_accepted"] for r in results_by_case.values())
-    fallback = []
-    fallback_wall = 0.0
-    if args.gpu_cpu_fallback and gpu_accepted < args.target:
-        retry = [c for c in cases[:cursor] if not results_by_case[c["case"]]["vla_accepted"]]
-        retry.sort(key=lambda case: effort[case["case"]], reverse=True)
-        recovery_dir = plan_dir.parent / "cpu_fallback" / "plan_a"
-        recovery_dir.mkdir(parents=True, exist_ok=True)
-        fallback_started = time.monotonic()
-        if retry:
-            print(f"=== CPU fallback: submitting {len(retry)} rejected layouts ===", flush=True)
-            with ProcessPoolExecutor(
-                max_workers=min(workers, len(retry)), mp_context=ctx,
-                initializer=_init_worker, initargs=(skills, None),
-            ) as pool:
-                for future in as_completed(submit(pool, retry, recovery_dir)):
-                    result = future.result()
-                    previous = results_by_case[result["case"]]
-                    result["gpu_attempt"] = {
-                        "run_dir": previous["run_dir"], "reason": previous["reason"],
-                    }
-                    fallback.append(result)
-                    results_by_case[result["case"]] = result
-                    print(f"CPU fallback {result['case']}: {result['reason']}", flush=True)
-            fallback_wall = time.monotonic() - fallback_started
+            queue = deque((case, False) for case in batch)
+            pending = {}
+            while queue or pending:
+                # Keep the executor queue short so a retry can take the next free slot.
+                while queue and len(pending) < workers:
+                    case, retry = queue.popleft()
+                    submitted = time.monotonic() - started
+                    if retry:
+                        fallback_dir.mkdir(parents=True, exist_ok=True)
+                        if first_fallback_submitted is None:
+                            first_fallback_submitted = submitted
+                        fallback_attempted += 1
+                        print(f"[{submitted:6.1f}s] CPU fallback submitted for {case['case']}", flush=True)
+                    future = pool.submit(
+                        run_one_case, case, plan_dir=fallback_dir if retry else plan_dir,
+                        data_root=data_root, onnx=onnx, timeout=args.timeout,
+                        foot_audit=args.foot_audit, save_rejected_reference=args.save_rejected_reference,
+                        cpu_fallback=retry, basket_arrival_tol_m=args.basket_arrival_tol_m,
+                        settled_delivery=args.settled_delivery,
+                    )
+                    pending[future] = (case, retry, submitted)
+                peak_in_flight = max(peak_in_flight, len(pending))
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    case, retry, submitted = pending.pop(future)
+                    res = future.result()
+                    elapsed = time.monotonic() - started
+                    name = res["case"]
+                    res.update(submitted_at_s=round(submitted, 2), finished_at_s=round(elapsed, 2))
+                    if retry:
+                        res["gpu_attempt"] = results_by_case[name]
+                        fallback_accepted += int(res["vla_accepted"])
+                        last_fallback_finished = elapsed
+                    else:
+                        last_search_finished = elapsed
+                        gpu_accepted += int(res["vla_accepted"])
+                        if args.gpu_cpu_fallback and not res["vla_accepted"]:
+                            queue.appendleft((case, True))
+                    results_by_case[name] = res
+                    total_done = len(results_by_case)
+                    total_ok = sum(r["vla_accepted"] for r in results_by_case.values())
+                    print(
+                        f"[{total_done:3d} done | pass={total_ok:3d}/{args.target} | "
+                        f"elapsed={elapsed:6.1f}s] {'CPU fallback ' if retry else ''}{name} -> "
+                        f"{'PASS' if res['vla_accepted'] else 'FAIL'} ({res['reason']}, {res['wall_time_s']:.1f}s)",
+                        flush=True,
+                    )
 
     ordered_results = [results_by_case[c["case"]] for c in cases[:cursor]]
     accepted_ordered = [r for r in ordered_results if r["vla_accepted"]][: args.target]
@@ -352,7 +391,10 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
         "rejected_count": len(rejected_ordered),
         "pass_rate": round(len(accepted_ordered) / max(len(ordered_results), 1), 4),
         "workers": args.workers,
+        "peak_in_flight_workers": peak_in_flight,
         "foot_audit": args.foot_audit,
+        "basket_arrival_tol_m": args.basket_arrival_tol_m,
+        "settled_delivery": args.settled_delivery,
         "wall_time_s": round(time.monotonic() - started, 2),
         "accepted_cases": [r["case"] for r in accepted_ordered],
         "accepted_run_dirs": [r["run_dir"] for r in accepted_ordered],
@@ -372,9 +414,17 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
     if args.gpu_cpu_fallback:
         summary["gpu_cpu_fallback"] = {
             "gpu_accepted": gpu_accepted,
-            "attempted": len(fallback),
-            "accepted": sum(r["vla_accepted"] for r in fallback),
-            "wall_time_s": round(fallback_wall, 2),
+            "attempted": fallback_attempted,
+            "accepted": fallback_accepted,
+            "first_submitted_at_s": (
+                None if first_fallback_submitted is None else round(first_fallback_submitted, 2)
+            ),
+            "last_search_finished_at_s": round(last_search_finished, 2),
+            "wall_time_s": (
+                0.0 if first_fallback_submitted is None
+                else round(last_fallback_finished - first_fallback_submitted, 2)
+            ),
+            "tail_wall_time_s": round(max(0.0, last_fallback_finished - last_search_finished), 2),
         }
     name = "collection_summary_fallback.json" if args.gpu_cpu_fallback else "collection_summary.json"
     summary_path = plan_dir.parent / name

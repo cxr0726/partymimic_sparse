@@ -1,0 +1,70 @@
+"""Regression tests for L-9 CPU retries sharing the environment pool."""
+
+import json
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from tools.data import collect_l9_vla_batch as batch
+
+
+class BatchScheduleTest(unittest.TestCase):
+    def test_retry_uses_a_free_slot_before_the_search_queue_drains(self):
+        rejected = {"case": "rejected"}
+        blocked = {"case": "other_active_search"}
+        queued = {"case": "next_manifest_case"}
+        beyond_target = {"case": "not_needed"}
+        args = SimpleNamespace(
+            target=3, workers=2, sparse5_pt=None, gpu_cpu_fallback=True,
+            timeout=60, foot_audit=False, save_rejected_reference=False,
+            basket_arrival_tol_m=0.08, settled_delivery=True, manifest=Path("panel.json"),
+        )
+        retry_started = threading.Event()
+        lock = threading.Lock()
+        order = []
+
+        def fake_worker(case, *, plan_dir, cpu_fallback, **kwargs):
+            name = case["case"]
+            with lock:
+                order.append((name, cpu_fallback))
+            if case is blocked and not retry_started.wait(5):
+                raise AssertionError("CPU retry waited for all searches to drain")
+            if cpu_fallback:
+                retry_started.set()
+            return {
+                "case": name,
+                "vla_accepted": case is not rejected or cpu_fallback,
+                "reason": "probe",
+                "wall_time_s": 0.0,
+                "run_dir": str(plan_dir / name),
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cases = [rejected, blocked, queued, beyond_target]
+            effort = {case["case"]: -i for i, case in enumerate(cases)}
+            with (
+                patch.object(batch, "run_one_case", side_effect=fake_worker),
+                patch.object(batch, "ProcessPoolExecutor") as executor,
+            ):
+                executor.side_effect = lambda max_workers, **kwargs: ThreadPoolExecutor(max_workers)
+                result = batch.collect_waves(
+                    args, cases, {}, effort, root / "plan_a", root, root, time.monotonic(),
+                )
+                executor.assert_called_once()
+                self.assertEqual(executor.call_args.kwargs["max_workers"], 2)
+            summary = json.loads((root / "collection_summary_fallback.json").read_text())
+
+        self.assertEqual(result, 0)
+        self.assertEqual(summary["accepted_cases"], [case["case"] for case in cases[:3]])
+        self.assertEqual(summary["peak_in_flight_workers"], 2)
+        self.assertEqual(summary["gpu_cpu_fallback"]["attempted"], 1)
+        self.assertLess(order.index(("rejected", True)), order.index((queued["case"], False)))
+        winner = summary["results"][0]
+        self.assertFalse(winner["gpu_attempt"]["vla_accepted"])
+        self.assertIn("cpu_fallback", winner["run_dir"])
