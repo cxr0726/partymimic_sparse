@@ -17,6 +17,15 @@ from .skill import _quintic, compose, inverse
 
 THIGH_TRACKING_RESERVE_M = 0.055
 MIN_NOMINAL_THIGH_CLEARANCE_M = 0.015
+# Conservative inset footprint of mjlab G1's collision capsules.
+_SOLE_CORNERS = np.array(
+    [
+        [-0.045, -0.024, -0.032],
+        [-0.045, 0.024, -0.032],
+        [0.11, -0.024, -0.032],
+        [0.11, 0.024, -0.032],
+    ]
+)
 
 
 def rotation(quat):
@@ -64,6 +73,7 @@ class WholeBodyIK:
         self.model = model
         self.anchor_liftoff = anchor_liftoff
         self.data = mj.MjData(model)
+        self._support_hull = None
         self.bodies = np.array([model.body(n).id for n in BODY_NAMES])
         joints = np.array([model.joint(n).id for n in G1_JOINT_NAMES])
         root_joint = model.body_jntadr[self.bodies[0]]
@@ -140,23 +150,16 @@ class WholeBodyIK:
         m, d = self.model, self.data
         rows, lower, upper = [], [], []
         if len(stance_poses):
-            # Conservative inset footprint of mjlab G1's collision capsules.
-            corners = np.array(
-                [
-                    [-0.045, -0.024, -0.032],
-                    [-0.045, 0.024, -0.032],
-                    [0.11, -0.024, -0.032],
-                    [0.11, 0.024, -0.032],
-                ]
-            )
-            vertices = np.concatenate(
-                [rotation(p[3:]).apply(corners)[:, :2] + p[:2] for p in stance_poses]
-            )
-            hull = ConvexHull(vertices)
+            key = stance_poses.tobytes()
+            if self._support_hull is None or self._support_hull[0] != key:
+                vertices = np.concatenate(
+                    [rotation(p[3:]).apply(_SOLE_CORNERS)[:, :2] + p[:2] for p in stance_poses]
+                )
+                self._support_hull = key, ConvexHull(vertices).equations
             com = d.subtree_com[self.bodies[0], :2]
             jac = np.empty((3, m.nv))
             mj.mj_jacSubtreeCom(m, d, jac, self.bodies[0])
-            for line in hull.equations:
+            for line in self._support_hull[1]:
                 normal, offset = line[:2], line[2]
                 margin = -(normal @ com + offset)
                 rows.append(normal @ jac[:2, self.vidx])
@@ -216,6 +219,8 @@ class WholeBodyIK:
             targets = targets.copy()
         m, d = self.model, self.data
         d.qpos[:] = initial_qpos
+        mj.mj_kinematics(m, d)
+        mj.mj_comPos(m, d)
         poses = np.empty_like(targets[:frame_count], dtype=float)
         states = np.empty((frame_count, 36))
         pinned = {}
@@ -235,7 +240,6 @@ class WholeBodyIK:
         for frame, (target, support) in enumerate(
             zip(targets[:frame_count], stance[:frame_count], strict=True)
         ):
-            mj.mj_forward(m, d)
             desired = target.copy()
             for side in range(2):
                 if support[side]:
@@ -251,6 +255,16 @@ class WholeBodyIK:
                     swing = _anchor_swing(targets[frame:stop, foot_index], held)
                     targets[frame:stop, foot_index] = swing
                     desired[foot_index] = swing[0]
+            if passive_left_in_pelvis:
+                root = self.bodies[0]
+                desired[2] = compose(
+                    np.r_[d.xpos[root], d.xquat[root]], left_local[frame]
+                )
+            # Vectorize over the six bodies while preserving the world-axis
+            # quaternion product used by the rotational Jacobian.
+            rot_errors = (
+                rotation(desired[:, 3:]) * rotation(d.xquat[self.bodies]).inv()
+            ).as_rotvec()
             A, b = [], []
             for i, bid in enumerate(self.bodies):
                 jp, jr = np.empty((3, m.nv)), np.empty((3, m.nv))
@@ -258,10 +272,6 @@ class WholeBodyIK:
                 if i == 2 and passive_left_in_pelvis:
                     # The desired point moves and rotates with the pelvis during
                     # this solve. Its Jacobian must be subtracted from the wrist's.
-                    root = self.bodies[0]
-                    desired[i] = compose(
-                        np.r_[d.xpos[root], d.xquat[root]], left_local[frame]
-                    )
                     jp_goal, jr_goal = np.empty_like(jp), np.empty_like(jr)
                     mj.mj_jac(m, d, jp_goal, jr_goal, desired[i, :3], root)
                     jp -= jp_goal
@@ -282,9 +292,8 @@ class WholeBodyIK:
                 if wp:
                     A.append(wp * jp[:, self.vidx])
                     b.append(wp * (desired[i, :3] - d.xpos[bid]))
-                error_rot = rotation(desired[i, 3:]) * rotation(d.xquat[bid]).inv()
                 A.append(wr * jr[:, self.vidx])
-                b.append(wr * error_rot.as_rotvec())
+                b.append(wr * rot_errors[i])
             q = d.qpos[self.qidx]
             A.append(0.035 * self.identity[6:])
             b.append(0.035 * (self.posture - q))
@@ -337,7 +346,8 @@ class WholeBodyIK:
             velocity = np.zeros(m.nv)
             velocity[self.vidx] = result.x
             mj.mj_integratePos(m, d.qpos, velocity, 1.0)
-            mj.mj_forward(m, d)
+            mj.mj_kinematics(m, d)
+            mj.mj_comPos(m, d)
             poses[frame] = np.c_[d.xpos[self.bodies], d.xquat[self.bodies]]
             states[frame] = np.r_[
                 d.qpos[self.root_q : self.root_q + 7], d.qpos[self.qidx]
