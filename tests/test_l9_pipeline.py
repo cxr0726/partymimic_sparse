@@ -294,6 +294,36 @@ class L9SceneAndSkillTest(unittest.TestCase):
         np.testing.assert_array_equal(short_pose, full_pose[:6])
         np.testing.assert_array_equal(short_state, full_state[:6])
 
+    def test_reused_scene_matches_fresh_compilation(self):
+        from partymimic.evokeypoint.l9.scene import L9Scene
+
+        init = self.skill["initial"]
+        original = init["anchors"]
+        moved = {name: np.array(pose) for name, pose in original.items()}
+        for index, pose in enumerate(moved.values(), 1):
+            pose[:2] += np.array([0.12, -0.07]) * index
+            pose[3:] = (
+                Rotation.from_euler("z", index * 0.23)
+                * Rotation.from_quat(pose[3:], scalar_first=True)
+            ).as_quat(scalar_first=True)
+
+        def make(anchors):
+            return L9Scene(DATA_ROOT, anchors, table_size=init["scene"]["table_size"])
+
+        warmed = make(original)
+        for anchors in (moved, original):
+            warmed.set_layout(anchors)
+            fresh = make(anchors)
+            np.testing.assert_array_equal(warmed.model.qpos0, fresh.model.qpos0)
+            np.testing.assert_array_equal(warmed.basket_place_xy, fresh.basket_place_xy)
+            for scene in (warmed, fresh):
+                scene.reset(init["root_pose"], init["joint_pos"], init["hand"])
+            for _ in range(10):
+                warmed.step(np.zeros(29), [0, 0])
+                fresh.step(np.zeros(29), [0, 0])
+                np.testing.assert_array_equal(warmed.snapshot(), fresh.snapshot())
+                np.testing.assert_array_equal(warmed.keypoints(), fresh.keypoints())
+
     def test_scene_predicates_and_bimanual_projection(self):
         from partymimic.evokeypoint.l9.collector import BimanualFeasibleReference
         from partymimic.evokeypoint.l9.scene import BASKET_PLACE_XY, L9Scene

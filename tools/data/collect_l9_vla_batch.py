@@ -1,39 +1,51 @@
 #!/usr/bin/env python3
-"""Resumable wave-based parallel collector for dual-horizon validated L-9 plan_a runs."""
+"""Resume L-9 Plan A collection with persistent, isolated MuJoCo workers."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
-import subprocess
+import signal
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import traceback
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
+from multiprocessing import get_context
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
+if __package__:
+    from .validate_humano_l9 import LAYOUT_FIELDS, load_cases
+else:
+    from validate_humano_l9 import LAYOUT_FIELDS, load_cases
+
 REPO = Path(__file__).resolve().parents[2]
-LAYOUT_FIELDS = (
-    "start_offset_xy",
-    "start_yaw_deg",
-    "table_offset_xy",
-    "table_yaw_deg",
-    "basket_offset_xy",
-    "basket_yaw_deg",
-    "apple_offset_xy",
-)
 
 
-def layout_args(case: dict[str, Any]) -> list[str]:
-    args = ["--episode", str(case["episode"])]
-    for name in LAYOUT_FIELDS:
-        if name in case:
-            val = case[name]
-            vals = val if isinstance(val, list) else [val]
-            args += ["--" + name.replace("_", "-"), *map(str, vals)]
-    return args
+def layout_options(case):
+    options = {
+        key: tuple(case[key]) if key.endswith("_xy") else case[key]
+        for key in LAYOUT_FIELDS
+        if key in case
+    }
+    if "seed" in case:
+        options.update(seed=case["seed"], randomize_scene=True)
+    return options
+
+
+def estimated_effort(layout):
+    # Scale the turn in radians to the same order as a meter-scale walk.
+    return (
+        math.hypot(*layout.get("start_offset_xy", (0.0, 0.0)))
+        + math.hypot(*layout.get("table_offset_xy", (0.0, 0.0)))
+        + abs(math.radians(layout.get("start_yaw_deg", 0.0)))
+    )
 
 
 def is_vla_accepted(run_dir: Path) -> tuple[bool, dict[str, Any] | None, str]:
@@ -70,6 +82,22 @@ def is_vla_accepted(run_dir: Path) -> tuple[bool, dict[str, Any] | None, str]:
     return True, report, "ok"
 
 
+class _CaseTimeout(TimeoutError):
+    pass
+
+
+def _on_deadline(_signum, _frame):
+    raise _CaseTimeout
+
+
+def _init_worker(skills):
+    from partymimic.evokeypoint.l9.collector import L9CollectionRuntime
+
+    global _skills, _runtime
+    _skills, _runtime = skills, L9CollectionRuntime()
+    signal.signal(signal.SIGALRM, _on_deadline)
+
+
 def run_one_case(
     case: dict[str, Any],
     *,
@@ -77,101 +105,67 @@ def run_one_case(
     data_root: Path,
     onnx: Path,
     timeout: float,
-    env: dict[str, str],
+    foot_audit: bool,
 ) -> dict[str, Any]:
+    from partymimic.evokeypoint.l9.collector import _collect_with_basket_fallback, collect_l9
+
     name = case["case"]
     out_dir = plan_dir / name
     logfile = plan_dir / f"{name}.log"
+    started = time.monotonic()
 
-    # Resumable: if report.json already exists, evaluate it directly.
-    if (out_dir / "report.json").is_file():
-        ok, report, reason = is_vla_accepted(out_dir)
+    def result(ok, report, reason, *, resumed=False):
+        report = report or {}
+        fallback = report.get("basket_arrival_fallback", False)
         return {
             "case": name,
-            "resumed": True,
+            "resumed": resumed,
             "vla_accepted": ok,
             "reason": reason,
-            "elapsed_s": float((report or {}).get("elapsed_s", 0.0)),
-            "wall_time_s": 0.0,
+            "elapsed_s": float(report.get("elapsed_s", 0.0)),
+            "wall_time_s": 0.0 if resumed else round(time.monotonic() - started, 2),
             "run_dir": str(out_dir),
-            "interfoot_peak_200hz_N": float((report or {}).get("interfoot_peak_200hz_N", -1.0)),
-            "basket_arrival_fallback": bool((report or {}).get("basket_arrival_fallback", False)),
+            "interfoot_peak_200hz_N": float(report.get("interfoot_peak_200hz_N", -1.0)),
+            "basket_arrival_fallback": bool(
+                fallback.get("selected") if isinstance(fallback, dict) else fallback
+            ),
         }
 
-    # Clean partial directory if previous attempt crashed mid-run.
+    if (out_dir / "report.json").is_file():
+        ok, report, reason = is_vla_accepted(out_dir)
+        if report is not None:
+            return result(ok, report, reason, resumed=True)
+
+    # A worker may have been interrupted before finishing the archive.
     if out_dir.exists():
         shutil.rmtree(out_dir)
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "partymimic.evokeypoint.l9.collector",
-        "--data-root",
-        str(data_root),
-        "--onnx",
-        str(onnx),
-        *layout_args(case),
-        "--mode",
-        "plan_a",
-        "--local-recovery",
-        "--vla-check",
-        "--foot-audit",
-        "--save-reference",
-        "--out",
-        str(out_dir),
-    ]
-    t0 = time.monotonic()
-    try:
-        with logfile.open("w", encoding="utf-8") as log:
-            proc = subprocess.run(
-                cmd,
-                cwd=REPO,
-                env=env,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                timeout=timeout,
-                check=False,
-            )
-        wall = round(time.monotonic() - t0, 2)
-        if proc.returncode not in (0, 2):
-            return {
-                "case": name,
-                "resumed": False,
-                "vla_accepted": False,
-                "reason": f"exit_code_{proc.returncode}",
-                "wall_time_s": wall,
-                "run_dir": str(out_dir),
-            }
+    run = partial(
+        collect_l9, _skills[case["episode"]], onnx, data_root, runtime=_runtime,
+        mode="plan_a", local_recovery=True, vla_check=True,
+        save_reference=True, foot_audit=foot_audit, **layout_options(case),
+    )
+    with logfile.open("w", encoding="utf-8") as log, redirect_stdout(log), redirect_stderr(log):
+        try:
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+            try:
+                # Publish only after both the standard attempt and any basket
+                # fallback finish. A timeout can never expose a half-run report.
+                with TemporaryDirectory(prefix=f".{name}.", dir=plan_dir) as directory:
+                    rollout = Path(directory) / "rollout"
+                    _collect_with_basket_fallback(run, rollout)
+                    rollout.replace(out_dir)
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+        except _CaseTimeout:
+            print(f"Collection timed out after {timeout:g} seconds")
+            return result(False, None, f"timeout_{timeout:g}s")
+        except Exception as exc:
+            traceback.print_exc()
+            return result(False, None, f"exception:{exc}")
         ok, report, reason = is_vla_accepted(out_dir)
-        return {
-            "case": name,
-            "resumed": False,
-            "vla_accepted": ok,
-            "reason": reason,
-            "elapsed_s": float((report or {}).get("elapsed_s", wall)),
-            "wall_time_s": wall,
-            "run_dir": str(out_dir),
-            "interfoot_peak_200hz_N": float((report or {}).get("interfoot_peak_200hz_N", -1.0)),
-            "basket_arrival_fallback": bool((report or {}).get("basket_arrival_fallback", False)),
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "case": name,
-            "resumed": False,
-            "vla_accepted": False,
-            "reason": f"timeout_{timeout:.0f}s",
-            "wall_time_s": round(time.monotonic() - t0, 2),
-            "run_dir": str(out_dir),
-        }
-    except Exception as exc:
-        return {
-            "case": name,
-            "resumed": False,
-            "vla_accepted": False,
-            "reason": f"exception:{exc}",
-            "wall_time_s": round(time.monotonic() - t0, 2),
-            "run_dir": str(out_dir),
-        }
+        print(f"{name}: {reason}")
+        return result(ok, report, reason)
 
 
 def main() -> int:
@@ -183,74 +177,88 @@ def main() -> int:
     parser.add_argument("--data-root", type=Path, default=REPO / "data/humano_l9")
     parser.add_argument("--onnx", type=Path, default=REPO / "results/humano_a3/sparse5.onnx")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--foot-audit", action="store_true", help="Also save per-frame sole diagnostics.")
     args = parser.parse_args()
+    if min(args.target, args.workers, args.timeout) <= 0 or not math.isfinite(args.timeout):
+        parser.error("--target, --workers and --timeout must be positive")
 
-    cases: list[dict[str, Any]] = json.loads(args.manifest.read_text(encoding="utf-8"))
+    cases = load_cases(args.manifest, None)
     if len(cases) < args.target:
         raise ValueError(f"Manifest has {len(cases)} cases < target {args.target}")
+
+    started = time.monotonic()
+    sys.path.insert(0, str(REPO / "src"))
+    os.environ.update(
+        OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
+        MUJOCO_GL="disable", MPLCONFIGDIR="/tmp/mpl",
+    )
+    import numpy as np
+    from partymimic.evokeypoint.l9.collector import _sample_random_scene, load_l9_skill
+
+    data_root, onnx = args.data_root.resolve(), args.onnx.resolve()
+    if not data_root.is_dir() or not onnx.is_file():
+        parser.error("The L-9 data directory and sparse5 ONNX must exist")
+    skills = {episode: load_l9_skill(data_root, episode) for episode in {c["episode"] for c in cases}}
+    effort = {}
+    for case in cases:
+        layout = case
+        if "seed" in case:
+            initial = skills[case["episode"]]["initial"]
+            layout = _sample_random_scene(
+                np.random.default_rng(case["seed"]), initial["anchors"], initial["scene"]["table_size"]
+            )
+        effort[case["case"]] = estimated_effort(layout)
 
     out_root = args.out.resolve()
     plan_dir = out_root / "plan_a"
     plan_dir.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
-    pythonpath = [str(REPO / "src")]
-    if env.get("PYTHONPATH"):
-        pythonpath.append(env["PYTHONPATH"])
-    env["PYTHONPATH"] = os.pathsep.join(pythonpath)
-    env.update(
-        OMP_NUM_THREADS="1",
-        OPENBLAS_NUM_THREADS="1",
-        MKL_NUM_THREADS="1",
-        MUJOCO_GL="disable",
-        MPLCONFIGDIR="/tmp/mpl",
+    return collect_waves(
+        args, cases, skills, effort, plan_dir, data_root, onnx, started,
     )
 
-    t_start = time.monotonic()
+
+def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, started):
     results_by_case: dict[str, dict[str, Any]] = {}
     cursor = 0
     wave = 0
 
-    while True:
-        accepted_cases = [
-            c["case"]
-            for c in cases[:cursor]
-            if results_by_case.get(c["case"], {}).get("vla_accepted")
-        ]
-        deficit = args.target - len(accepted_cases)
-        if deficit <= 0:
-            break
-        if cursor >= len(cases):
-            break
-        wave += 1
-        batch = cases[cursor : cursor + deficit]
-        cursor += len(batch)
-        print(
-            f"=== Wave {wave}: submitting {len(batch)} cases "
-            f"(accepted so far: {len(accepted_cases)}/{args.target}, workers={args.workers}) ===",
-            flush=True,
-        )
-        done_in_wave = 0
-        with ThreadPoolExecutor(max_workers=min(args.workers, len(batch))) as pool:
+    with ProcessPoolExecutor(
+        max_workers=min(args.workers, args.target), mp_context=get_context("spawn"),
+        initializer=_init_worker, initargs=(skills,),
+    ) as pool:
+        while cursor < len(cases):
+            accepted = sum(r["vla_accepted"] for r in results_by_case.values())
+            deficit = args.target - accepted
+            if deficit <= 0:
+                break
+            wave += 1
+            batch = cases[cursor : cursor + deficit]
+            cursor += len(batch)
+            batch = sorted(batch, key=lambda case: effort[case["case"]], reverse=True)
+            print(
+                f"=== Wave {wave}: submitting {len(batch)} cases "
+                f"(accepted so far: {accepted}/{args.target}, workers={args.workers}) ===",
+                flush=True,
+            )
             futs = [
                 pool.submit(
                     run_one_case,
                     case,
                     plan_dir=plan_dir,
-                    data_root=args.data_root.resolve(),
-                    onnx=args.onnx.resolve(),
+                    data_root=data_root,
+                    onnx=onnx,
                     timeout=args.timeout,
-                    env=env,
+                    foot_audit=args.foot_audit,
                 )
                 for case in batch
             ]
             for fut in as_completed(futs):
                 res = fut.result()
                 results_by_case[res["case"]] = res
-                done_in_wave += 1
                 total_done = len(results_by_case)
                 total_ok = sum(1 for r in results_by_case.values() if r["vla_accepted"])
-                elapsed = time.monotonic() - t_start
+                elapsed = time.monotonic() - started
                 print(
                     f"[{total_done:3d} done | pass={total_ok:3d}/{args.target} | "
                     f"elapsed={elapsed:6.1f}s] {res['case']} -> "
@@ -270,7 +278,8 @@ def main() -> int:
         "rejected_count": len(rejected_ordered),
         "pass_rate": round(len(accepted_ordered) / max(len(ordered_results), 1), 4),
         "workers": args.workers,
-        "wall_time_s": round(time.monotonic() - t_start, 2),
+        "foot_audit": args.foot_audit,
+        "wall_time_s": round(time.monotonic() - started, 2),
         "accepted_cases": [r["case"] for r in accepted_ordered],
         "accepted_run_dirs": [r["run_dir"] for r in accepted_ordered],
         "rejected_cases": [
@@ -279,7 +288,7 @@ def main() -> int:
         ],
         "results": ordered_results,
     }
-    summary_path = out_root / "collection_summary.json"
+    summary_path = plan_dir.parent / "collection_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(
         json.dumps(

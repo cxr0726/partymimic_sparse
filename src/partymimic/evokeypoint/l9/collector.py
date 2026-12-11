@@ -1105,6 +1105,24 @@ def _audit_vla_roundtrip(scene, controller, initial_state, command, hand, evalua
     }
 
 
+class L9CollectionRuntime:
+    """Reuse a compiled scene and the frozen ONNX within one collector process."""
+
+    def __init__(self):
+        self._loaded = None
+
+    def prepare(self, asset_root, anchors, table_size, onnx):
+        key = Path(asset_root).resolve(), tuple(table_size), Path(onnx).resolve()
+        if self._loaded is None or key != self._loaded[0]:
+            scene = L9Scene(asset_root, anchors, table_size=table_size)
+            controller = Sparse5Controller(onnx, scene)
+            self._loaded = key, scene, controller
+        else:
+            _, scene, controller = self._loaded
+            scene.set_layout(anchors)
+        return scene, controller
+
+
 def collect_l9(
     skill: dict,
     onnx: Path | str,
@@ -1137,6 +1155,7 @@ def collect_l9(
     apple_grasp_z_offset_m: float | None = None,
     foot_audit: bool = True,
     video: bool = False,
+    runtime: L9CollectionRuntime | None = None,
 ):
     """Generate L-9 feedback packets or select a certified open-loop sequence."""
     if mode not in ("online", "plan_a", "plan_a_rigid"):
@@ -1237,7 +1256,9 @@ def collect_l9(
         * rotation(base_root_in_basket[3:7])
     ).as_quat(scalar_first=True)
 
-    scene = L9Scene(asset_root, anchors, table_size=table_size)
+    if runtime is None:
+        runtime = L9CollectionRuntime()
+    scene, controller = runtime.prepare(asset_root, anchors, table_size, onnx)
     scene.reset(
         spawn_root,
         initial["joint_pos"],
@@ -1246,7 +1267,6 @@ def collect_l9(
         np.zeros(29),
     )
     initial_state = scene.snapshot()
-    controller = Sparse5Controller(onnx, scene)
 
     stages = dict(skill["stages"])
     b_hand = int(stages["basket_hand"])
@@ -3557,6 +3577,17 @@ def replay_l9_archive(
     return report
 
 
+def load_l9_skill(data_root, episode):
+    data_root = Path(data_root)
+    skill_path = data_root / "skills" / f"episode_{episode:06d}.json"
+    if skill_path.is_file():
+        return json.loads(skill_path.read_text())
+    parquet = (
+        data_root / f"train/long/{TASK}/data/chunk-000/episode_{episode:06d}.parquet"
+    )
+    return extract_l9_skill(parquet, skill_path)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Collect or replay a HUMANO L-9 rollout."
@@ -3710,14 +3741,7 @@ def main():
     if args.archive is not None or args.refine_wrist:
         parser.error("--archive and --refine-wrist require --mode plan_b")
 
-    skill_path = args.data_root / "skills" / f"episode_{args.episode:06d}.json"
-    if not skill_path.exists():
-        parquet = (
-            args.data_root
-            / f"train/long/{TASK}/data/chunk-000/episode_{args.episode:06d}.parquet"
-        )
-        extract_l9_skill(parquet, skill_path)
-    skill = json.loads(skill_path.read_text())
+    skill = load_l9_skill(args.data_root, args.episode)
     run = partial(
         collect_l9,
         skill,

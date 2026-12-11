@@ -164,21 +164,7 @@ class L9Scene:
     def __init__(self, asset_dir, anchors, table_size=(1.25, 0.78999733, 0.1)):
         self.robot = get_robot("g1mj")
         self.table_size = np.asarray(table_size, dtype=float)
-        self.initial_anchors = {
-            k: np.asarray(anchors[k], dtype=float).copy()
-            for k in ("apple", "basket", "table")
-        }
-        self.table_top_z = float(
-            self.initial_anchors["table"][2] + self.table_size[2] / 2.0
-        )
-        table_rot = Rotation.from_quat(
-            self.initial_anchors["table"][3:], scalar_first=True
-        ).as_matrix()
-        self.table_rot = table_rot
-        self.basket_place_xy = (
-            self.initial_anchors["table"][:3]
-            + table_rot @ np.array([BASKET_PLACE_LOCAL_XY[0], BASKET_PLACE_LOCAL_XY[1], 0.0])
-        )[:2]
+        self._set_anchors(anchors)
         self.model = m = _l9_scene_model(
             self.robot,
             Path(asset_dir).resolve() / "resources",
@@ -208,6 +194,35 @@ class L9Scene:
         self.geom_part = [self._part(i) for i in range(m.ngeom)]
         self.state_spec = mj.mjtState.mjSTATE_INTEGRATION
         mj.mj_forward(m, self.data)
+
+    def _set_anchors(self, anchors):
+        self.initial_anchors = {
+            name: np.asarray(anchors[name], dtype=float).copy()
+            for name in ("apple", "basket", "table")
+        }
+        table = self.initial_anchors["table"]
+        self.table_top_z = float(table[2] + self.table_size[2] / 2.0)
+        self.table_rot = Rotation.from_quat(table[3:], scalar_first=True).as_matrix()
+        self.basket_place_xy = (
+            table[:3] + self.table_rot @ np.r_[BASKET_PLACE_LOCAL_XY, 0.0]
+        )[:2]
+
+    def set_layout(self, anchors):
+        """Set the compiled body's pose constants for the next reset."""
+        self._set_anchors(anchors)
+        m = self.model
+        for name, pose in self.initial_anchors.items():
+            body = m.body(name)
+            body.pos[:] = pose[:3]
+            body.quat[:] = pose[3:]
+            mj.mju_normalize4(body.quat)
+            if name != "table":
+                adr = m.joint(f"{name}_free").qposadr.item()
+                free_pose = slice(adr, adr + 7)
+                m.qpos0[free_pose] = np.r_[body.pos, body.quat]
+                m.qpos_spring[free_pose] = m.qpos0[free_pose]
+                m.key_qpos[:, free_pose] = m.qpos0[free_pose]
+        mj.mj_setConst(m, self.data)
 
     def reset(
         self, root_pose, joint_pos, hands, root_velocity=None, joint_velocity=None
