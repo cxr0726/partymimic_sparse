@@ -14,6 +14,25 @@ from tools.data import collect_l9_vla_batch as batch
 
 
 class BatchScheduleTest(unittest.TestCase):
+    def test_resume_does_not_count_old_lateral_grasp_as_adaptive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan_dir = Path(directory)
+            run = plan_dir / "old-grasp"
+            run.mkdir()
+            (run / "report.json").write_text(json.dumps({
+                "center_apple_grasp": True,
+                "apple_grasp_centering": {"selected": True},
+            }))
+            with patch.object(batch, "_runtime", SimpleNamespace(predictor=None), create=True):
+                result = batch.run_one_case(
+                    {"case": run.name}, plan_dir=plan_dir, data_root=plan_dir,
+                    onnx=plan_dir, timeout=60, foot_audit=False,
+                    save_rejected_reference=False, center_apple_grasp=True,
+                )
+        self.assertTrue(result["resumed"])
+        self.assertFalse(result["vla_accepted"])
+        self.assertEqual(result["reason"], "existing_report_has_different_apple_centering_method")
+
     def test_retry_uses_a_free_slot_before_the_search_queue_drains(self):
         rejected = {"case": "rejected"}
         blocked = {"case": "other_active_search"}

@@ -444,7 +444,7 @@ CKPT=logs/g1_sparse5_flat_bones_reset32_pd20_lag02_std1_200k_s0/ckpt_200000.pt
 
 当前 `--settled-delivery` 只另外写入 50 帧恒定指令。剩余 70 帧用于稳定投递的物理验收，整轨保持原指令，两个 Oracle 时域先解码实际入库的 50 帧尾段，播完后继续保持各自最后一个控制包。末尾 70 帧不写入 NPZ 或视觉训练数据，物理验收仍覆盖总长 120 帧的保持区间。从上版 31 条归档裁出训练尾段重复试验，直接在 50 帧处结束时，整轨、50/15、50/20 分别有 26、23、28 条达到稳定门限。只续跑最后一个包 70 帧后，三种回放均为 31/31。[冻结参考尾段复验](results/humano_l9/short_tail_center_grasp_20261211/baseline_probe/summary.json)
 
-`--center-apple-grasp` 在 Plan A 的原候选选定之后测试对心。估计 Dex3 拇指和对侧指尖之间的抓取包络中心，利用闭手前的实测苹果和手腕位姿计算横向偏差。只重解主动臂，腕部姿态继续作为 IK 目标。第一档横移上限为 22 mm，未过门可试半幅。校正后横向偏差须至少减小 2 mm，闭手前苹果相对原回放的位移须在 8 mm 内，并通过整轨、碰撞和两个分块验收。GPU 搜索还需由 CPU ONNX 复验。未通过的校正保留原候选。对照使用第八节的命令并增加 `--center-apple-grasp`，同一输出目录内按验收和对心设置核对已有结果。
+`9787b76` 的一维 `--center-apple-grasp` 在 Plan A 的原候选选定之后测试对心。估计 Dex3 拇指和对侧指尖之间的抓取包络中心，利用闭手前的实测苹果和手腕位姿计算横向偏差。只重解主动臂，腕部姿态继续作为 IK 目标。第一档横移上限为 22 mm，未过门可试半幅。校正后横向偏差须至少减小 2 mm，闭手前苹果相对原回放的位移须在 8 mm 内，并通过整轨、碰撞和两个分块验收。GPU 搜索还需由 CPU ONNX 复验。未通过的校正保留原候选。对照使用第八节的命令并增加 `--center-apple-grasp`。
 
 同一面板以 12 个环境运行新方案，整轨、50/15、50/20 均为 31/31，批次墙钟 494.22 s。23 条采用校正（19 条第一档，4 条半幅），6 条原偏差在 1 cm 内，2 条校正未过物理验收。以 CPU 回放闭手前六拍计算横向偏差，31 条的绝对值中位数由 2.28 cm 降到 0.91 cm，超过 2 cm 的由 19 条降到 9 条。闭手后第 5 至第 30 拍里，拇指和至少一个对侧手指同拍接触的比例由 56.7% 提升到 60.9%，三指同拍接触由 15.0% 提升到 35.6%。每个手指以苹果接触法向力超过 0.10 N 计入，这些比例衡量多指参与。 [逐布局指标](results/humano_l9/short_tail_center_grasp_20261211/paired_grasp_metrics.csv)
 
@@ -453,3 +453,27 @@ CKPT=logs/g1_sparse5_flat_bones_reset32_pd20_lag02_std1_200k_s0/ckpt_200000.pt
 从 31 条训练参考合计去掉 2,170 帧。按均匀块首和 50 帧滚动动作块计算，新增恒定尾段占全部有效动作行的比例由 9.88% 降为 4.37%。逐条验证保存长度比物理 FK 验收长度少 70 帧。实际 Parquet 导出在 `ep2_nom_t15` 写出 1,023 帧，与参考长度一致，剩余两帧的起点只保留两个有效动作。 [汇总](results/humano_l9/short_tail_center_grasp_20261211/comparison.json) · [导出复核](results/humano_l9/short_tail_center_grasp_20261211/export_verification.json)
 
 对采用校正的 23 条逐一冻结指令，并把苹果沿原抓取跨度的水平方向偏置 ±8 mm。以持续 5 拍提起至少 4 cm 且抓取手仍有接触作为抓起通过条件，原参考通过 37/46，校正参考通过 43/46。配对中 6 个偏置由失败变为通过。31 条的非主动臂关节和手指指令逐条一致，其余五个参考关键点的最大数值差为 `3.4e-16`。 [偏置复验](results/humano_l9/short_tail_center_grasp_20261211/perturb_grasp.json) · [参考对拍](results/humano_l9/short_tail_center_grasp_20261211/reference_preservation.json)
+
+## 十、自适应二维腕部对心（2026-12-11）
+
+`--center-apple-grasp` 先保留 22 mm 限幅的一维横移。闭手前六拍以半闭合时三个 Dex3 指尖估算掌内抓取中心。食指与中指连线投影到桌面得到横向，桌面内的正交方向定义手深。全幅横移未通过或三指参与不足时，从该候选回放测量新的手深误差。误差达到 8 mm 才尝试补偿，给定 (0.8 e_{mathrm{depth}}) 并限幅至 ±16 mm。移动量转回当前参考的偏航坐标系，用与横向相同的五次斜坡叠入主动腕。
+
+全幅横移已经通过时，二维候选需要在闭手后的第 5 至 30 拍中增加至少三拍三指同时接触，并且对捏接触至多减少一拍。横向偏差已在 1 cm 内时，也允许在手深残差较大且接触不足的情况下单独修正手深。1D、2D、半幅与原抓法的选择均受整轨、接触和 VLA 两个分块的原有验收约束。原始回放候选从相同的可见前缀快照续跑，截取时考虑最早受影响的 Sparse5 前瞻包。批量复现沿用第八节的命令并增加 `--center-apple-grasp`，新版使用新的输出目录，报告方法为 `adaptive_2d_contact`。
+
+固定 31 布局、12 个环境、8 cm 篮前门限和 50+70 拍尾段，重跑一维基线和自适应二维方案。整轨、50/15、50/20 在两批均通过 31/31。无 RGB 导出的批次墙钟由 502.81 s 降至 472.12 s（−6.1%）。一维基线的 `ep1_full_s401` 在 GPU 搜索后 CPU 50/15 终验未通过，由同池 CPU 采集补回。二维方案仅修正该例手深后通过 CPU 终验，31 条均由 GPU 搜索生成。 [一维基线报告](results/humano_l9/adaptive_grasp_2d_20261211/baseline_panel/collection_summary_fallback.json) · [二维批次报告](results/humano_l9/adaptive_grasp_2d_20261211/adaptive_panel/collection_summary_fallback.json)
+
+| 对拍指标 | 一维基线 | 自适应二维 |
+| --- | ---: | ---: |
+| 横向偏心中位数 | 0.91 cm | 0.87 cm |
+| 手深偏差中位数 | 1.31 cm | 0.97 cm |
+| 横向偏心超过 2 cm | 9/31 | 7/31 |
+| 三指同拍接触 | 35.6% | 44.0% |
+| 拇指与至少一根对侧手指同拍接触 | 60.9% | 62.3% |
+| 闭手观测窗口内从未三指同拍接触 | 8/31 | 3/31 |
+| 单条 worker 用时均值 | 151.64 s | 144.93 s |
+
+独立 CPU 重放的骨盆与两批归档逐帧位级一致。五例采用手深补偿，闭手窗口的三指同拍接触均增加，其余 26 例与一维基线一致。两批的手指指令逐条一致。除改由 GPU 搜索生成的 `ep1_full_s401`，其余 30 条的非主动臂关节见证一致。 [逐例 CPU 复算](results/humano_l9/adaptive_grasp_2d_20261211/paired_grasp_metrics.csv) · [汇总](results/humano_l9/adaptive_grasp_2d_20261211/paired_summary.json)
+
+固定名义抓取中心的掌面倾角消融在六个布局尝试了额外向下 6° 和 12°。`ep1_stress_03` 的掌面更向下后，三指同拍次数仍为零。`ep2_moderate_02` 从 11 拍降至 9 或 8 拍。`ep2_bsk_yawR` 的 12° 候选增加到 8 拍，并通过整轨、50/15、50/20 与 FK 核验。姿态候选仍属于独立试验，正式批次使用上述手深选择流程。 [掌面倾角消融](results/humano_l9/adaptive_grasp_2d_20261211/orientation_probe.json) · [姿态候选复验](results/humano_l9/adaptive_grasp_2d_20261211/orientation_candidate_certification.json)
+
+原生第一视角视频使用与训练相同的 640 × 360 `ego` 相机和 50 Hz 采样。 [三例前后对比](results/humano_l9/adaptive_grasp_2d_20261211/native_ego_three_cases.mp4)

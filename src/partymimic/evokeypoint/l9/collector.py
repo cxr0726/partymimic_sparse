@@ -847,6 +847,7 @@ def _replay_packets(
     command_count=None,
     prefix=None,
     stop_frame=None,
+    observe_frame=None,
 ):
     """Replay frozen packets or a chunk decoder against live proprioception."""
     start = 0 if prefix is None else len(prefix.actions)
@@ -884,6 +885,8 @@ def _replay_packets(
 
     for frame, (packet, hands) in enumerate(steps, start=start):
         rows.append(_observe(scene))
+        if observe_frame is not None:
+            observe_frame(scene, frame)
         if frame == snapshot_frame:
             rows[-1]["qpos"] = scene.data.qpos.copy()
         if sensor is not None:
@@ -1250,50 +1253,108 @@ def _try_centered_apple_grasp(
     *, grasp, release, earliest, side, recorded_hold_ticks, audit_only_ticks, strict_table,
 ):
     from .distill import project_wrist_offsets
-    from .placement import apple_centering_offsets, apple_grasp_span_error, apple_grasp_span_geometry
+    from .placement import (
+        APPLE_GRASP_CENTERING_METHOD,
+        APPLE_GRASP_CONTACT_WINDOW,
+        AppleFingerContacts,
+        apple_centering_depth_offsets,
+        apple_centering_offsets,
+        apple_grasp_planar_error,
+        apple_grasp_span_geometry,
+    )
 
     geometry = apple_grasp_span_geometry(scene, side)
     offsets, diagnostics = apple_centering_offsets(command, rows, grasp, release, earliest, side, geometry)
-    diagnostics["selected"] = False
+    diagnostics.update(method=APPLE_GRASP_CENTERING_METHOD, selected=False)
+    depth_only, depth_info = None, {}
     if offsets is None:
-        return None, diagnostics
+        if diagnostics["reason"] != "already_centered":
+            return None, diagnostics
+        depth_only, depth_info = apple_centering_depth_offsets(
+            command, rows, grasp, release, earliest, side, geometry,
+        )
+        if depth_only is None:
+            return None, diagnostics
+        diagnostics["start_frame"] = depth_info["start_frame"]
 
     diagnostics["attempts"] = []
     recorded_ticks = len(hand) + recorded_hold_ticks
     hold_ticks = recorded_hold_ticks + audit_only_ticks
     held_hand = _with_delivery_hold(hand, hold_ticks) if hold_ticks else hand
+    base = _with_delivery_hold(command, hold_ticks) if hold_ticks else command
     table_limit = max(1.0, 0.02 + max(row["robot_table_N"] for row in rows))
     initial_error = abs(diagnostics["initial_lateral_error_m"])
-    for fraction in (1.0, 0.5):
-        trial, q_trial = project_wrist_offsets(scene, command, witness, offsets * fraction)
-        held_cmd = _with_delivery_hold(trial, hold_ticks) if hold_ticks else trial
-        windows = sliding_windows(held_cmd, FUTURE)
-        replay = _replay_packets(scene, controller, initial_state, windows, held_hand)
+    # Earlier packets can already see the changed approach. Reuse the prefix
+    # only through the last packet whose entire lookahead is unchanged.
+    fork = max(0, diagnostics["start_frame"] - controller.future)
+    visible = fork + controller.future
+    prefix = None
+    if fork:
+        r, a, f, _ = _replay_packets(
+            scene, controller, initial_state, sliding_windows(base, controller.future),
+            held_hand, stop_frame=fork,
+        )
+        prefix = _ReplayPrefix(scene.snapshot(), controller.snapshot(), r[:-1], a, f)
+
+    def replay_grip(held_cmd, windows, *, stop_frame=None):
+        contacts = AppleFingerContacts(scene, side, grasp)
+        saved = prefix if np.array_equal(held_cmd[:visible], base[:visible]) else None
+        replay = _replay_packets(
+            scene, controller, initial_state, windows, held_hand, prefix=saved,
+            observe_frame=contacts, stop_frame=stop_frame,
+        )
+        return replay, contacts.report()
+
+    def trial_grip(delta, kind, fraction, depth_correction=None):
+        cmd, q_trial = project_wrist_offsets(scene, command, witness, delta)
+        held_cmd = _with_delivery_hold(cmd, hold_ticks) if hold_ticks else cmd
+        windows = sliding_windows(held_cmd, controller.future)
+        replay, grip = replay_grip(held_cmd, windows)
         observations, _, forces, _ = replay
         task = evaluate(observations)
-        measured = apple_grasp_span_error(observations, grasp, side, geometry)
-        lateral_error = None if measured is None else measured[0]
+        measured = apple_grasp_planar_error(observations, grasp, side, geometry)
+        lateral_error, depth_error = (None, None) if measured is None else measured[0].tolist()
         apple_displacement = float(np.linalg.norm(observations[grasp - 1]["apple"][:3] - rows[grasp - 1]["apple"][:3]))
         check = {
+            "mode": kind,
             "fraction": fraction,
             "lateral_error_m": lateral_error,
+            "depth_error_m": depth_error,
             "pregrasp_apple_displacement_m": apple_displacement,
             "failed_task_checks": [name for name, passed in task["checks"].items() if not passed],
+            "grip": grip,
         }
+        if depth_correction is not None:
+            check.update(depth_from_m=depth_correction["depth_from_m"], depth_shift_m=depth_correction["depth_shift_m"])
         diagnostics["attempts"].append(check)
+        lateral_limit = initial_error - 0.002
+        if kind == "depth_only":
+            lateral_limit = min(0.012, initial_error + 0.004)
         if not task["passed"] or task["peak_robot_table_N"] > table_limit or forces.max(initial=0.0) > 1.0:
             check["reason"] = "physical_replay"
-            continue
-        if lateral_error is None or abs(lateral_error) > initial_error - 0.002 or apple_displacement > 0.008:
+        elif (
+            lateral_error is None
+            or abs(lateral_error) > lateral_limit
+            or apple_displacement > 0.008
+            or (depth_correction is not None and abs(depth_error) > abs(depth_correction["depth_from_m"]) - 0.002)
+        ):
             check["reason"] = "pregrasp_geometry"
-            continue
+        else:
+            check["reason"] = "raw_pass"
+        return cmd, q_trial, replay, windows, check
+
+    def certify(trial):
+        cmd, q_trial, replay, windows, check = trial
+        if check["reason"] != "raw_pass":
+            return None
+        held_cmd = windows[:, 0]
         vla = _audit_vla_roundtrip(
             scene, controller, initial_state, held_cmd[:recorded_ticks], held_hand[:recorded_ticks],
             evaluate, audit_only_ticks=audit_only_ticks,
         )
         if not vla["passed"] or any(v["robot_table_peak_50hz_N"] > table_limit for v in vla["variants"].values()):
             check["reason"] = "vla_replay"
-            continue
+            return None
         certified = None
         if cpu_controller is not None:
             certified = _certify_cpu_reference(
@@ -1302,10 +1363,74 @@ def _try_centered_apple_grasp(
             )
             if not certified[1]["passed"]:
                 check["reason"] = "cpu_certification"
-                continue
+                return None
         check["reason"] = "selected"
-        diagnostics.update(selected=True, final_lateral_error_m=lateral_error)
-        return (trial, q_trial, replay, vla, certified), diagnostics
+        diagnostics.pop("reason", None)
+        diagnostics.update(
+            selected=True, selected_mode=check["mode"], final_lateral_error_m=check["lateral_error_m"],
+            final_depth_error_m=check["depth_error_m"],
+        )
+        return cmd, q_trial, replay, vla, certified
+
+    def combine_with_depth(full_trial):
+        _, _, replay, _, _ = full_trial
+        depth, info = apple_centering_depth_offsets(
+            command, replay[0], grasp, release, earliest, side, geometry,
+        )
+        if depth is None:
+            return None
+        return trial_grip(offsets + depth, "lateral_depth", 1.0, info)
+
+    def improves_grip(trial, before):
+        after = trial[-1]["grip"]
+        return (
+            after["three_finger_ticks"] >= before["three_finger_ticks"] + 3
+            and after["opposed_ticks"] >= before["opposed_ticks"] - 1
+        )
+
+    if offsets is None:
+        _, grip = replay_grip(
+            base, sliding_windows(base, controller.future),
+            stop_frame=min(grasp + APPLE_GRASP_CONTACT_WINDOW[1], len(base)),
+        )
+        if grip["three_finger_ticks"] < 0.4 * grip["window_ticks"]:
+            depth = trial_grip(depth_only, "depth_only", 1.0, depth_info)
+            if improves_grip(depth, grip):
+                result = certify(depth)
+                if result is not None:
+                    return result, diagnostics
+            elif depth[-1]["reason"] == "raw_pass":
+                depth[-1]["reason"] = "insufficient_contact_gain"
+        diagnostics["reason"] = "kept_original_grasp"
+        return None, diagnostics
+
+    full = trial_grip(offsets, "lateral", 1.0)
+    grip = full[-1]["grip"]
+    full_raw = full[-1]["reason"] == "raw_pass"
+    tried_depth = not full_raw or grip["three_finger_ticks"] < 0.4 * grip["window_ticks"]
+    depth = None
+    if tried_depth:
+        depth = combine_with_depth(full)
+        if depth is not None and (not full_raw or improves_grip(depth, grip)):
+            result = certify(depth)
+            if result is not None:
+                if full_raw:
+                    full[-1]["reason"] = "preferred_depth_candidate"
+                return result, diagnostics
+    result = certify(full)
+    if result is not None:
+        if depth is not None and depth[-1]["reason"] == "raw_pass":
+            depth[-1]["reason"] = "insufficient_contact_gain"
+        return result, diagnostics
+    if not tried_depth:
+        depth = combine_with_depth(full)
+    if depth is not None:
+        result = certify(depth)
+        if result is not None:
+            return result, diagnostics
+    result = certify(trial_grip(0.5 * offsets, "lateral", 0.5))
+    if result is not None:
+        return result, diagnostics
     diagnostics["reason"] = "kept_original_grasp"
     return None, diagnostics
 
@@ -3882,7 +4007,7 @@ def main():
     )
     parser.add_argument(
         "--center-apple-grasp", action="store_true",
-        help="Test a bounded lateral Dex3 wrist correction from the measured pregrasp.",
+        help="Test bounded Dex3 lateral and depth corrections from the measured pregrasp.",
     )
     parser.add_argument("--rounds", type=int)
     parser.add_argument(

@@ -10,6 +10,11 @@ from ..skill import _quintic
 from ..walking import _angle_difference, _yaw
 
 
+APPLE_GRASP_CENTERING_METHOD = "adaptive_2d_contact"
+APPLE_GRASP_CONTACT_WINDOW = (5, 31)
+APPLE_GRASP_MIN_DEPTH_ERROR_M = 0.008
+
+
 def apple_grasp_span_geometry(scene, side):
     """Locate the Dex3 grasp cavity and across-finger axis in the wrist frame."""
     model = scene.model
@@ -30,8 +35,8 @@ def apple_grasp_span_geometry(scene, side):
     return center, direction / np.linalg.norm(direction)
 
 
-def apple_grasp_span_error(rows, grasp, side, geometry):
-    """Measure signed apple offset across the hand before the closing command."""
+def apple_grasp_planar_error(rows, grasp, side, geometry):
+    """Measure apple minus grasp-center error in the hand's tabletop basis."""
     center, local_span = geometry
     samples = rows[max(0, grasp - 6) : grasp]
     wrist = np.stack([row["actual"][2 + side] for row in samples])
@@ -42,39 +47,106 @@ def apple_grasp_span_error(rows, grasp, side, geometry):
     if np.min(lengths) < 0.5:
         return None
     planar_span /= lengths[:, None]
+    planar_depth = np.column_stack((-planar_span[:, 1], planar_span[:, 0]))
+    axes = np.stack((planar_span, planar_depth), axis=1)
     delta = apple[:, :2] - wrist[:, :2] - orientations.apply(center)[:, :2]
-    error = float(np.median(np.sum(delta * planar_span, axis=1)))
-    return error, planar_span[-1]
+    return np.median(np.sum(delta[:, None] * axes, axis=-1), axis=0), axes[-1]
 
 
-def apple_centering_offsets(command, rows, grasp, release, earliest, side, geometry):
-    approach = apple_grasp_span_error(rows, grasp, side, geometry)
-    if approach is None:
-        return None, {"reason": "span_axis_nearly_vertical"}
-    error, direction = approach
-    diagnostics = {"initial_lateral_error_m": error}
-    if abs(error) <= 0.010:
-        return None, {**diagnostics, "reason": "already_centered"}
+def apple_grasp_span_error(rows, grasp, side, geometry):
+    """Measure signed apple offset across the hand before the closing command."""
+    measured = apple_grasp_planar_error(rows, grasp, side, geometry)
+    if measured is None:
+        return None
+    error, axes = measured
+    return float(error[0]), axes[0]
 
+
+def _apple_wrist_offset(command, rows, grasp, release, earliest, side, xy):
     start = max(earliest, grasp - 38)
     ready = grasp - 8
     leave = min(grasp + 45, release - 8)
     hold = min(grasp + 16, leave - 1)
     if start >= ready or hold < grasp:
-        return None, {**diagnostics, "reason": "insufficient_pregrasp_window"}
+        return None, {"reason": "insufficient_pregrasp_window"}
 
     # The tracker's planar reference can carry a separate origin. Rotate the
     # measured correction into its heading, without using the world XY gap.
     yaw = _angle_difference(_yaw(command[grasp - 1, 0]), _yaw(rows[grasp - 1]["actual"][0]))
-    shift = Rotation.from_euler("z", yaw).apply(
-        np.r_[np.clip(0.8 * error, -0.022, 0.022) * direction, 0.0],
-    )
+    shift = Rotation.from_euler("z", yaw).apply(np.r_[xy, 0.0])
     ticks = np.arange(len(command))
     rise = _quintic(np.clip((ticks - start) / (ready - start), 0.0, 1.0))
     fall = 1 - _quintic(np.clip((ticks - hold) / (leave - hold), 0.0, 1.0))
     offsets = np.zeros((len(command), 2, 3))
     offsets[:, side] = (rise * fall)[:, None] * shift
-    return offsets, {**diagnostics, "requested_wrist_shift_m": shift.tolist(), "start_frame": start}
+    return offsets, {"requested_wrist_shift_m": shift.tolist(), "start_frame": start}
+
+
+def apple_centering_offsets(command, rows, grasp, release, earliest, side, geometry):
+    approach = apple_grasp_planar_error(rows, grasp, side, geometry)
+    if approach is None:
+        return None, {"reason": "span_axis_nearly_vertical"}
+    error, axes = approach
+    diagnostics = {"initial_lateral_error_m": float(error[0]), "initial_depth_error_m": float(error[1])}
+    if abs(error[0]) <= 0.010:
+        return None, {**diagnostics, "reason": "already_centered"}
+    offset, profile = _apple_wrist_offset(
+        command, rows, grasp, release, earliest, side,
+        np.clip(0.8 * error[0], -0.022, 0.022) * axes[0],
+    )
+    return offset, {**diagnostics, **profile}
+
+
+def apple_centering_depth_offsets(command, rows, grasp, release, earliest, side, geometry):
+    measured = apple_grasp_planar_error(rows, grasp, side, geometry)
+    if measured is None or abs(measured[0][1]) < APPLE_GRASP_MIN_DEPTH_ERROR_M:
+        return None, {}
+    error, axes = measured
+    depth_m = float(np.clip(0.8 * error[1], -0.016, 0.016))
+    offset, profile = _apple_wrist_offset(
+        command, rows, grasp, release, earliest, side, depth_m * axes[1],
+    )
+    return offset, {**profile, "depth_from_m": float(error[1]), "depth_shift_m": depth_m}
+
+
+class AppleFingerContacts:
+    """Count opposed and three-finger contact during early closure."""
+
+    def __init__(self, scene, side, grasp):
+        model = scene.model
+        self.apple = model.geom_bodyid == model.body("apple").id
+        self.finger = np.full(model.ngeom, -1)
+        for i, digit in enumerate(("thumb", "index", "middle")):
+            bodies = [
+                j for j in range(model.nbody)
+                if model.body(j).name.startswith(f"{SIDES[side]}_hand_{digit}_")
+            ]
+            self.finger[np.isin(model.geom_bodyid, bodies)] = i
+        self.window = range(*(grasp + offset for offset in APPLE_GRASP_CONTACT_WINDOW))
+        self.wrench = np.empty(6)
+        self.opposed_ticks = self.three_finger_ticks = 0
+
+    def __call__(self, scene, frame):
+        if frame not in self.window:
+            return
+        load = np.zeros(3)
+        for i, contact in enumerate(scene.data.contact):
+            a, b = contact.geom1, contact.geom2
+            if self.apple[b]:
+                a, b = b, a
+            if self.apple[a] and self.finger[b] >= 0:
+                mj.mj_contactForce(scene.model, scene.data, i, self.wrench)
+                load[self.finger[b]] += max(0.0, self.wrench[0])
+        thumb, index, middle = load > 0.1
+        self.opposed_ticks += int(thumb and (index or middle))
+        self.three_finger_ticks += int(thumb and index and middle)
+
+    def report(self):
+        return {
+            "opposed_ticks": self.opposed_ticks,
+            "three_finger_ticks": self.three_finger_ticks,
+            "window_ticks": len(self.window),
+        }
 
 
 def apple_release_offsets(rows, release, side):

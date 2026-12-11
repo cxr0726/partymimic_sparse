@@ -126,6 +126,7 @@ def run_one_case(
         _collect_with_basket_fallback,
         collect_l9,
     )
+    from partymimic.evokeypoint.l9.placement import APPLE_GRASP_CENTERING_METHOD
 
     name = case["case"]
     out_dir = plan_dir / name
@@ -166,6 +167,9 @@ def run_one_case(
                 return result(False, report, "existing_report_has_different_delivery_gate", resumed=True)
             if bool(report.get("center_apple_grasp")) != center_apple_grasp:
                 return result(False, report, "existing_report_has_different_apple_centering", resumed=True)
+            centering = report.get("apple_grasp_centering") or {}
+            if center_apple_grasp and centering.get("method") != APPLE_GRASP_CENTERING_METHOD:
+                return result(False, report, "existing_report_has_different_apple_centering_method", resumed=True)
             if (
                 basket_arrival_tol_m is not None
                 and report.get("arrival", {}).get("xy_tolerance_m") != basket_arrival_tol_m
@@ -229,7 +233,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--center-apple-grasp", action="store_true",
-        help="Test a measured lateral Dex3 wrist correction before apple closure.",
+        help="Test measured lateral and depth Dex3 wrist corrections before apple closure.",
     )
     parser.add_argument(
         "--basket-arrival-tol-m", type=float,

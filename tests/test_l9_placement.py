@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 
 from partymimic.evokeypoint.l9.placement import (
+    apple_centering_depth_offsets,
     apple_centering_offsets,
     apple_grasp_offsets,
     apple_release_offsets,
@@ -28,6 +29,32 @@ class OfflinePlacementTest(unittest.TestCase):
         np.testing.assert_array_equal(offsets[:, 0], 0)
         np.testing.assert_array_equal(offsets[:23], 0)
         np.testing.assert_array_equal(offsets[97:], 0)
+
+    def test_depth_offset_uses_the_residual_and_the_command_heading(self):
+        pose = np.zeros((6, 7))
+        pose[:, 3] = 1
+        # Span is world X, so depth is world Y. The command frame is yawed 90 degrees.
+        command_pose = pose.copy()
+        root2 = np.sqrt(0.5)
+        command_pose[0, 3:] = [root2, 0, 0, root2]
+        command = np.repeat(command_pose[None], 120, axis=0)
+        geometry = np.zeros(3), np.array([1, 0, 0])
+        apple = np.array([0.037, 0.015, 0, 1, 0, 0, 0])
+        rows = [{"actual": pose, "apple": apple} for _ in command]
+        offsets, report = apple_centering_depth_offsets(command, rows, 55, 105, 22, 1, geometry)
+        self.assertAlmostEqual(report["depth_from_m"], 0.015)
+        self.assertAlmostEqual(report["depth_shift_m"], 0.012)
+        np.testing.assert_allclose(offsets[55, 1], [-0.012, 0, 0], atol=1e-10)
+        np.testing.assert_array_equal(offsets[:, 0], 0)
+        np.testing.assert_array_equal(offsets[:23], 0)
+        np.testing.assert_array_equal(offsets[97:], 0)
+
+        apple[1] = -0.025
+        offsets, report = apple_centering_depth_offsets(command, rows, 55, 105, 22, 1, geometry)
+        self.assertAlmostEqual(report["depth_shift_m"], -0.016)
+        np.testing.assert_allclose(offsets[55, 1], [0.016, 0, 0], atol=1e-10)
+        apple[1] = 0.004
+        self.assertIsNone(apple_centering_depth_offsets(command, rows, 55, 105, 22, 1, geometry)[0])
 
     def test_release_moves_apple_towards_pocket_and_preserves_other_wrist(self):
         release = 45
