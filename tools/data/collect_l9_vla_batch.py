@@ -198,11 +198,17 @@ def main() -> int:
     parser.add_argument("--gpu-device", default="cuda:0")
     parser.add_argument("--gpu-batch-wait-us", type=float, default=100.0)
     parser.add_argument("--gpu-eager-geometry", action="store_true", help="Capture unfused geometry in CUDA Graph.")
+    parser.add_argument(
+        "--gpu-cpu-fallback", action="store_true",
+        help="After CUDA collection, rerun rejected layouts with the original CPU collector if still below target.",
+    )
     args = parser.parse_args()
     if min(args.target, args.workers, args.timeout) <= 0 or not math.isfinite(args.timeout):
         parser.error("--target, --workers and --timeout must be positive")
     if not 0 <= args.gpu_batch_wait_us <= 1000:
         parser.error("--gpu-batch-wait-us must be in [0, 1000]")
+    if args.gpu_cpu_fallback and args.sparse5_pt is None:
+        parser.error("--gpu-cpu-fallback requires --sparse5-pt")
     if args.sparse5_pt is not None:
         args.sparse5_pt = args.sparse5_pt.resolve()
         if not args.sparse5_pt.is_file():
@@ -251,6 +257,17 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
 
     workers = min(args.workers, args.target)
     ctx = get_context("spawn")
+
+    def submit(pool, batch, dest):
+        return [
+            pool.submit(
+                run_one_case, case, plan_dir=dest, data_root=data_root, onnx=onnx,
+                timeout=args.timeout, foot_audit=args.foot_audit,
+                save_rejected_reference=args.save_rejected_reference,
+            )
+            for case in batch
+        ]
+
     service = nullcontext()
     if args.sparse5_pt is not None:
         import yaml
@@ -283,19 +300,7 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
                 f"(accepted so far: {accepted}/{args.target}, workers={args.workers}) ===",
                 flush=True,
             )
-            futs = [
-                pool.submit(
-                    run_one_case,
-                    case,
-                    plan_dir=plan_dir,
-                    data_root=data_root,
-                    onnx=onnx,
-                    timeout=args.timeout,
-                    foot_audit=args.foot_audit,
-                    save_rejected_reference=args.save_rejected_reference,
-                )
-                for case in batch
-            ]
+            futs = submit(pool, batch, plan_dir)
             for fut in as_completed(futs):
                 res = fut.result()
                 results_by_case[res["case"]] = res
@@ -308,6 +313,32 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
                     f"{'PASS' if res['vla_accepted'] else 'FAIL'} ({res['reason']}, {res['wall_time_s']:.1f}s)",
                     flush=True,
                 )
+
+    gpu_accepted = sum(r["vla_accepted"] for r in results_by_case.values())
+    fallback = []
+    fallback_wall = 0.0
+    if args.gpu_cpu_fallback and gpu_accepted < args.target:
+        retry = [c for c in cases[:cursor] if not results_by_case[c["case"]]["vla_accepted"]]
+        retry.sort(key=lambda case: effort[case["case"]], reverse=True)
+        recovery_dir = plan_dir.parent / "cpu_fallback" / "plan_a"
+        recovery_dir.mkdir(parents=True, exist_ok=True)
+        fallback_started = time.monotonic()
+        if retry:
+            print(f"=== CPU fallback: submitting {len(retry)} rejected layouts ===", flush=True)
+            with ProcessPoolExecutor(
+                max_workers=min(workers, len(retry)), mp_context=ctx,
+                initializer=_init_worker, initargs=(skills, None),
+            ) as pool:
+                for future in as_completed(submit(pool, retry, recovery_dir)):
+                    result = future.result()
+                    previous = results_by_case[result["case"]]
+                    result["gpu_attempt"] = {
+                        "run_dir": previous["run_dir"], "reason": previous["reason"],
+                    }
+                    fallback.append(result)
+                    results_by_case[result["case"]] = result
+                    print(f"CPU fallback {result['case']}: {result['reason']}", flush=True)
+            fallback_wall = time.monotonic() - fallback_started
 
     ordered_results = [results_by_case[c["case"]] for c in cases[:cursor]]
     accepted_ordered = [r for r in ordered_results if r["vla_accepted"]][: args.target]
@@ -338,7 +369,15 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
             "batch_wait_us": args.gpu_batch_wait_us,
             "service_stats": service.stats,
         }
-    summary_path = plan_dir.parent / "collection_summary.json"
+    if args.gpu_cpu_fallback:
+        summary["gpu_cpu_fallback"] = {
+            "gpu_accepted": gpu_accepted,
+            "attempted": len(fallback),
+            "accepted": sum(r["vla_accepted"] for r in fallback),
+            "wall_time_s": round(fallback_wall, 2),
+        }
+    name = "collection_summary_fallback.json" if args.gpu_cpu_fallback else "collection_summary.json"
+    summary_path = plan_dir.parent / name
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(
         json.dumps(

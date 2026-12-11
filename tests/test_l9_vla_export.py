@@ -97,6 +97,29 @@ class L9VlaExportValidationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "50/15 and 50/20"):
                 _validate_run_for_vla_export(d)
 
+    def test_validate_rejects_gpu_rollout_without_cpu_certification(self):
+        from partymimic.evokeypoint.l9.vla_export import _validate_run_for_vla_export
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            report = {
+                "accepted": True,
+                "deterministic": True,
+                "reference_certificate": {"passed": True},
+                "interfoot_peak_200hz_N": 0.0,
+                "search_backend": "torch_cuda_fp32",
+                "vla_replay": {
+                    "evaluated": True,
+                    "passed": True,
+                    "variants": {"50_15": {"passed": True}, "50_20": {"passed": True}},
+                },
+                "cpu_certification": {"evaluated": True, "passed": False},
+            }
+            (d / "report.json").write_text(json.dumps(report))
+            (d / "reference_1d.npz").write_bytes(b"placeholder")
+            with self.assertRaisesRegex(ValueError, "CPU ONNX certification"):
+                _validate_run_for_vla_export(d)
+
     def test_compute_stage_ids_monotonic_and_bounded(self):
         from partymimic.evokeypoint.l9.vla_export import compute_stage_ids
 
