@@ -218,6 +218,8 @@
   1. **坚持 FP32，不要盲目开 FP16/BF16**：`Sparse5` 仅 ~9M 参数（~35–46 MB），在 4070 SUPER / 4090 上 FP32 批量前向仅 ~0.2 ms、显存仅占几十 MB；保持 FP32 可把 GPU 与 CPU ONNX 的单步误差压在 $\sim 10^{-6}$。
   2. **搜索走 GPU，终验对齐部署后端**：由于长时程复杂接触具混沌放大效应，极少数边界例可能因 $10^{-6}$ 浮点差异出现分叉，因此建议**候选搜索阶段全程跑 GPU 批量推理，胜出轨迹在最终入库门再用目标部署后端（如 CPU `sparse5.onnx`）跑 1 遍独立确定性复验**。
 
+> **方案 A 已接入实验采集入口。** 同一份原始 `.pt` 由单个 GPU 进程加载，CPU worker 通过共享内存传送观测。当前实现使用固定大小的 CUDA Graph 和编译后的运动学，GPU 搜索、同后端确定性以及 CPU ONNX 入库复验详见第七节。本节的显存、批量吞吐和延迟数字是选型估算。
+
 ### 3.2 CPU 侧的“零架构改动”生态红利
 - **MuJoCo 4.1.0（2026-12-01 发布）**：当前 `uv.lock` 锁在 `3.11.0`。4.1.0 新增 **4-wide SIMD 核**（官方基准实测 **Unitree G1 + 灵巧手 CPU 步进提速 ~1.3×**，Shadow Hand/ALOHA 提速 2.1–2.2×），并原生内置 C 层对偶有效集稠密 QP 求解器 **`mju_QP`**（原生支持盒约束、双边线性不等式、软约束与有效集热启动，零外部依赖）。升级前在 31 个固定布局上跑一遍回归确认通过率即可无痛白拿提速。
 - **C++ 多线程 CPU 步进**：若物理层坚持使用 CPU FP64 + `noslip=2`，可借助 MuJoCo 官方 `mujoco.rollout`（或社区持久化环境池 `MuJoCoUni` `BatchEnvPool`）绕开 Python GIL，在单进程内驱动多核 C++ 线程并行推进多个候选环境并与单 GPU 策略服务对接。
@@ -333,3 +335,45 @@ PANEL=results/humano_l9/plan_a_recheck/manifest.json
 ```
 
 常规采集可按任务规模选用现有批量清单和 `--target`。需要诊断时加 `--foot-audit` 写逐帧足底 CSV。输出目录可用于续跑，完成的任务按现有报告复核。每个任务的归档在整条采集及条件回退完成后才发布。worker 的超时异常在控制流回到 Python 时处理。
+
+---
+
+## 七、方案 A 实装与 GPU 对照（2026-12-11）
+
+从 `ckpt_200000.pt` 恢复策略、归一化和 `kp2q`，复用 ONNX 导出器的 Sparse5 输入语义。批量实现与单条导出共用 PyTorch 几何计算。现用 ONNX 中 33 个有同名的策略初始化张量均与检查点逐字节一致，单条重导出通过现有 ONNX 输入形状和动作对拍。MuJoCo、IK、8 cm 默认篮前门限和参考编码沿用 CPU 采集配置。[原始策略和批量几何](src/partymimic/sparse5_deploy.py) · [导出接口复核](results/humano_l9/sparse5_gpu_20261211/export_check.log)
+
+- **GPU 搜索**使用单进程、固定 worker 槽位和 CUDA Graph。每次推理的批量形状及请求所在行固定，避免异步到达改变同一 worker 的计算路径。编译只融合运动学与姿态特征，策略用 FP32 IEEE 运算，保持 `kp2q` 分支。[GPU 服务](src/partymimic/evokeypoint/sparse5_gpu.py)
+- **物理入库**先验证 GPU 侧整轨、确定性、FK 和两个 Oracle 时域，再从同一起点用现有 CPU ONNX 独立重放同一个冻结参考。CPU 跑两次整轨对拍确定性，并分别跑 50/15 和 50/20。需要桌面净空的候选在 CPU 侧也应用对应触桌门限。双后端都过门才输出训练 NPZ，实测骨盆来自 CPU ONNX 重放，供现有视觉导出与动作锚定使用。[采集终验](src/partymimic/evokeypoint/l9/collector.py)
+
+```bash
+PANEL=results/humano_l9/plan_a_recheck/manifest.json
+CKPT=logs/g1_sparse5_flat_bones_reset32_pd20_lag02_std1_200k_s0/ckpt_200000.pt
+.venv/bin/python -u tools/data/collect_l9_vla_batch.py \
+  --manifest "$PANEL" --target 31 --workers 6 --timeout 2400 \
+  --sparse5-pt "$CKPT" --out results/humano_l9/plan_a_gpu_panel
+```
+
+CPU 基线用同一批量入口与清单，设置独立输出目录并省略 `--sparse5-pt`。实验用 `--save-rejected-reference` 可保留诊断用的一维参考。当前实现每帧仍计算完整策略，包括参考编码和 `kp2q`，优化收益包含共享服务、CUDA Graph 和编译几何的组合。
+
+### 同观测动作对拍
+
+用 4070 SUPER 对 3,769 个来自 CPU ONNX 真实物理回放的观测输入逐帧对拍。GPU/ONNX 的动作平均绝对误差为 `1.02e-6`，P99 为 `6.20e-6`，最大 `1.62e-5`。按各关节的控制比例换算，最大目标关节角差约为 0.00018°。固定 6 槽时，CUDA Graph 的推理与拷贝从未融合几何的约 1.56 ms 降至融合后的约 0.34 ms。先导试验中，`ep2_nom_raw` 的 GPU 搜索产物经 CPU 入库复验后，用原有导出器写了 886 帧 Parquet，实测骨盆同步误差为零。[同输入动作对拍](results/humano_l9/sparse5_gpu_20261211/recorded_action_parity.json) · [未融合计时](results/humano_l9/sparse5_gpu_20261211/graph_smoke.log) · [融合计时](results/humano_l9/sparse5_gpu_20261211/compile_smoke.log) · [导出复核](results/humano_l9/sparse5_gpu_20261211/export_episode.log)
+
+### 31 布局、6 并发的对照
+
+| 采集方式 | 批次墙钟 | 入库 | 搜索后端整轨 / 50/15 / 50/20 | CPU 目标整轨 / 50/15 / 50/20 |
+| :--- | ---: | ---: | :--- | :--- |
+| CPU ONNX 搜索与复验 | 888.25 s | 31/31 | 31/31 · 31/31 · 31/31 | 31/31 · 31/31 · 31/31 |
+| GPU 搜索，增加 CPU ONNX 复验 | 539.35 s | 29/31 | 31/31 · 31/31 · 31/31 | 29/31 · 31/31 · 31/31 |
+| GPU 搜索 + CPU 复验 + CPU 回退 | 664.14 s | 31/31 | 31/31 · 31/31 · 31/31 | 31/31 · 31/31 · 31/31 |
+
+GPU 搜索加 CPU 复验将墙钟缩短 39.28%，单条均值由 159.98 s 降至 95.08 s，其中 CPU 复验平均用 23.55 s。CUDA 服务共响应 646,288 次，平均每批约 1.30 个有效请求，图与拷贝的累计执行时间为 174.24 s。六槽是固定容量，实际异步请求多为小批。本轮 GPU 服务单进程显存约 362 MiB。两组 FK 和搜索确定性均为 31/31，CPU 目标两次整轨也全部确定。双足互碰峰值均为 0 N，目标整轨的最大触桌力均约 4.823 N。[CPU 基线](results/humano_l9/sparse5_gpu_20261211/cpu/collection_summary.json) · [GPU 放行报告](results/humano_l9/sparse5_gpu_20261211/gpu/collection_summary.json)
+
+两例未入库均为 CPU 整轨的篮内谓词失败，同一参考在 CPU 的两个 Oracle 时域均通过。入库保留原末帧接触要求。
+
+- `ep1_stress_01` 第 1,251 帧开始出现超过 1 mm 的苹果位置差，发生在放手之前。CPU 整轨曾达到连续 25 拍，末帧苹果位置仍在篮内几何范围，果篮接触力降为 0 N，GPU 对应帧约 0.677 N。同参考最大骨盆水平差约 1.41 mm。[冻结参考复验](results/humano_l9/sparse5_gpu_20261211/ep1_stress_01_frozen_replay.json)
+- `ep1_full_s401` 第 913 帧下发释放，第 919 帧苹果位置差超过 1 mm。两后端都在第 923 帧首次检测到果篮接触，随后弹跳路径分开。CPU 的苹果最终落至篮外，GPU 第 942 帧起保持篮内判定。同参考最大骨盆水平差仅 0.054 mm。[冻结参考复验](results/humano_l9/sparse5_gpu_20261211/ep1_full_s401_frozen_replay.json)
+
+加 `--gpu-cpu-fallback` 可在 GPU 批次结束后，只对缺少合格样本的布局用旧 CPU 采集器从初态重新搜索。GPU 的拒收报告和参考保留在原目录，CPU 回退产物置于 `cpu_fallback/plan_a`，合并后的可入库路径写入 `collection_summary_fallback.json`。对已完成的 GPU 输出目录执行补采时，2/2 回退成功，两条 NPZ 的 SHA-256 均与 CPU 基线对应布局一致。CPU 回退阶段用 113.34 s，含重新初始化和续跑检查的整次补采用 124.79 s。将两次运行相加为 664.14 s，比 CPU 基线节省 25.23%，即相同入库数量下吞吐快 1.34 倍。[CPU 回退汇总](results/humano_l9/sparse5_gpu_20261211/gpu/collection_summary_fallback.json)
+
+合并后的 31 条里，29 条来自 GPU 搜索，2 条来自 CPU 回退。以同一组布局的实测 CPU 轨迹比较，持篮 49 拍指令／实测骨盆 XY 位移向量误差的逐布局中位数在两种方案中都约为 3.12 cm。桌前操作时的世界系骨盆 XY 间距中位数为 CPU 基线 24.02 cm、组合 22.64 cm。三种 CPU 回放下，逐布局的触桌峰值变化均小于 0.00024 N。组合数据满足已有动作与物理验收，GPU 生成的 29 条参考文件与 CPU 基线存在数值差异。[逐布局对照](results/humano_l9/sparse5_gpu_20261211/per_layout.csv)
