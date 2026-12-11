@@ -177,7 +177,47 @@
 | **3. MuJoCo 物理仿真（`L9Scene`）** | **⚠️ 有条件可行（`MuJoCo-Warp`）** | **❌ 变慢！**（官方文档明确 MJWarp 针对高吞吐而非低延迟） | **🔥 10–50× 总吞吐**（单卡 4090 并行 128–512 环境；项目 `uv.lock` 已含 `mujoco-warp==3.11.0` 与 `mjlab==1.6.0`） | **必须警惕的两大硬坑**：<br>① `mujoco_warp` **不支持 `noslip_iterations > 0`**（官方 GitHub Issue #87 已关闭且不计划实现，因 noslip 为串行 PGS 后处理），而 [`l9/scene.py`](src/partymimic/evokeypoint/l9/scene.py#L155-L157) 依赖 `elliptic + impratio=10 + noslip_iterations=2` 抑制 Dex3 抓苹果/提篮滑脱。<br>② `mujoco_warp` 为 **FP32**（CPU MuJoCo 为 FP64），凸包 narrowphase 与椭圆摩擦存在微小 parity 差异（Issue #1415/#1885/#2090），不能 1-bit 替代 CPU 确定性验收。<br>**可行路线**：① **GPU 批量粗筛 + CPU 精确过门**（4090 并行扫数百个布局×站位/步态/补步候选，仅胜出者过 1 遍 CPU 门）；或 ② 先实测将 `L9Scene` 物理统一为 **`pyramidal + noslip=0`**（与 [env.py](src/partymimic/env.py#L77-L86) 中 `PartyMimic` 训练配置完全一致），若 Dex3 抓握稳健则可直接全链路原生 GPU 并行。 |
 | **4. 视觉 RGB 渲染与导出（`vla_export.py`）** | **✅ 建议 GPU 渲染 + 硬编** | EGL 已在 GPU 渲染 | 多进程 EGL + `h264_nvenc` | 采数阶段已设 `MUJOCO_GL=disable` 不耗时；但导出 200+ 条 `640×360 @ 50Hz` MP4 时，改用 `h264_nvenc` 硬编并向量化 [vla_export.py](src/partymimic/evokeypoint/l9/vla_export.py#L596-L602) 的 `q01/q99` 双重循环可显著压缩导出时间。 |
 
-### 补充：CPU 侧的“零架构改动”生态红利
+### 3.1 `Sparse5` 底层策略上 GPU：现行 ONNX 的限制与三种落地方案
+
+针对“**现有 `sparse5.onnx` 能否直接放到 GPU 推理？需要导出什么模型？**”，经源码核查（[pyproject.toml](pyproject.toml#L22-L23)、[controller.py](src/partymimic/evokeypoint/controller.py#L30-L35)、[tools/export_deploy_onnx.py](tools/export_deploy_onnx.py#L106-L200)）有以下两点硬限制与三种落地方案：
+
+#### 现有 `sparse5.onnx` 的 2 个硬限制
+1. **当前依赖为纯 CPU 版 `onnxruntime`**：[pyproject.toml](pyproject.toml#L22-L23) 装的是 `onnxruntime>=1.23.2`（不含 CUDA EP），[`Sparse5Controller`](src/partymimic/evokeypoint/controller.py#L33-L35) 硬编码了 `providers=["CPUExecutionProvider"]`。若用 ORT 跑 GPU 需先卸载 `onnxruntime` 再安装 **`onnxruntime-gpu`**（并对齐本机 CUDA/cuDNN）。
+2. **现有 `sparse5.onnx` 写死了 `batch_size = 1`，无法合批**：[`DeploySparse5`](tools/export_deploy_onnx.py#L106-L145) 与 [`export_sparse5`](tools/export_deploy_onnx.py#L198-L200) 的三个输入全是 **1D 扁平向量**（`proprio: [H*93]`、`root_quat_hist: [H*8]`、`ref_kp: [(W+1)*42]`），内部 `.view(self.W + 1, ...)` / `.reshape(1, -1)` / `.unsqueeze(0)` 均按单样本硬编码且未传 `dynamic_axes`。直接切 `CUDAExecutionProvider` 只能跑 `B = 1`，既无法合批释放显存带宽，也会在多进程各自建 session 时浪费多份 CUDA 上下文显存，且无法拆分预计算 `encode(goal)`。
+
+#### GPU 推理的三种模型与落地路径
+
+| 方案 | 需要导出什么模型？ | 依赖改动 | 批量 (`B=16–64`) + 预计算 `z` | 推荐场景 |
+| :--- | :--- | :--- | :---: | :--- |
+| **方案 A：PyTorch GPU 直接加载原 `.pt`** | **无需导出任何新模型**（直接复用训练 `.pt`，如 `ckpt_200000.pt`） | **零新依赖**（`uv.lock` 已有 `torch==2.9.0+cu128`） | **✅ 全部支持**（+ CUDA Graph） | **⭐ 首选（有原 `.pt` 时最省心、最快）** |
+| **方案 B：从 `.pt` 重导动态 Batch ONNX** | 导出 `sparse5_batched.onnx`（可选拆 `encoder` / `decoder` 两个 ONNX） | 需换装 `onnxruntime-gpu`（或 TensorRT） | **✅ 支持批量**（拆分后可预计算 `z`） | 需保留纯 ONNX / C++ 跨语言部署契约 |
+| **方案 C：手头仅有一份 `sparse5.onnx`（无 `.pt`）** | ① 直接跑现成 `.onnx`（仅 `B=1`）；<br>② **推荐**：把 `.onnx` 权重直接读回 PyTorch 批量模型 | ① 换装 `onnxruntime-gpu`；<br>② 仅用 `onnx` 包读权重进现成 `torch` | ① ❌ 仅 `B=1`；<br>② **✅ 全部支持** | 暂时拿不到原 `.pt` 时的最佳替代 |
+
+- **方案 A 实施要点（最推荐）**：仓内已有 [`export_deploy_onnx.load()`](tools/export_deploy_onnx.py#L147-L165) 与原生支持 Batch + CUDA 的 [`Kinematics`](src/partymimic/kinematics.py#L18-L113)。仅需编写约 40 行 `BatchedDeploySparse5(nn.Module)`（将 [`DeploySparse5`](tools/export_deploy_onnx.py#L106-L145) 中的 `.view(self.W+1, ...)` 等改为前导 batch 维 `[B, ...]`，去掉 `.unsqueeze(0)`），在单张 GPU 上配合 `torch.cuda.CUDAGraph`（或 `torch.compile(mode="reduce-overhead")`）运行；对静态 1D 参考轨还可直接批量调用 [`pi.encode(goal)`](src/partymimic/networks.py#L372-L374) 预计算整轨 `z[0..T-1]`，推理循环只跑 Decoder。
+- **方案 B 实施要点（动态 Batch ONNX）**：基于上述 `BatchedDeploySparse5` 重新导出，传入动态 batch 轴并在推理端配合 `CUDAExecutionProvider` + `IOBinding`：
+  ```python
+  torch.onnx.export(
+      batched_dep,
+      (prop_b, rq_b, rk_b),
+      "sparse5_batched.onnx",
+      input_names=["proprio", "root_quat_hist", "ref_kp"],
+      output_names=["action"],
+      dynamic_axes={
+          "proprio": {0: "B"},
+          "root_quat_hist": {0: "B"},
+          "ref_kp": {0: "B"},
+          "action": {0: "B"},
+      },
+      opset_version=17,
+      dynamo=False,
+  )
+  ```
+- **方案 C 实施要点（无 `.pt` 复用现成 `.onnx`）**：现行 `sparse5.onnx` 仅含标准 `Linear + ELU + RunningNorm` 与运动学张量运算（无自定义算子，全部权重位于 `graph.initializer`），可直接解析 initializer 权重灌入 PyTorch `BatchedDeploySparse5`（或经 `onnx2torch` 转换），无需原 `.pt` 即可获得与方案 A 等同的批量 GPU 推理与 `z` 预计算能力。
+- **精度与验收两条实战铁律**：
+  1. **坚持 FP32，不要盲目开 FP16/BF16**：`Sparse5` 仅 ~9M 参数（~35–46 MB），在 4070 SUPER / 4090 上 FP32 批量前向仅 ~0.2 ms、显存仅占几十 MB；保持 FP32 可把 GPU 与 CPU ONNX 的单步误差压在 $\sim 10^{-6}$。
+  2. **搜索走 GPU，终验对齐部署后端**：由于长时程复杂接触具混沌放大效应，极少数边界例可能因 $10^{-6}$ 浮点差异出现分叉，因此建议**候选搜索阶段全程跑 GPU 批量推理，胜出轨迹在最终入库门再用目标部署后端（如 CPU `sparse5.onnx`）跑 1 遍独立确定性复验**。
+
+### 3.2 CPU 侧的“零架构改动”生态红利
 - **MuJoCo 4.1.0（2026-12-01 发布）**：当前 `uv.lock` 锁在 `3.11.0`。4.1.0 新增 **4-wide SIMD 核**（官方基准实测 **Unitree G1 + 灵巧手 CPU 步进提速 ~1.3×**，Shadow Hand/ALOHA 提速 2.1–2.2×），并原生内置 C 层对偶有效集稠密 QP 求解器 **`mju_QP`**（原生支持盒约束、双边线性不等式、软约束与有效集热启动，零外部依赖）。升级前在 31 个固定布局上跑一遍回归确认通过率即可无痛白拿提速。
 - **C++ 多线程 CPU 步进**：若物理层坚持使用 CPU FP64 + `noslip=2`，可借助 MuJoCo 官方 `mujoco.rollout`（或社区持久化环境池 `MuJoCoUni` `BatchEnvPool`）绕开 Python GIL，在单进程内驱动多核 C++ 线程并行推进多个候选环境并与单 GPU 策略服务对接。
 
@@ -208,11 +248,11 @@
 
 ### P1（1–2 天｜GPU 批量策略推理 + 替换 OSQP 求解器｜再提速 **2×–4×**：降到 ~10–25 s/条）
 
-1. **`Sparse5` 底层策略迁移至常驻 GPU 批量推理服务**（[src/partymimic/evokeypoint/controller.py](src/partymimic/evokeypoint/controller.py)）：
-   - 将 `DeploySparse5`（FP32，或直接从 `.pt` 构造同架构 PyTorch 模块）常驻于单张 GPU（开启 `torch.cuda.CUDAGraph`）；
+1. **`Sparse5` 底层策略迁移至常驻 GPU 批量推理服务**（[src/partymimic/evokeypoint/controller.py](src/partymimic/evokeypoint/controller.py)，模型选型与导出细节见 **§3.1 方案 A/B/C**）：
+   - 优先按 **§3.1 方案 A** 直接用 PyTorch GPU 加载原 `.pt` 构建 `BatchedDeploySparse5`（FP32 + `torch.cuda.CUDAGraph`，零新依赖；无 `.pt` 时按方案 C 从现有 `sparse5.onnx` 读取权重灌入，或按方案 B 导出带 `dynamic_axes` 的 `sparse5_batched.onnx`）；
    - 16–32 个 CPU MuJoCo worker 通过共享内存环形缓冲提交观测，服务端凑成 batch 一次前向（单步摊销 <10 µs），彻底释放 CPU 内存带宽；
    - 进一步利用 [`Policy.encode(goal)`](src/partymimic/networks.py#L372-L374) 与本体状态无关的特性，对整条 1D 静态序列一次性在 GPU 上批量预计算 `z[0..T-1]`，推理步只跑 Decoder（再省 44% 算力）；
-   - 最终入库验收（L2734 & L2966）可保留 CPU ONNX 复核选项，确保与现有 CPU ONNX 100% 契约一致。
+   - 最终入库验收（L2734 & L2966）保留 CPU `sparse5.onnx` 复核选项，确保与现有部署契约 100% 一致。
 2. **用“Cholesky 快通道 + 对偶有效集稠密 QP”替换 OSQP**（[src/partymimic/evokeypoint/ik.py](src/partymimic/evokeypoint/ik.py#L300-L328)）：
    - 每帧先做 $35 \times 35$ 稠密 Cholesky 求解 $x_u = -P^{-1}q$ 并检查 $l \le C x_u \le u$，满足则直接精确返回；
    - 约束激活时调用 **`daqp`**（或 **`proxsuite` ProxQP dense**，或升级 MuJoCo 4.1 后直接调原生 C 接口 **`mujoco.mju_QP`**）并跨帧热启动有效集。单条布局总 IK 耗时压至 **< 1 s**，同时根除 `ep2_full_s304` 类 ADMM 收敛卡死。
