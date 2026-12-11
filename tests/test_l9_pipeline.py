@@ -276,6 +276,24 @@ class L9SceneAndSkillTest(unittest.TestCase):
         self.assertLess(h_1c[br_rel, 0], 0.1)
         self.assertEqual(p_1c.shape[1:], (6, 7))
 
+    def test_ik_prefix_keeps_touchdown_beyond_cutoff(self):
+        from partymimic.evokeypoint.l9.scene import L9Scene
+        from partymimic.evokeypoint.stabilize import WalkingIK
+
+        init = self.skill["initial"]
+        scene = L9Scene(DATA_ROOT, init["anchors"], table_size=init["scene"]["table_size"])
+        scene.reset(init["root_pose"], init["joint_pos"], init["hand"])
+        targets = np.repeat(scene.keypoints()[None], 12, axis=0)
+        targets[2:, 4, 0] += np.linspace(0.02, 0.10, 10)
+        stance = np.ones((len(targets), 2), dtype=bool)
+        stance[2:10, 0] = False
+        ik = WalkingIK(scene.model, anchor_liftoff=True)
+        qpos = scene.data.qpos.copy()
+        full_pose, full_state = ik.solve(targets, stance, qpos)
+        short_pose, short_state = ik.solve(targets, stance, qpos, frame_count=6)
+        np.testing.assert_array_equal(short_pose, full_pose[:6])
+        np.testing.assert_array_equal(short_state, full_state[:6])
+
     def test_scene_predicates_and_bimanual_projection(self):
         from partymimic.evokeypoint.l9.collector import BimanualFeasibleReference
         from partymimic.evokeypoint.l9.scene import BASKET_PLACE_XY, L9Scene

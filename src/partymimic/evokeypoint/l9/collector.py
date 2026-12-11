@@ -1536,6 +1536,7 @@ def collect_l9(
             )
     reg_cap_1, reg_cap_2 = (0.080, 0.100) if rigid else (0.055, 0.070)
     cached_base_ik = None
+    cached_prefix = None
 
     corrective_audits = []
     corrective_diagnostics = None
@@ -1752,6 +1753,17 @@ def collect_l9(
                 return None
         return replacement
 
+    def ik_frame_count(start, *checkpoints, blend=0):
+        if mode != "plan_a":
+            return None
+        following = min(
+            (frame for frame in checkpoints if frame is not None and frame >= start),
+            default=n_frames,
+        )
+        # Just before the next replan the controller still sees FUTURE old poses.
+        # Keep the original seam duration even when those phases overlap.
+        return min(n_frames, max(following + FUTURE, start + blend)) - start
+
     for attempt in range(rounds + 1 + int(local_recovery)):
         recover_basket = attempt > rounds
         if recover_basket:
@@ -1820,9 +1832,28 @@ def collect_l9(
                 cached_base_ik = None
                 last_geometry = geometry
         iter_target = working_target.copy()
-        if cached_base_ik is None:
-            cached_base_ik = ik.solve(iter_target, stance, qpos0)
-        feasible, ik_state = cached_base_ik[0].copy(), cached_base_ik[1].copy()
+        n_frames = len(iter_target)
+        if mode == "plan_a":
+            count = ik_frame_count(
+                0, arrival_frame if has_approach else None,
+                carry_arr if has_carry_walk else None, basket_settle_frame,
+            )
+            # Reuse the first segment across downstream changes. With both
+            # feet down at the cutoff, IK cannot depend on a later touchdown.
+            key = None
+            if stance[count - 1].all():
+                key = iter_target[:count].tobytes(), stance[:count].tobytes()
+            if key is not None and cached_prefix is not None and key == cached_prefix[0]:
+                base_ik = cached_prefix[1]
+            else:
+                base_ik = ik.solve(iter_target, stance, qpos0, frame_count=count)
+                if key is not None:
+                    cached_prefix = key, base_ik
+        else:
+            if cached_base_ik is None:
+                cached_base_ik = ik.solve(iter_target, stance, qpos0)
+            base_ik = cached_base_ik
+        feasible, ik_state = (array.copy() for array in base_ik)
         command_offsets = None
         if rigid:
             command_offsets = _rigid_leg_translation(
@@ -1851,7 +1882,6 @@ def collect_l9(
         apple_shift_xy = np.zeros(2)
         basket_shift_xy = np.zeros(2)
 
-        n_frames = len(iter_target)
         f = 0
         while f < n_frames:
             row = _observe(scene)
@@ -1897,7 +1927,14 @@ def collect_l9(
                     basket_settle_frame += added
                     n_frames += added
                     q_prev = witnesses[-1][0].copy()
-                    tail_fk, tail_q = ik.solve(iter_target[f:], stance[f:], scene.data.qpos.copy())
+                    tail_fk, tail_q = ik.solve(
+                        iter_target[f:], stance[f:], scene.data.qpos.copy(),
+                        frame_count=ik_frame_count(
+                            f, arrival_frame if has_approach else None,
+                            carry_arr if has_carry_walk else None, basket_settle_frame,
+                            blend=16,
+                        ),
+                    )
                     # Preserve the command origin at the splice. The new physical
                     # step is in the scene frame and has no accumulating lead.
                     gauge = q_prev[:2] - tail_q[0, :2]
@@ -1906,7 +1943,7 @@ def collect_l9(
                         ik, q_prev, tail_q, tail_fk, qpos0, n_blend=16
                     )
                     command_offsets = np.broadcast_to(gauge, (n_frames, 2))
-                    _translate_rigid_fk(tail_fk, tail_q, command_offsets[f:])
+                    _translate_rigid_fk(tail_fk, tail_q, command_offsets[f:f + len(tail_q)])
                     feasible = np.concatenate((feasible[:f], tail_fk))
                     ik_state = np.concatenate((ik_state[:f], tail_q))
                     basket_recovery.update(
@@ -1963,13 +2000,19 @@ def collect_l9(
                             q_prev[:2] -= command_offsets[f - 1]
                         q_seed[ik.root_q : ik.root_q + 7] = q_prev[:7]
                         q_seed[ik.qidx] = q_prev[7:]
-                    tail_fk, tail_q = ik.solve(iter_target[f:], stance[f:], q_seed)
+                    seam_blend = min(20, max(10, manip_start - arrival_frame))
+                    tail_fk, tail_q = ik.solve(
+                        iter_target[f:], stance[f:], q_seed,
+                        frame_count=ik_frame_count(
+                            f, carry_arr if has_carry_walk else None, basket_settle_frame,
+                            blend=seam_blend,
+                        ),
+                    )
                     if anchor_pickup and q_prev is not None:
                         prev_midpoint = windows[-1][0, 4:6, :2].mean(axis=0)
                         gauge = prev_midpoint - tail_fk[0, 4:6, :2].mean(axis=0)
                         q_prev[:2] -= gauge
                         command_offsets = np.broadcast_to(gauge, (n_frames, 2))
-                    seam_blend = min(20, max(10, manip_start - arrival_frame))
                     tail_fk, tail_q = _blend_ik_seam(
                         ik, q_prev, tail_q, tail_fk, qpos0, n_blend=seam_blend
                     )
@@ -1983,7 +2026,7 @@ def collect_l9(
                             stations_xy[1],
                         )
                     if command_offsets is not None:
-                        _translate_rigid_fk(tail_fk, tail_q, command_offsets[f:])
+                        _translate_rigid_fk(tail_fk, tail_q, command_offsets[f:f + len(tail_q)])
                     feasible = np.concatenate((feasible[:f], tail_fk))
                     ik_state = np.concatenate((ik_state[:f], tail_q))
                     if projection is not None:
@@ -2024,7 +2067,10 @@ def collect_l9(
                         q_prev[:2] -= command_offsets[f - 1]
                     q_seed[ik.root_q : ik.root_q + 7] = q_prev[:7]
                     q_seed[ik.qidx] = q_prev[7:]
-                tail_fk, tail_q = ik.solve(iter_target[f:], stance[f:], q_seed)
+                tail_fk, tail_q = ik.solve(
+                    iter_target[f:], stance[f:], q_seed,
+                    frame_count=ik_frame_count(f, basket_settle_frame, blend=24),
+                )
                 if align_stance and q_prev is not None:
                     prev_midpoint = windows[-1][0, 4:6, :2].mean(axis=0)
                     gauge = prev_midpoint - tail_fk[0, 4:6, :2].mean(axis=0)
@@ -2034,7 +2080,7 @@ def collect_l9(
                     ik, q_prev, tail_q, tail_fk, qpos0, n_blend=24
                 )
                 if command_offsets is not None:
-                    _translate_rigid_fk(tail_fk, tail_q, command_offsets[f:])
+                    _translate_rigid_fk(tail_fk, tail_q, command_offsets[f:f + len(tail_q)])
                 feasible = np.concatenate((feasible[:f], tail_fk))
                 ik_state = np.concatenate((ik_state[:f], tail_q))
                 if projection is not None:
@@ -2141,6 +2187,10 @@ def collect_l9(
                     _translate_rigid_fk(tail_fk, tail_q, command_offsets[f:])
                 feasible = np.concatenate((feasible[:f], tail_fk))
                 ik_state = np.concatenate((ik_state[:f], tail_q))
+                if open_loop:
+                    # The last measured retarget is frozen. Only the independent
+                    # 1D replay below supplies the task and acceptance rows.
+                    break
                 if projection is not None:
                     projection = BimanualFeasibleReference(
                         ik, ik_state, feasible, qpos0
@@ -2242,8 +2292,10 @@ def collect_l9(
 
         if open_loop:
             # Acceptance rows come from the pure 1D sliding-window replay (VLA deployment path).
-            cmd_seq = np.asarray(windows)[:, 0]
-            q_seq = np.asarray(witnesses)[:, 0]
+            if f:
+                feasible[:f] = np.asarray(windows)[:, 0]
+                ik_state[:f] = np.asarray(witnesses)[:, 0]
+            cmd_seq, q_seq = feasible, ik_state
             windows = sliding_windows(cmd_seq, FUTURE)
             witnesses = q_seq
             rows, actions, candidate_forces, _ = _replay_packets(

@@ -189,6 +189,7 @@ class WholeBodyIK:
         passive_left_in_pelvis=False,
         sagittal_pick_end=None,
         reserve_thigh_clearance=False,
+        frame_count=None,
     ):
         """Return feasible FK poses and robot qpos for execution.
 
@@ -196,6 +197,8 @@ class WholeBodyIK:
         The other keypoints keep their world-space targets.
         A low pick can favor a neutral lateral waist and a modest forward bend
         up to the end of its near-table lift, before carrying or placement.
+        A prefix solve retains the full input stance and targets so that
+        liftoff blending still sees the original touchdown.
         """
         targets, stance = np.asarray(targets), np.asarray(stance, dtype=bool)
         if (
@@ -206,12 +209,15 @@ class WholeBodyIK:
             raise ValueError(
                 "expected a nonempty [T,6,7] reference and [T,2] stance mask"
             )
+        frame_count = len(targets) if frame_count is None else frame_count
+        if not 1 <= frame_count <= len(targets):
+            raise ValueError("IK frame count must be inside the reference")
         if self.anchor_liftoff:
             targets = targets.copy()
         m, d = self.model, self.data
         d.qpos[:] = initial_qpos
-        poses = np.empty_like(targets, dtype=float)
-        states = np.empty((len(targets), 36))
+        poses = np.empty_like(targets[:frame_count], dtype=float)
+        states = np.empty((frame_count, 36))
         pinned = {}
         if passive_left_in_pelvis:
             left_local = compose(inverse(targets[:, 0]), targets[:, 2])
@@ -226,7 +232,9 @@ class WholeBodyIK:
                 joint_weights[:, None] * self.identity[6 + np.array(self.waist_indices)]
             )
             waist_target = np.deg2rad([0.0, 16.0])
-        for frame, (target, support) in enumerate(zip(targets, stance, strict=True)):
+        for frame, (target, support) in enumerate(
+            zip(targets[:frame_count], stance[:frame_count], strict=True)
+        ):
             mj.mj_forward(m, d)
             desired = target.copy()
             for side in range(2):
