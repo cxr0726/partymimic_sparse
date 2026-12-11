@@ -189,13 +189,18 @@ class MeasuredDockingTest(unittest.TestCase):
             step_origins.append(measured[0, 0])
             return np.stack((measured, pose(measured[0, 0] + 0.14))), stance[:2]
 
-        def measure(ref, hands, frame):
+        def measure(ref, hands, frame, *, through_frame=None):
             measured = next(landed)
             row = {"actual": measured, "qpos": q[0], "foot_ground_N": [100, 100],
                    "apple": pose(0.0)[3], "basket_on_table": False}
             self.assertEqual(len(ref), len(hands))
             previews.append((frame, ref[:frame + future + 1].copy(), row))
-            return [row] * (len(ref) + 1), True
+            if len(previews) == 4:
+                self.assertEqual(through_frame - frame, frames["apple_grasp_frame"] - frames["basket_settle_frame"])
+            else:
+                self.assertIsNone(through_frame)
+            last = frame if through_frame is None else through_frame
+            return [row] * (last + 1), True
 
         def audit(ref, witness, hands, new_frames):
             self.assertEqual(len(ref), len(witness))

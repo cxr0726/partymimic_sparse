@@ -824,6 +824,9 @@ def _raise_apple_lift(ik, qpos0, cmd, witness, grasp, hand_index):
     return cmd, witness
 
 
+_ReplayPrefix = namedtuple("_ReplayPrefix", "scene_state controller_state rows actions forces")
+
+
 def _replay_packets(
     scene,
     controller,
@@ -834,23 +837,44 @@ def _replay_packets(
     foot_audit=False,
     snapshot_frame=None,
     command_count=None,
+    prefix=None,
+    stop_frame=None,
 ):
     """Replay frozen packets or a chunk decoder against live proprioception."""
-    scene.restore(initial_state)
-    controller.reset()
-    rows, actions, soles = [], [], []
-    steps = packets if hand is None else zip(packets, hand, strict=True)
-    length = command_count if hand is None else len(hand)
+    start = 0 if prefix is None else len(prefix.actions)
+    if hand is None:
+        if prefix is not None or stop_frame is not None:
+            raise ValueError("Only frozen commands can resume or stop at a replay frame")
+        steps, length = packets, command_count
+    elif prefix is None and stop_frame is None:
+        steps, length = zip(packets, hand, strict=True), len(hand)
+    else:
+        length = len(hand) if stop_frame is None else stop_frame
+        if not start <= length <= len(hand) or len(packets) != len(hand):
+            raise ValueError("Invalid frozen replay interval")
+        steps = zip(packets[start:length], hand[start:length], strict=True)
     if length is None:
         raise ValueError("A decoded replay must declare its control step count")
     forces = np.zeros((length, 4))
+    rows, actions, soles = [], [], []
+    if prefix is None:
+        scene.restore(initial_state)
+        controller.reset()
+    else:
+        if foot_audit or (snapshot_frame is not None and snapshot_frame < start):
+            raise ValueError("The saved prefix does not contain the requested observations")
+        scene.restore(prefix.scene_state)
+        controller.restore(prefix.controller_state)
+        rows.extend(prefix.rows)
+        actions.extend(prefix.actions)
+        forces[:start] = prefix.forces
     wrench = np.empty(6)
     sensor = SoleMeasurements(scene) if foot_audit else None
 
     def observe_substep(cur_scene, substep):
         forces[frame, substep] = interfoot_force(cur_scene, wrench)
 
-    for frame, (packet, hands) in enumerate(steps):
+    for frame, (packet, hands) in enumerate(steps, start=start):
         rows.append(_observe(scene))
         if frame == snapshot_frame:
             rows[-1]["qpos"] = scene.data.qpos.copy()
@@ -860,6 +884,8 @@ def _replay_packets(
         actions.append(action.copy())
         scene.step(action, hands, substep_observer=observe_substep)
     rows.append(_observe(scene))
+    if snapshot_frame == length:
+        rows[-1]["qpos"] = scene.data.qpos.copy()
     if len(actions) != length:
         raise ValueError("Replay did not consume the declared number of control steps")
     return rows, actions, forces, soles
@@ -1545,6 +1571,7 @@ def collect_l9(
     early_dock = None
     docking_vla = None
     legacy_raw_fallback = None
+    docking_prefixes = {}
 
     def run_measured_docking(
         seed, *, run_vla=False, source_attempt=None,
@@ -1571,6 +1598,10 @@ def collect_l9(
             seed_gait,
         ) = seed
         source = _Timeline(*seed_timeline)
+        seed_command = seed_windows[:, 0]
+        fork_frame = max(0, source.carry_arr - FUTURE)
+        visible_prefix = fork_frame + FUTURE
+        prefix_key = seed_command[:visible_prefix].tobytes(), source.hand[:fork_frame].tobytes()
         frames = {
             "carry_arrival_frame": source.carry_arr,
             "basket_release_frame": source.b_rel,
@@ -1595,11 +1626,30 @@ def collect_l9(
             )
             return task, arr, dock
 
-        def audit_docking(cmd, witness, hand, frames):
-            packets = sliding_windows(cmd, FUTURE)
-            result, motors, forces, _ = _replay_packets(
-                scene, controller, initial_state, packets, hand
+        def replay_docking(cmd, hands, *, snapshot_frame=None, stop_frame=None):
+            prefix = None
+            # The latest packet in the prefix saw index fork_frame - 1 + FUTURE.
+            # Compare all those references and the executed hand commands.
+            if (
+                fork_frame and (stop_frame is None or stop_frame >= fork_frame)
+                and prefix_key == (cmd[:visible_prefix].tobytes(), hands[:fork_frame].tobytes())
+            ):
+                if prefix_key not in docking_prefixes:
+                    rows, actions, forces, _ = _replay_packets(
+                        scene, controller, initial_state, seed_windows, source.hand,
+                        stop_frame=fork_frame,
+                    )
+                    docking_prefixes[prefix_key] = _ReplayPrefix(
+                        scene.snapshot(), controller.snapshot(), rows[:-1], actions, forces,
+                    )
+                prefix = docking_prefixes[prefix_key]
+            return _replay_packets(
+                scene, controller, initial_state, sliding_windows(cmd, FUTURE), hands,
+                prefix=prefix, snapshot_frame=snapshot_frame, stop_frame=stop_frame,
             )
+
+        def audit_docking(cmd, witness, hand, frames):
+            result, motors, forces, _ = replay_docking(cmd, hand)
             task, arr, dock = evaluate_docking(result, frames["carry_arrival_frame"])
             fk = _fk_certificate_1d(scene, cmd, witness)
             peak = float(forces.max(initial=0))
@@ -1637,10 +1687,10 @@ def collect_l9(
                 "fk_passed": fk["passed"],
             }
 
-        def measure_docking(cmd, hands, frame):
-            rows, _, forces, _ = _replay_packets(
-                scene, controller, initial_state, sliding_windows(cmd, FUTURE), hands,
-                snapshot_frame=frame,
+        def measure_docking(cmd, hands, frame, *, through_frame=None):
+            rows, _, forces, _ = replay_docking(
+                cmd, hands, snapshot_frame=frame,
+                stop_frame=frame if through_frame is None else through_frame,
             )
             clean = forces[:frame].max(initial=0) <= 1.0 and max(
                 row["robot_table_N"] for row in rows[:frame + 1]
@@ -1670,7 +1720,7 @@ def collect_l9(
         adjusted = solve_dock(
             ik=ik,
             qpos0=qpos0,
-            cmd=seed_windows[:, 0],
+            cmd=seed_command,
             witness=seed_witness,
             target=seed_target,
             stance=source.stance,

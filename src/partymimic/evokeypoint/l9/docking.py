@@ -378,9 +378,12 @@ def try_fresh_measured_docking(
         settle_frame = new_frames["basket_settle_frame"]
         # Preview the realized basket pose. Preserve the entire observed lookahead before updating.
         observed_end = settle_frame + future + 1
-        preview, _ = measure(new_cmd, new_hand, settle_frame)
-        settled = preview[settle_frame]
         post = observed_end - cut
+        preview, _ = measure(
+            new_cmd, new_hand, settle_frame,
+            through_frame=cut + a_grasp if post < a_grasp else None,
+        )
+        settled = preview[settle_frame]
         idle_body = 5 - apple_body
         drop_shift = apple_shift
         if settled["basket_on_table"] and post < a_grasp:
