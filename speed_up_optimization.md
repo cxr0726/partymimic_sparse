@@ -1,0 +1,239 @@
+# 模块 1 批量数据采集耗时瓶颈剖析与加速优化方案
+
+> **适用范围**：`EvoKeypoint-VLA` 模块 1 物理闭环数据引擎（重点覆盖 HUMANO L-9 `plan_a --local-recovery --vla-check` 采集链路，以及后续 A-3 与 `T1`–`T5` 批量合成与同步训练导出）。
+> **对应基线与源码快照**：基于 [EvoKeypoint_VLA_BlueprintA_v2_4_Handoff.md](EvoKeypoint_VLA_BlueprintA_v2_4_Handoff.md)、[docs/vla_handoff_1d_sliding_window.md](docs/vla_handoff_1d_sliding_window.md#L298-L310) 以及 `partymimic_sparse`（`agy-dev` @ `c516c37`）源码审计结果。
+
+---
+
+## 一、实测基线与核心诊断结论
+
+先汇总 [docs/vla_handoff_1d_sliding_window.md](docs/vla_handoff_1d_sliding_window.md#L298-L310) 记录的 31 个固定 L-9 布局（6 并发、关闭视频渲染）实测数据：
+
+| 实测批次（31 个固定布局，6 并发） | 单布局子进程均值 / 中位数 | P90 / 范围 | 批次总墙钟 | 整轨主尝试数 | 补步完整审计数 | 动作时长均值 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `d6da4de`（`plan_a --local-recovery --vla-check --foot-audit`） | **206.20 / 192.09 s** | 388.25 s / 29.66–568.25 s | **1260.86 s (21.0 min)** | **202**（6.52/布局） | **178**（5.74/布局） | 23.28 s（~1,164 帧） |
+| 历史 `plan_a_rigid --dock-first --vla-check` | **71.41 / 70.03 s** | — | **435.29 s (7.3 min)** | **41**（1.32/布局） | **17**（0.55/布局） | 20.96 s（~1,048 帧） |
+
+在当前吞吐下（6 并发约 **40.67 s / 条合格参考**），采集单任务 200 条需 >2.2 小时，5 个任务（1,000 条）需 >11 小时，且困难布局极易触发长尾甚至超时。
+
+**核心结论：耗时瓶颈绝对不只是单一的“解 IK 慢”，而是以下四层瓶颈互相叠乘的结果：**
+1. **搜索与重算乘数爆炸（最大放大器）**：单布局平均执行 **~22.5–24.5 次完整 1,164 帧仿真回放**与 **~23,000–24,500 帧全身 IK 求解**，其中包含大量可位级等价消除的废尾 IK、死循环仿真与从 `t=0` 反复重跑冻结前缀的浪费。
+2. **全身 IK（`ik.py`）单帧实现极重**：每帧调用 **2 次全动力学 `mj_forward`**（含凸包碰撞与椭圆摩擦锥/noslip 求解）+ **冷启动稀疏 OSQP** 求解极小规模稠密 QP（$n=35$）+ 重复 `ConvexHull` 与 SciPy `Rotation`。
+3. **被严重低估的隐性大头——`sparse5.onnx` 单线程 CPU 内存带宽瓶颈 + 物理多余开销**：底层策略约 **8.7M–9.1M FP32 参数（~35–36 MB/步）** 锁死在单线程 `CPUExecutionProvider`，多进程并发时彻底打穿 CPU L3 缓存受限于主存带宽；同时 `L9Scene.step_ctrl` 每 50 Hz 拍多算了 1 次完整 `mj_forward`。
+4. **外围工程调度开销**：每条布局起全新 `subprocess`（重复导入 `torch`/`mjlab`、重编译 XML 凸包与 ONNX session）、批量采数开启无用的 `--foot-audit` 写盘，以及未按难度排序导致的波次尾延迟。
+
+---
+
+## 二、模块 1 批量采数耗时瓶颈逐层解剖
+
+### 2.1 瓶颈一：搜索与重算乘数爆炸（最大放大器）
+
+逐行审计 [src/partymimic/evokeypoint/l9/collector.py](src/partymimic/evokeypoint/l9/collector.py) 与 [src/partymimic/evokeypoint/l9/docking.py](src/partymimic/evokeypoint/l9/docking.py)，`d6da4de` 单布局平均开销拆解如下：
+- **主循环尝试**：`202 / 31 = 6.52` 次/布局；每次尝试跑 **2 次**完整仿真（Rollout A 逐拍生成 + L2249 Rollout B 1D 滑窗重放）= **~13.04 次完整回放**，且每次尝试调用 4 次 `ik.solve` ≈ **~19,600 IK 帧**。
+- **实测补步搜索**：`178 / 31 = 5.74` 次完整审计/布局（外加 `try_fresh_measured_docking` 内的预览 `measure()`），贡献 **~6.5–8.0 次完整回放**与 **~3,500–4,500 IK 帧**。
+- **终验门**：1 次独立确定性重放（含 `foot_audit`）+ 2 次 VLA 分块重放（50/15 与 50/20）= **3.0 次完整回放**。
+- **单布局均值总计**：**~22.5–24.5 次完整 1,164 帧 MuJoCo+ONNX 回放**（≈ 27,300 个控制拍 ≈ **109,000 次 200 Hz 物理子步**）+ **~23,000–24,500 帧全身 IK** + **~15,000 帧 FK 证书复算**。
+
+其中存在 **4 处极高占比的纯冗余计算**：
+
+1. **主循环每轮做 4 次“从当前帧到结尾”的全尾段 IK，60% IK 帧当场作废**（[l9/collector.py](src/partymimic/evokeypoint/l9/collector.py#L1823-L2147)）：
+   - **Call 1（L1824）**：`ik.solve(iter_target, stance, qpos0)` 求解全部 `0..1164` 帧；但在 `plan_a` 中，走到 L1920（`f == arrival_frame` ≈ 200）时 `anchor_pickup=True` **必然触发** L1966 重解 `200..1164` 并覆盖 `feasible[200:]` —— 第一次解的后 **~950 帧从未被使用**（实际仅需解到 `arrival_frame + FUTURE`）！
+   - **Call 2（L1966）**：重解 `200..1164`，到 L1997（`f == carry_arr` ≈ 650）时再次被 L2027 覆盖 `650..1164` —— 又白解 **~500 帧**！
+   - **Call 3（L2027）**：重解 `650..1164`，到 L2048（`f == basket_settle_frame` ≈ 800）时再次被 L2136 覆盖 `800..1164` —— 再白解 **~350 帧**！
+   - **Call 4（L2136）**：重解 `800..1164`（~364 帧）。
+   - **合计**：单次尝试解了 `1164 + 964 + 514 + 364 ≈ 3,006` 帧，实际被读取的仅 `210 + 460 + 160 + 364 = 1,194` 帧，**纯浪费 2.52×（零语义变更即可删除）**。
+
+2. **主循环 Rollout A 在 `basket_settle_frame` 之后是 100% 死计算**（[l9/collector.py](src/partymimic/evokeypoint/l9/collector.py#L2048-L2256)）：
+   - 在 `open_loop=True`（`plan_a`）模式下，过了 `f == basket_settle_frame`（L2048）之后再无任何重规划或在线反馈。
+   - 然而 `while f < n_frames` 依然继续执行剩余 ~364 帧的 `controller.act()` 与 `scene.step()`，紧接着在 L2249 立刻通过 `_replay_packets` **彻底覆写 `rows` 和 `actions`**！
+   - 在 `basket_settle_frame` 重解完成后直接 `break` 并拼接 `feasible[f+1:]` 与 `ik_state[f+1:]`，可直接省掉 **~31% 的 Rollout A 仿真开销**，且结果**100% 位级等价**。
+
+3. **补步搜索反复从 `t = 0` 重跑已冻结的前 ~650 帧**（[l9/collector.py](src/partymimic/evokeypoint/l9/collector.py#L1639-L1647)、[l9/docking.py](src/partymimic/evokeypoint/l9/docking.py#L169-L233)、[l9/docking.py](src/partymimic/evokeypoint/l9/docking.py#L262-L459)）：
+   - 在 `try_measured_docking`（最多 5 轮腕部微调 × 最多 `3 × 4 = 12` 组候选）与 `try_fresh_measured_docking` 中，`cmd[:carry_arr]` 完全冻结不变。
+   - 尽管 [`L9Scene.snapshot()`](src/partymimic/evokeypoint/l9/scene.py#L240-L247) 与 [`Sparse5Controller.snapshot()`](src/partymimic/evokeypoint/controller.py#L53-L65) 都已现成存在，现行代码每次测试候选都从 `initial_state (t = 0)` 重跑整段 Approach + 抓篮 + 持篮步行（~650 帧）。
+   - 尤其在 [`try_fresh_measured_docking`](src/partymimic/evokeypoint/l9/docking.py#L381) 中，`measure(new_cmd, new_hand, settle_frame)` 调用 `measure_docking` 把整条 ~1,200 帧跑完只为读取 `settle_frame` 和 `a_grasp` 两处状态，紧接着 L423 `audit_candidate` 再从 `t = 0` 跑满 1,200 帧！
+   - 只要在 `carry_arr - FUTURE` 处保存一次 `(scene_snap, ctrl_snap, prefix_rows, prefix_forces)`，后续所有候选测试只需续跑后半段（~400–500 帧；`measure()` 到目标 `frame` 即停只需 ~70–200 帧），仅最终胜出候选做 1 次完整 `t = 0` 确定性复验。
+
+4. **整轨粗粒度缓存失效与缺少 Fail-Fast 早停**：
+   - [l9/collector.py](src/partymimic/evokeypoint/l9/collector.py#L1774-L1821) 中只要 `stations_xy`、`wrist_delta`、`dock_gait` 任一字段变化（即便仅改了末尾苹果抓取 `wrist_delta[2]`），就会将整条 `cached_base_ik` 全部作废；
+   - 主循环中即便在 `arrival_frame` 或抓篮阶段就已明显失败（且不满足 `recovery_seeds` 条件），仍继续跑完 Rollout A 与 Rollout B 的全部帧。
+
+---
+
+### 2.2 瓶颈二：全身 IK（`ik.py`）单帧实现极重（单帧可提速 20–50×）
+
+逐行核查 [`WholeBodyIK.solve`](src/partymimic/evokeypoint/ik.py#L183-L337) 的帧循环（L229–337），存在 **3 处严重低效实现**：
+
+1. **每帧调用两次全动力学 `mj.mj_forward(m, d)`（L230 与 L332）**：
+   - `L9Scene` 包含 G1（29 DoF）+ 双侧 Dex3（14 DoF）+ 篮子/苹果多凸包 mesh + `mjCONE_ELLIPTIC` + `impratio=10` + `noslip_iterations=2`。调用 `mj_forward` 会完整执行 **3D 凸包碰撞检测 + 接触约束求解 + 动力学加速度**；
+   - 而且 L332 在循环末尾调用 `mj_forward` 更新完 `d` 后，下一帧 L230 对**完全相同的 `d.qpos`** 再次调用 `mj_forward`！
+   - 实际上 IK 仅读取 `d.xpos`/`d.xquat`/`d.xmat`、`mj_jacBody`/`mj_jac`/`d.subtree_com`/`mj_jacSubtreeCom` 以及 `mj_geomDistance`，完全不依赖动力学与接触力，只需**循环前 1 次 + `mj_integratePos` 后每帧 1 次 `mj_kinematics(m, d)` + `mj_comPos(m, d)`**（同仓 [`BimanualFeasibleReference`](src/partymimic/evokeypoint/l9/collector.py#L83-L84) 和 [`project_wrist_offsets`](src/partymimic/evokeypoint/l9/distill.py#L136-L137) 已经采用该做法），仅此一项即可将 IK 内部 MuJoCo 调用提速 **30–100×**。
+
+2. **用冷启动稀疏 ADMM（OSQP）硬解极小规模稠密 QP（L304–326）**：
+   - 本问题规模极小：变量维度仅 **$n = 35$**（6 浮基 + 29 关节），约束仅 **$m \approx 40\text{–}45$**（35 盒约束 + 4–6 条 CoM 凸包不等式 + 0–3 条避障不等式），且 Hessian $P = A^\top A + 0.025I \succ 0$ 为**严格正定稠密 $35 \times 35$ 矩阵**。
+   - 现行代码每帧 `qp = osqp.OSQP()` 新建工作区 → 两次 `scipy.sparse.csc_matrix` 稠密转稀疏 → Ruiz 缩放 + AMD 排序 + 符号/数值稀疏 LDL 分解 → **零冷启动**迭代至紧容差 `eps_abs = eps_rel = 2e-5`。一阶 ADMM 对小型病态 QP 收敛极慢，极易出现罚参数停滞（实测 `ep2_full_s304` 跑满 `3,000 + 9,000 + 3,000 = 15,000` 次迭代才收敛）。
+   - **理论最优解法**：
+     - **无约束 Cholesky 快速通道**：对严格凸 QP，先计算无约束全局最优解 $x_u = -P^{-1}q$（$35\times 35$ 稠密 Cholesky 仅需 **~5 µs**）。只要检验满足 $l \le C x_u \le u$（在大部分非极限/安全站姿帧命中率达 **70–85%**），$x_u$ 即为**数学上严格精确的全局最优解（$10^{-15}$ 精度）**，直接跳过 QP 求解器！
+     - **对偶有效集稠密求解器 + 跨帧热启动**：当有约束激活时，使用专为小型稠密 QP 设计的对偶有效集求解器——**`DAQP`**（`mink` 默认求解器）、**`ProxQP`（dense 后端）** 或 MuJoCo 4.1 内置 C 函数 **`mju_QP`**，配合上一帧有效集热启动，单帧求解仅需 **15–50 µs**（比冷启动 OSQP 快 **20–100×**），且彻底消除 ADMM 收敛卡死。
+
+3. **逐帧 Python / SciPy 琐碎开销**：
+   - [`_constraints`](src/partymimic/evokeypoint/ik.py#L152-L156) 在双脚钉死的数百个连续帧内每帧重跑 `scipy.spatial.ConvexHull`（完全可按支撑脚位姿缓存）；
+   - 每帧循环内创建 ~12 次 `scipy.spatial.transform.Rotation` 对象（改用 MuJoCo 原生 C 函数 `mj.mju_subQuat` 或纯 NumPy 向量化四元数可省 ~0.2 ms/帧）。
+
+---
+
+### 2.3 瓶颈三：CPU 物理仿真 + 隐性大头 `sparse5.onnx` 单线程内存带宽瓶颈
+
+1. **隐藏大头：`DeploySparse5` 约 8.7M–9.1M 参数（~35 MB/步）跑在单线程 CPU ONNXRuntime**（[controller.py](src/partymimic/evokeypoint/controller.py#L30-L35)、[networks.py](src/partymimic/networks.py#L313-L361)、[export_deploy_onnx.py](tools/export_deploy_onnx.py#L106-L145)）：
+   - 核查 [`Policy`](src/partymimic/networks.py#L313-L361) 结构：`enc`（`510 → 2048 → 1024 → 512 → 256 → 32`）约 **3.80M 参数**，`dec`（`1049 → 2048 → 1024 → 512 → 256 → 29`）约 **4.91M 参数**，外加可选 `kp2q` 共 **~8.7M–9.1M FP32 参数 ≈ 35–36 MB 权重**。
+   - Batch=1 的全连接网络前向属于极端 **Memory-Bandwidth Bound**（算术强度仅 0.5 FLOP/Byte），每次 `controller.act()` 必须完整读取 ~35 MB 权重。
+   - 当 6–14 个并发子进程（[collect_l9_vla_batch.py](tools/data/collect_l9_vla_batch.py#L181) 默认 14 worker）同时以 `CPUExecutionProvider`、`intra_op_num_threads=1` 推理时，总权重工作集达 **210–490 MB**，彻底击穿 CPU L3 缓存，所有进程争抢 DDR 主存带宽！满载下单次 `controller.act()` 可达 **1.5–3.5 ms**，乘以单布局 ~27,300 次调用，仅 CPU ONNX 推理即可占 **~40–85 s/布局**！
+   - 值得注意的是，[`Policy.encode(goal)`](src/partymimic/networks.py#L372-L374)（占 44% 权重）**完全不依赖机器人实时状态 `proprio`**，只依赖参考窗口 `ref_kp`，具备极强的批量预计算潜力。
+
+2. **`L9Scene.step_ctrl` 每 50 Hz 拍多算 1 次完整 `mj_forward`**（[l9/scene.py](src/partymimic/evokeypoint/l9/scene.py#L259-L271)）：
+   - L265–268 执行 4 次 200 Hz `mj_step` 后，L271 紧接着额外调用一次完整 `mj_forward`；下一拍第一次 `mj_step` 中的 `mj_step1` 会立即对相同的 `(qpos, qvel)` 重复计算位置/碰撞阶段——相当于每拍白多算 **~20–25%** 物理量。按 MuJoCo 官方文档推荐拆分为 `mj_step2` + `mj_step1` 即可消除重复。
+
+3. **Python 层每子步/每帧接触遍历开销**：
+   - [`interfoot_force`](src/partymimic/evokeypoint/gait_metrics.py#L7-L17) 在每个 200 Hz 子步（单布局 ~10 万次）用 Python 遍历 `data.contact`；[`L9Scene.contacts`](src/partymimic/evokeypoint/l9/scene.py#L290-L342) 每 50 Hz 拍遍历全部接触并调用 `mj_contactForce`。用预计算的 geom 布尔掩码过滤后再调 `mj_contactForce`（或搜索阶段仅 50 Hz 粗查，终验再跑 200 Hz）可显著减少 Python 解释器开销。
+
+---
+
+### 2.4 瓶颈四：外围工程开销（进程冷启动 + 无用审计落盘 + 调度长尾）
+
+1. **逐条起新 `subprocess`**（[validate_humano_l9.py](tools/data/validate_humano_l9.py#L106-L119)、[collect_l9_vla_batch.py](tools/data/collect_l9_vla_batch.py#L126-L134)）：每条布局都重新 `import torch`/`mjlab`/`scipy`/`onnxruntime`，重新解析 XML 凸包 mesh 编译 `MjModel` 并初始化 ONNX session（白耗 ~2–5 s/条）。
+2. **批量采数仍开启 `--foot-audit`**（[collect_l9_vla_batch.py](tools/data/collect_l9_vla_batch.py#L118)）：[`SoleMeasurements`](src/partymimic/evokeypoint/foot_audit.py#L10-L54) 逐帧计算双脚底 geom 距离与滑移雅可比并 gzip 写 `foot_frames.csv.gz`，但同步训练导出器 [`export_l9_episode`](src/partymimic/evokeypoint/l9/vla_export.py#L287-L475) 并不读取该文件。
+3. **长尾效应（Straggler）**：单条耗时跨度高达 29.66–568.25 s，默认按清单顺序提交会导致慢例卡在最后，31 例实测批墙钟 1260.86 s 比 6 核理想均分（1065 s）多耗 **18%**。按步距/转角估计难度降序调度（LPT）可明显压缩总墙钟。
+
+---
+
+### 2.5 量级占比估算与实机一键精确剖析方案
+
+基于 `d6da4de` 最小值（`29.66 s`，1 轮过关、无 approach，约 1,550 IK 帧 + 4,000 仿真帧）与均值（`206.20 s`，约 23,300 IK 帧 + 27,300 仿真帧）的线性分解，单布局 206 s 的大致耗时占比估算如下：
+
+| 耗时大项 | 估算占比 | 估算耗时 / 布局 | 核心根因 |
+| :--- | :---: | :---: | :--- |
+| **全身 IK 求解（`ik.solve`）** | **~30%–45%** | ~60–95 s | 4 次全尾段重解（2.5× 冗余）× 双 `mj_forward` × 冷启动 OSQP |
+| **CPU ONNX 策略推理（`controller.act`）** | **~25%–40%** | ~50–85 s | ~35 MB MLP 跑单线程 CPU，多并发击穿 L3 缓存（~27k 次/布局） |
+| **CPU MuJoCo 物理与接触统计（`scene.step` + `_observe`）** | **~20%–35%** | ~40–70 s | ~23.5 次全轨回放（含补步从 `t=0` 重跑）× 5 次/拍求解（多余 `mj_forward`） |
+| **FK 证书 + 进程冷启动 + `foot_audit` / 落盘** | **~5%–10%** | ~10–20 s | 子进程重复编译模型/加载 ONNX、重复 FK 校验、gzip 写盘 |
+
+> **实机实测建议**：优化动工前，建议在目标机器上对 1 条代表性耗时布局（如 `ep2_moderate_02` 或 `ep2_full_s304`）运行以下零侵入脚本，3 分钟即可拿到该 CPU 型号上的精确毫秒账本：
+> ```bash
+> MUJOCO_GL=disable .venv/bin/python - <<'PY'
+> import json, time
+> from pathlib import Path
+> from partymimic.evokeypoint.ik import WholeBodyIK
+> from partymimic.evokeypoint.controller import Sparse5Controller
+> from partymimic.evokeypoint.l9.scene import L9Scene
+> from partymimic.evokeypoint.l9 import collector as C
+>
+> stats = {}
+> def wrap(obj, attr, label):
+>     fn = getattr(obj, attr)
+>     def wrapped(*a, **kw):
+>         t0 = time.perf_counter()
+>         try:
+>             return fn(*a, **kw)
+>         finally:
+>             t, n = stats.get(label, (0.0, 0))
+>             stats[label] = (t + time.perf_counter() - t0, n + 1)
+>     setattr(obj, attr, wrapped)
+>
+> wrap(WholeBodyIK, "solve", "ik.solve")
+> wrap(Sparse5Controller, "act", "onnx.act")
+> wrap(L9Scene, "step", "mj.step")
+> wrap(L9Scene, "contacts", "mj.contacts")
+> wrap(C, "_fk_certificate_1d", "fk_cert")
+>
+> skill = json.loads(Path("data/humano_l9/skills/episode_000002.json").read_text())
+> t0 = time.perf_counter()
+> C.collect_l9(
+>     skill, "results/humano_a3/sparse5.onnx", "data/humano_l9", "/tmp/l9_prof",
+>     start_offset_xy=(-0.5269, -0.1152), start_yaw_deg=30.7817,
+>     table_offset_xy=(0.562, -0.0886), table_yaw_deg=-16.4587,
+>     basket_offset_xy=(-0.0307, -0.1764), basket_yaw_deg=-12.8677,
+>     apple_offset_xy=(0.0521, -0.0527),
+>     mode="plan_a", local_recovery=True, vla_check=True, foot_audit=True,
+> )
+> total = time.perf_counter() - t0
+> print(f"TOTAL: {total:.2f}s")
+> for k, (t, n) in sorted(stats.items(), key=lambda kv: -kv[1][0]):
+>     print(f"  {k:14s}: {t:7.2f}s ({100*t/total:5.1f}%) | calls={n} | avg={1000*t/max(n,1):.3f}ms")
+> PY
+> ```
+
+---
+
+## 三、哪些部分适合放到 GPU 上跑？（前沿调研与避坑结论）
+
+**核心原则：绝不能把现有 $B=1$ 逐帧串行代码直接往 GPU 上搬（CUDA kernel launch 延迟会反向拖慢）；必须按“是否可大批量并发 + 物理精度一致性要求”拆分决策。**
+
+结合 2025–2026 机器人仿真与优化生态调研，四大模块的 GPU 加速评估如下：
+
+| 计算模块 | 是否推荐上 GPU | $B=1$ 串行上 GPU | 批量并行（$B=32\text{–}512$）上 GPU | 技术结论、最新工具与核心避坑点 |
+| :--- | :---: | :---: | :---: | :--- |
+| **1. `Sparse5` 底层策略推理（~9M 参数 MLP）** | **✅ 极强烈推荐（最高 ROI）** | 略快（CUDA Graph ~0.1 ms vs CPU 1.5–3.5 ms） | **🔥 100–300× 加速**（$B=32\text{–}64$ 单次 ~0.2 ms → **~3–6 µs/步**） | **最干净、零物理漂移的 GPU 切入点！** RTX 4070 SUPER（504 GB/s）与 RTX 4090（1,008 GB/s）显存带宽远超 CPU 主存。用 1 个常驻 PyTorch GPU 推理服务（`DeploySparse5` FP32 + CUDA Graph）聚合 16–32 个 CPU MuJoCo worker；且 [`Policy.encode(goal)`](src/partymimic/networks.py#L372-L374)（占 44% 权重）仅依赖参考轨迹，可整段一次性在 GPU 上预计算。 |
+| **2. 全身约束 IK（`ik.py`）** | **⚠️ 先改 CPU，超大规模再考虑 GPU** | **❌ 变慢！**（$n=35$ 过小且时间串行，kernel launch 开销反超计算） | **✅ 批量可行**：**`cuPIQP`**（arXiv:2610.41021，GPU 批量内点法 QP，最高 16,384 并行）、**`PyRoKi`**（JAX 批量 LM，比 cuRobo 快 1.4–1.7×）、**`cuRoboV2`**、**`ReLU-QP`** | **关键判断**：在 CPU 上修掉双 `mj_forward` + 60% 废尾求解 + 换 `DAQP`/Cholesky 快通道后，单条 1,164 帧 IK 将从 ~5 s 暴降至 **~0.1–0.2 s**（占总耗时 <2%），**单卡采 200 条/任务完全无需为 IK 维护 GPU 求解栈**；仅当未来要一次性并行生成数千条轨迹候选时，才值得引入 `cuPIQP` 或 `PyRoKi`。 |
+| **3. MuJoCo 物理仿真（`L9Scene`）** | **⚠️ 有条件可行（`MuJoCo-Warp`）** | **❌ 变慢！**（官方文档明确 MJWarp 针对高吞吐而非低延迟） | **🔥 10–50× 总吞吐**（单卡 4090 并行 128–512 环境；项目 `uv.lock` 已含 `mujoco-warp==3.11.0` 与 `mjlab==1.6.0`） | **必须警惕的两大硬坑**：<br>① `mujoco_warp` **不支持 `noslip_iterations > 0`**（官方 GitHub Issue #87 已关闭且不计划实现，因 noslip 为串行 PGS 后处理），而 [`l9/scene.py`](src/partymimic/evokeypoint/l9/scene.py#L155-L157) 依赖 `elliptic + impratio=10 + noslip_iterations=2` 抑制 Dex3 抓苹果/提篮滑脱。<br>② `mujoco_warp` 为 **FP32**（CPU MuJoCo 为 FP64），凸包 narrowphase 与椭圆摩擦存在微小 parity 差异（Issue #1415/#1885/#2090），不能 1-bit 替代 CPU 确定性验收。<br>**可行路线**：① **GPU 批量粗筛 + CPU 精确过门**（4090 并行扫数百个布局×站位/步态/补步候选，仅胜出者过 1 遍 CPU 门）；或 ② 先实测将 `L9Scene` 物理统一为 **`pyramidal + noslip=0`**（与 [env.py](src/partymimic/env.py#L77-L86) 中 `PartyMimic` 训练配置完全一致），若 Dex3 抓握稳健则可直接全链路原生 GPU 并行。 |
+| **4. 视觉 RGB 渲染与导出（`vla_export.py`）** | **✅ 建议 GPU 渲染 + 硬编** | EGL 已在 GPU 渲染 | 多进程 EGL + `h264_nvenc` | 采数阶段已设 `MUJOCO_GL=disable` 不耗时；但导出 200+ 条 `640×360 @ 50Hz` MP4 时，改用 `h264_nvenc` 硬编并向量化 [vla_export.py](src/partymimic/evokeypoint/l9/vla_export.py#L596-L602) 的 `q01/q99` 双重循环可显著压缩导出时间。 |
+
+### 补充：CPU 侧的“零架构改动”生态红利
+- **MuJoCo 4.1.0（2026-12-01 发布）**：当前 `uv.lock` 锁在 `3.11.0`。4.1.0 新增 **4-wide SIMD 核**（官方基准实测 **Unitree G1 + 灵巧手 CPU 步进提速 ~1.3×**，Shadow Hand/ALOHA 提速 2.1–2.2×），并原生内置 C 层对偶有效集稠密 QP 求解器 **`mju_QP`**（原生支持盒约束、双边线性不等式、软约束与有效集热启动，零外部依赖）。升级前在 31 个固定布局上跑一遍回归确认通过率即可无痛白拿提速。
+- **C++ 多线程 CPU 步进**：若物理层坚持使用 CPU FP64 + `noslip=2`，可借助 MuJoCo 官方 `mujoco.rollout`（或社区持久化环境池 `MuJoCoUni` `BatchEnvPool`）绕开 Python GIL，在单进程内驱动多核 C++ 线程并行推进多个候选环境并与单 GPU 策略服务对接。
+
+---
+
+## 四、分优先级优化落地路线图
+
+按 **“收益 / 工程改动量”** 从高到低分三梯队推进；走完 P0 + P1 预计整体可提速 **8×–20×**（单条 206 s → ~10–25 s，16 核单卡等效吞吐 **~1–2 s/条**，采 200 条从 2.2 小时压至 **5–10 分钟**）：
+
+### P0（半天–1 天｜零物理漂移、近似/严格位级等价｜预计提速 **3.5×–6×**：206 s → ~35–55 s/条）
+
+1. **消除主循环 60% 废尾 IK 与 31% 死代码仿真**（[src/partymimic/evokeypoint/l9/collector.py](src/partymimic/evokeypoint/l9/collector.py#L1823-L2256)）：
+   - `mode == "plan_a"` 下，Call 1（L1824）仅求解 `[:arrival_frame + FUTURE]`（若 `has_approach`），Call 2（L1966）仅求解 `[arrival_frame : carry_arr + FUTURE]`（若 `has_carry_walk`），Call 3（L2027）仅求解 `[carry_arr : basket_settle_frame + FUTURE]`，仅 Call 4（L2136）解到 `n_frames`；
+   - `open_loop=True` 下，L2048 完成 `stage2_retargeted` 重解后直接 `break`，把 `feasible[f:]` 和 `ik_state[f:]` 拼入 `cmd_seq` / `q_seq`，直接进入 L2249 的 `_replay_packets`；
+   - 仅当修改到 Stage 0 站位时才失效 Stage 0 的基础 IK 缓存，避免改桌前参数时重算前期段。
+2. **补步搜索启用快照分叉续跑**（[src/partymimic/evokeypoint/l9/collector.py](src/partymimic/evokeypoint/l9/collector.py#L1597-L1648)、[src/partymimic/evokeypoint/l9/docking.py](src/partymimic/evokeypoint/l9/docking.py#L169-L459)）：
+   - 对每个 `seed` 在 `fork_f = max(0, carry_arr - FUTURE)` 处调用现成的 `scene.snapshot()` 与 `controller.snapshot()` 保存前缀快照与前缀 `rows[:fork_f]`、`forces[:fork_f]`；
+   - `audit_docking` 与 `measure_docking` 均从 `fork_f` 恢复并续跑；且 `measure_docking(cmd, hands, stop_frame)` 在跑完 `stop_frame`（或 `a_grasp`）后立刻停止，不再空跑尾段；
+   - 仅在选出最终胜出候选后，于 L2734 执行 1 次从 `t = 0` 的完整独立确定性复验。
+3. **修复 `ik.py` 双 `mj_forward` 与逐帧开销**（[src/partymimic/evokeypoint/ik.py](src/partymimic/evokeypoint/ik.py#L139-L337)）：
+   - L230/L332 两次全动力学 `mj_forward` 改为循环前 1 次 + `mj_integratePos` 后每帧 1 次 `mj_kinematics(m, d)` + `mj_comPos(m, d)`；
+   - 在 `_constraints()` 中按 `(tuple(stance_poses.ravel()))` 缓存双脚 `ConvexHull` 方程；
+   - 用 `mj.mju_subQuat` 或纯 NumPy 运算替代逐帧 12 次 `scipy.spatial.transform.Rotation`。
+4. **常驻 Worker 池 + 精简批量采集参数**（[tools/data/collect_l9_vla_batch.py](tools/data/collect_l9_vla_batch.py)）：
+   - 改 `subprocess.run` 为 `ProcessPoolExecutor` 常驻 worker，每个 worker 只加载 1 次 `Sparse5Controller` 与基础 `MjModel`（不同布局只更新桌/篮/苹果位姿与重置状态）；
+   - 批量采 VLA 数据时默认关闭 `--foot-audit`（省去 `SoleMeasurements` 逐帧距离/雅可比与 gzip 落盘，仍保留 200 Hz `interfoot_force <= 1.0 N` 验收门）；
+   - 任务清单按 `||start_offset_xy|| + ||table_offset_xy|| + |start_yaw_deg|` 降序提交（LPT 调度），消灭末尾长尾空转。
+
+### P1（1–2 天｜GPU 批量策略推理 + 替换 OSQP 求解器｜再提速 **2×–4×**：降到 ~10–25 s/条）
+
+1. **`Sparse5` 底层策略迁移至常驻 GPU 批量推理服务**（[src/partymimic/evokeypoint/controller.py](src/partymimic/evokeypoint/controller.py)）：
+   - 将 `DeploySparse5`（FP32，或直接从 `.pt` 构造同架构 PyTorch 模块）常驻于单张 GPU（开启 `torch.cuda.CUDAGraph`）；
+   - 16–32 个 CPU MuJoCo worker 通过共享内存环形缓冲提交观测，服务端凑成 batch 一次前向（单步摊销 <10 µs），彻底释放 CPU 内存带宽；
+   - 进一步利用 [`Policy.encode(goal)`](src/partymimic/networks.py#L372-L374) 与本体状态无关的特性，对整条 1D 静态序列一次性在 GPU 上批量预计算 `z[0..T-1]`，推理步只跑 Decoder（再省 44% 算力）；
+   - 最终入库验收（L2734 & L2966）可保留 CPU ONNX 复核选项，确保与现有 CPU ONNX 100% 契约一致。
+2. **用“Cholesky 快通道 + 对偶有效集稠密 QP”替换 OSQP**（[src/partymimic/evokeypoint/ik.py](src/partymimic/evokeypoint/ik.py#L300-L328)）：
+   - 每帧先做 $35 \times 35$ 稠密 Cholesky 求解 $x_u = -P^{-1}q$ 并检查 $l \le C x_u \le u$，满足则直接精确返回；
+   - 约束激活时调用 **`daqp`**（或 **`proxsuite` ProxQP dense**，或升级 MuJoCo 4.1 后直接调原生 C 接口 **`mujoco.mju_QP`**）并跨帧热启动有效集。单条布局总 IK 耗时压至 **< 1 s**，同时根除 `ep2_full_s304` 类 ADMM 收敛卡死。
+3. **物理与搜索策略精简**：
+   - [`L9Scene.step_ctrl`](src/partymimic/evokeypoint/l9/scene.py#L259-L271) 改用 `mj_step2` + `mj_step1` 消除第 5 次多余 `mj_forward`；
+   - [`interfoot_force`](src/partymimic/evokeypoint/gait_metrics.py#L7-L17) 先按预计算足部 geom 掩码做向量化初筛，命中双脚接触才调 `mj_contactForce`；
+   - 主循环搜索加入 Fail-Fast 早停（如到篮超差且不满足回滚前提时提前终止），并评估在 `plan_a` 中引入类似 `--dock-first` 的早期局部补步策略，将均值主尝试次数从 6.52 次压到 ~2–3 次。
+
+### P2（中长期｜面向 `T1`–`T5` + `HUMANO` 数千条规模数据工厂｜再提速 **5×–10×**）
+
+1. **`MuJoCo-Warp` GPU 批量候选预筛引擎**：
+   - 复用仓内已依赖的 `mjlab` / `mujoco_warp`（[src/partymimic/env.py](src/partymimic/env.py)），在单卡 RTX 4090 上并行起 128–512 个环境，一次性并行 rollout 多布局 × 多组 `(stations_xy, dock_gait, dock_gain)` 候选，把通过任务谓词的极少数候选送入 CPU MuJoCo 完成最终 1 次精确双门验收（规避 `noslip` 缺失与 FP32 parity 差异）；
+   - 同步做一组专项消融：测试 `L9Scene` 切至 `pyramidal + noslip=0`（与 `PartyMimic` 原生训练一致）时 Dex3 抓取苹果/篮子的通过率；若无明显掉点，可整体统一为纯 GPU `MuJoCo-Warp` 闭环引擎。
+2. **同步导出流水线加速**（[src/partymimic/evokeypoint/l9/vla_export.py](src/partymimic/evokeypoint/l9/vla_export.py)）：
+   - 向量化 `export_l9_dataset` L596–602 的 `encode_chunk_numpy` 滑动起点循环；
+   - MP4 编码增加 `h264_nvenc`（GPU 硬件编码）可选项，压缩大规模 `640×360 @ 50Hz` 导出耗时。
+
+---
+
+## 五、回归验收门槛（每步优化后必跑）
+
+任何加速改造合入前，必须以固定 31 布局面板（[manifests/humano_l9_module1_validation.json](manifests/humano_l9_module1_validation.json) + [manifests/humano_l9_extended_validation.json](manifests/humano_l9_extended_validation.json)）复验：
+1. **P0（纯工程与冗余消除）**：整轨 1D 滑窗、Oracle 50/15、Oracle 50/20、FK 证书、确定性均为 **31/31**，200 Hz 双脚互碰力与触桌力不退化；其中“去废尾 IK + Rollout A 早停 + 单 `mj_kinematics`”在相同求解器下应对 `cmd_ref_kp_pose_w` 保持位级或 $\le 10^{-12}$ 数值等价。
+2. **P1（换 QP 求解器 / GPU 策略推理）**：31 布局双时域通过率维持 **31/31**，且 `reference_certificate`、`interfoot_peak_200hz_N <= 1.0 N` 与 `deterministic == True` 全通过；同时对比优化前后的单布局均值、P90、最大墙钟与批次吞吐并归档。
