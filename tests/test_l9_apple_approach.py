@@ -1,6 +1,8 @@
 """Apple-relative pregrasp, closure and frozen-loop quality checks."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -8,12 +10,24 @@ from scipy.spatial.transform import Rotation
 from partymimic.evokeypoint.l9.apple_approach import (
     approach_offsets,
     approach_rank,
+    best_probe_index,
     grasp_quality,
     improves_approach,
 )
 
 
 class AppleApproachTest(unittest.TestCase):
+    def test_probe_ranking_preserves_ties_and_stops_after_full_retention(self):
+        def scored():
+            yield 3
+            yield 4
+            self.fail("Unnecessary perturbation replay after a perfect score")
+
+        self.assertEqual(best_probe_index(scored(), 4), 1)
+        self.assertEqual(best_probe_index([2, 3, 3], 4), 1)
+        self.assertEqual(best_probe_index([3, 3], 4), 0)
+        self.assertEqual(best_probe_index([None, 4], 4), 0)
+
     def setUp(self):
         self.grasp, self.release, self.start = 60, 135, 16
         self.cavity = np.array([0.09, 0.02, -0.01])
@@ -46,6 +60,52 @@ class AppleApproachTest(unittest.TestCase):
             self.cavity,
             **kwargs,
         )
+
+    def test_already_centered_seed_probes_keep_lookahead_without_audit_padding(self):
+        from partymimic.evokeypoint.l9 import apple_approach, collector, placement
+
+        self.command[self.release :, 0, 0] = 0.04
+        hand = np.zeros((len(self.command), 2))
+        for i, row in enumerate(self.rows):
+            row["robot_table_N"] = 0.0
+            row["apple"][:3] = self.apple
+            if self.grasp + 12 <= i < self.release:
+                row["apple"][2] += 0.06
+                row["actual"][3, 2] += 0.06
+                row["apple_right_N"] = 3.0
+        scene = SimpleNamespace(snapshot=lambda: "original")
+        tracker = SimpleNamespace(future=10, snapshot=lambda: "history")
+        probes = [([0.02, 0.0], "shifted")]
+
+        def replay(_scene, _ctl, _init, windows, hands, *, prefix=None, stop_frame=None, **kwargs):
+            self.assertEqual(len(windows), len(hands))
+            if prefix is not None and prefix.scene_state == "shifted":
+                self.assertEqual(len(windows), self.release)
+                self.assertEqual(prefix.controller_state, "history")
+                self.assertEqual(len(prefix.actions), self.start - tracker.future)
+                np.testing.assert_array_equal(
+                    windows[-1], self.command[self.release - 1 : self.release + tracker.future]
+                )
+            n = stop_frame or len(hands)
+            return self.rows[: n + 1], np.zeros((n, 29)), np.zeros((n, 4)), []
+
+        geometry = (self.cavity, np.array([1, 0, 0]))
+        with (
+            patch.object(collector, "_replay_packets", replay),
+            patch.object(placement, "apple_grasp_span_geometry", return_value=geometry),
+            patch.object(placement, "AppleFingerContacts") as contacts,
+            patch.object(apple_approach, "apple_probe_states", return_value=probes),
+        ):
+            contacts.return_value.report.return_value = {"three_finger_ticks": 14, "opposed_ticks": 16}
+            for extra in (0, 70):
+                result, info = collector._try_centered_apple_grasp(
+                    scene, tracker, None, None, self.command, None, hand, self.rows, None,
+                    grasp=self.grasp, release=self.release, earliest=0, side=1,
+                    recorded_hold_ticks=50, audit_only_ticks=extra, strict_table=True,
+                    robust_apple_grasp=True,
+                )
+                self.assertIsNone(result)
+                self.assertEqual(info["approach_seed"]["position_probes"]["passed"], 1)
 
     def test_pivots_about_cavity_and_uses_command_heading_not_pelvis_gap(self):
         self.command[:, 0, :2] = [2.5, -1.8]

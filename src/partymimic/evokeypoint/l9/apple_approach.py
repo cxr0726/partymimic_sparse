@@ -10,6 +10,36 @@ from ..walking import _angle_difference, _yaw
 from .placement import apple_grasp_planar_error
 
 
+def apple_probe_states(scene, snapshot, radius_m=0.020):
+    """Move only the free apple in the table frame. Start each trial at rest."""
+    states = []
+    v = scene.model.joint("apple_free").dofadr.item()
+    xy = slice(scene.apple_qadr, scene.apple_qadr + 2)
+    for axis in np.eye(2):
+        for sign in (-1, 1):
+            scene.restore(snapshot)
+            offset = sign * radius_m * axis
+            scene.data.qpos[xy] += scene.table_rot[:2, :2] @ offset
+            scene.data.qvel[v : v + 6] = 0.0
+            # The replay restores integration state and runs mj_forward.
+            states.append((offset.tolist(), scene.snapshot()))
+    scene.restore(snapshot)
+    return states
+
+
+def best_probe_index(scores, maximum):
+    """Scores are lazy, in nominal order. Stop at the first unbeatable grasp."""
+    best, high = 0, -1
+    for index, score in enumerate(scores):
+        if score is None:
+            return 0  # Nonidentical prefix, keep the original ranking.
+        if score > high:
+            best, high = index, score
+        if high == maximum:
+            break
+    return best
+
+
 def _cavity_delta(rows, grasp, side, cavity):
     window = rows[grasp - 6 : grasp]
     wrist = np.stack([row["actual"][2 + side] for row in window])

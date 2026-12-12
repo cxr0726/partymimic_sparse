@@ -80,6 +80,40 @@ class L9PlanningTest(unittest.TestCase):
         apples[-4, :3] = translations[-4] + rotations[-4].apply([0.2, 0.0, -0.04])
         self.assertFalse(_settled_apple_delivery(rows, baskets, apples, release_frame=0)["held"])
 
+    def test_short_delivery_audit_accepts_rolling_but_not_flying_or_supported_apple(self):
+        from partymimic.evokeypoint.l9.collector import _settled_apple_delivery
+
+        baskets = np.tile([0., 0., 0., 1., 0., 0., 0.], (17, 1))
+        apples = baskets.copy()
+        apples[:, 2] = -0.04
+        apples[:, 0] = np.linspace(-0.04, 0.04, len(apples))
+        rows = [
+            {"basket_on_table": True, "apple_left_N": 0., "apple_right_N": 0.,
+             "apple_basket_contact": i < 11}
+            for i in range(len(apples))
+        ]
+
+        def audit(release=0):
+            return _settled_apple_delivery(rows, baskets, apples, release, short_audit=True)
+
+        verdict = audit()
+        self.assertTrue(verdict["passed"])
+        self.assertFalse(verdict["settled"])
+        self.assertEqual(verdict["longest_contact_gap_ticks"], 6)
+        self.assertFalse(audit(release=1)["passed"])
+        apples[1, 2] = 0.09  # Inside the original bounding box, still above the rim.
+        self.assertTrue(audit()["held"])
+        self.assertFalse(audit()["passed"])
+        apples[1, 2] = -0.04
+        apples[-2, 0] = 0.15
+        self.assertFalse(audit()["passed"])
+        apples[-2, 0] = 0.03
+        for key, invalid in (("apple_left_N", 0.1), ("apple_right_N", 0.1), ("basket_on_table", False)):
+            original = rows[4][key]
+            rows[4][key] = invalid
+            self.assertFalse(audit()["passed"])
+            rows[4][key] = original
+
     def _dummy_pose(self, xy=(0.0, 0.0), yaw=0.0):
         rot = Rotation.from_euler("z", yaw)
         pose = np.zeros((6, 7))
@@ -353,6 +387,33 @@ class L9SceneAndSkillTest(unittest.TestCase):
         np.testing.assert_array_equal(short_pose, full_pose[:6])
         np.testing.assert_array_equal(short_state, full_state[:6])
 
+    def test_terminal_ik_keeps_both_feet_and_the_release_prefix(self):
+        from partymimic.evokeypoint.l9.scene import L9Scene
+        from partymimic.evokeypoint.l9.terminal_stance import upright_candidate
+
+        init = self.skill["initial"]
+        scene = L9Scene(DATA_ROOT, init["anchors"], table_size=init["scene"]["table_size"])
+        scene.reset(init["root_pose"], init["joint_pos"], init["hand"])
+        target = scene.keypoints()
+        state = np.r_[target[0], scene.data.qpos[scene.q_indices]]
+        cmd = np.repeat(target[None], 125, axis=0)
+        witness = np.repeat(state[None], len(cmd), axis=0)
+        # The command may have an arbitrary horizontal origin.
+        offset = np.array([0.4, -0.2])
+        cmd[:, :, :2] += offset
+        witness[:, :2] += offset
+        before = scene.snapshot()
+        for side in (0, 1):
+            poses, states, cert = upright_candidate(
+                scene, cmd, witness, 15, 75, 50, side, target[4:], separation=0.20,
+            )
+            self.assertTrue(cert["passed"])
+            np.testing.assert_array_equal(cmd[:16], poses[:16])
+            np.testing.assert_array_equal(witness[:16], states[:16])
+            np.testing.assert_allclose(poses[:, 4:, :3], cmd[:, 4:, :3], atol=0.003)
+            np.testing.assert_array_equal(poses[-10:], np.repeat(poses[-1:], 10, axis=0))
+            np.testing.assert_array_equal(scene.snapshot(), before)
+
     def test_reused_scene_matches_fresh_compilation(self):
         from partymimic.evokeypoint.l9.scene import L9Scene
 
@@ -382,6 +443,30 @@ class L9SceneAndSkillTest(unittest.TestCase):
                 fresh.step(np.zeros(29), [0, 0])
                 np.testing.assert_array_equal(warmed.snapshot(), fresh.snapshot())
                 np.testing.assert_array_equal(warmed.keypoints(), fresh.keypoints())
+
+    def test_apple_probes_are_independent_in_rotated_table_frame(self):
+        from partymimic.evokeypoint.l9.apple_approach import apple_probe_states
+        from partymimic.evokeypoint.l9.scene import L9Scene
+
+        init = self.skill["initial"]
+        anchors = {k: np.array(v, dtype=float) for k, v in init["anchors"].items()}
+        anchors["table"][3:] = Rotation.from_euler("z", 0.6).as_quat(scalar_first=True)
+        scene = L9Scene(DATA_ROOT, anchors, table_size=init["scene"]["table_size"])
+        scene.reset(init["root_pose"], init["joint_pos"], init["hand"])
+        v = scene.model.joint("apple_free").dofadr.item()
+        scene.data.qvel[v:v + 6] = 0.05
+        snapshot = scene.snapshot()
+        qpos, qvel = scene.data.qpos.copy(), scene.data.qvel.copy()
+        probes = apple_probe_states(scene, snapshot)
+        np.testing.assert_array_equal(scene.snapshot(), snapshot)
+        self.assertEqual({tuple(xy) for xy, _ in probes}, {(-.02, 0), (.02, 0), (0, -.02), (0, .02)})
+        qvel[v:v + 6] = 0
+        for xy, state in probes:
+            scene.restore(state)
+            expected = qpos.copy()
+            expected[scene.apple_qadr:scene.apple_qadr + 2] += scene.table_rot[:2, :2] @ xy
+            np.testing.assert_array_equal(scene.data.qpos, expected)
+            np.testing.assert_array_equal(scene.data.qvel, qvel)
 
     def test_scene_predicates_and_bimanual_projection(self):
         from partymimic.evokeypoint.l9.collector import BimanualFeasibleReference

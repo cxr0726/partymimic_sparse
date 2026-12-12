@@ -14,6 +14,49 @@ from tools.data import collect_l9_vla_batch as batch
 
 
 class BatchScheduleTest(unittest.TestCase):
+    def test_resume_cannot_mix_terminal_stance_policies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan_dir = Path(directory)
+            run = plan_dir / "stance"
+            run.mkdir()
+            for enabled in (True, False):
+                (run / "report.json").write_text(json.dumps({
+                    "settled_delivery": True, "short_delivery_audit": True,
+                    "delivery_hold_ticks": 50, "terminal_stance": {"enabled": enabled},
+                }))
+                with patch.object(batch, "_runtime", SimpleNamespace(predictor=None), create=True):
+                    result = batch.run_one_case(
+                        {"case": run.name}, plan_dir=plan_dir, data_root=plan_dir,
+                        onnx=plan_dir, timeout=60, foot_audit=False,
+                        save_rejected_reference=False, settled_delivery=True,
+                        terminal_stance_check=not enabled,
+                    )
+                self.assertEqual(result["reason"], "existing_report_has_different_stance_gate")
+                self.assertFalse(result["vla_accepted"])
+
+    def test_resume_rejects_mixing_grasp_scores_or_tail_rules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan_dir = Path(directory)
+            run = plan_dir / "legacy"
+            run.mkdir()
+            (run / "report.json").write_text(json.dumps({
+                "settled_delivery": True, "delivery_hold_ticks": 50,
+                "delivery_audit_only_ticks": 70, "center_apple_grasp": True,
+            }))
+            for options, reason in (
+                ({}, "existing_report_has_different_delivery_gate"),
+                ({"robust_apple_grasp": True, "long_delivery_audit": True}, "existing_report_has_different_grasp_scoring"),
+            ):
+                with patch.object(batch, "_runtime", SimpleNamespace(predictor=None), create=True):
+                    result = batch.run_one_case(
+                        {"case": run.name}, plan_dir=plan_dir, data_root=plan_dir,
+                        onnx=plan_dir, timeout=60, foot_audit=False,
+                        save_rejected_reference=False, settled_delivery=True,
+                        center_apple_grasp=True, **options,
+                    )
+                self.assertEqual(result["reason"], reason)
+                self.assertFalse(result["vla_accepted"])
+
     def test_resume_does_not_count_old_lateral_grasp_as_adaptive(self):
         with tempfile.TemporaryDirectory() as directory:
             plan_dir = Path(directory)
@@ -42,6 +85,7 @@ class BatchScheduleTest(unittest.TestCase):
             target=3, workers=2, sparse5_pt=None, gpu_cpu_fallback=True,
             timeout=60, foot_audit=False, save_rejected_reference=False,
             basket_arrival_tol_m=0.08, settled_delivery=True, center_apple_grasp=False,
+            long_delivery_audit=False, robust_apple_grasp=False, terminal_stance_check=True,
             apple_stage_rollback=False,
             manifest=Path("panel.json"),
         )

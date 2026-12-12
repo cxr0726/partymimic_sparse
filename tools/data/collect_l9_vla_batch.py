@@ -118,7 +118,10 @@ def run_one_case(
     cpu_fallback: bool = False,
     basket_arrival_tol_m: float | None = None,
     settled_delivery: bool = False,
+    terminal_stance_check: bool = True,
+    long_delivery_audit: bool = False,
     center_apple_grasp: bool = False,
+    robust_apple_grasp: bool = False,
     apple_stage_rollback: bool = False,
 ) -> dict[str, Any]:
     from partymimic.evokeypoint.l9.collector import (
@@ -159,18 +162,23 @@ def run_one_case(
             if is_cuda != (_runtime.predictor is not None and not cpu_fallback):
                 return result(False, report, "existing_report_has_different_backend", resumed=True)
             expected_hold_ticks = SETTLED_DELIVERY_EXTRA_TICKS if settled_delivery else 0
-            expected_audit_ticks = SETTLED_DELIVERY_AUDIT_ONLY_TICKS if settled_delivery else 0
+            expected_audit_ticks = SETTLED_DELIVERY_AUDIT_ONLY_TICKS if long_delivery_audit else 0
             if (
                 bool(report.get("settled_delivery")) != settled_delivery
+                or bool(report.get("short_delivery_audit")) != (settled_delivery and not long_delivery_audit)
                 or report.get("delivery_hold_ticks", 0) != expected_hold_ticks
                 or report.get("delivery_audit_only_ticks", 0) != expected_audit_ticks
             ):
                 return result(False, report, "existing_report_has_different_delivery_gate", resumed=True)
             if bool(report.get("center_apple_grasp")) != center_apple_grasp:
                 return result(False, report, "existing_report_has_different_apple_centering", resumed=True)
+            if bool(report.get("robust_apple_grasp")) != robust_apple_grasp:
+                return result(False, report, "existing_report_has_different_grasp_scoring", resumed=True)
             centering = report.get("apple_grasp_centering") or {}
             if center_apple_grasp and centering.get("method") != APPLE_GRASP_CENTERING_METHOD:
                 return result(False, report, "existing_report_has_different_apple_centering_method", resumed=True)
+            if bool(report.get("terminal_stance", {}).get("enabled")) != (settled_delivery and terminal_stance_check):
+                return result(False, report, "existing_report_has_different_stance_gate", resumed=True)
             rollback = report.get("apple_stage_rollback") or {}
             if bool(rollback.get("enabled")) != apple_stage_rollback:
                 return result(False, report, "existing_report_has_different_apple_stage_rollback", resumed=True)
@@ -189,7 +197,10 @@ def run_one_case(
         collect_l9, _skills[case["episode"]], onnx, data_root, runtime=_runtime,
         use_cpu=cpu_fallback, basket_arrival_tol_m=basket_arrival_tol_m,
         settled_delivery=settled_delivery,
+        terminal_stance_check=terminal_stance_check,
+        long_delivery_audit=long_delivery_audit,
         center_apple_grasp=center_apple_grasp,
+        robust_apple_grasp=robust_apple_grasp,
         apple_stage_rollback=apple_stage_rollback,
         mode="plan_a", local_recovery=True, vla_check=True,
         save_reference=True, foot_audit=foot_audit,
@@ -234,11 +245,23 @@ def main() -> int:
     parser.add_argument("--save-rejected-reference", action="store_true")
     parser.add_argument(
         "--settled-delivery", action="store_true",
-        help="Use the post-release occupancy, speed and short contact gap acceptance rule.",
+        help="Append 50 recorded ticks and require sustained, hand-free containment in the basket.",
+    )
+    parser.add_argument(
+        "--no-terminal-stance-check", dest="terminal_stance_check", action="store_false",
+        help="Disable Plan A terminal stance admission and recovery with --settled-delivery.",
     )
     parser.add_argument(
         "--center-apple-grasp", action="store_true",
         help="Test Dex3 planar centering and apple-relative approach candidates before closure.",
+    )
+    parser.add_argument(
+        "--long-delivery-audit", action="store_true",
+        help="Restore 70 extra ticks and the legacy speed, excursion and contact-gap checks. Requires --settled-delivery.",
+    )
+    parser.add_argument(
+        "--robust-apple-grasp", action="store_true",
+        help="Rank wrist candidates by grip retention after local apple position perturbations. Requires --center-apple-grasp.",
     )
     parser.add_argument(
         "--apple-stage-rollback", action="store_true",
@@ -266,6 +289,10 @@ def main() -> int:
         not math.isfinite(args.basket_arrival_tol_m) or args.basket_arrival_tol_m <= 0
     ):
         parser.error("--basket-arrival-tol-m must be positive and finite")
+    if args.long_delivery_audit and not args.settled_delivery:
+        parser.error("--long-delivery-audit requires --settled-delivery")
+    if args.robust_apple_grasp and not args.center_apple_grasp:
+        parser.error("--robust-apple-grasp requires --center-apple-grasp")
     if not 0 <= args.gpu_batch_wait_us <= 1000:
         parser.error("--gpu-batch-wait-us must be in [0, 1000]")
     if args.gpu_cpu_fallback and args.sparse5_pt is None:
@@ -374,7 +401,10 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
                         foot_audit=args.foot_audit, save_rejected_reference=args.save_rejected_reference,
                         cpu_fallback=retry, basket_arrival_tol_m=args.basket_arrival_tol_m,
                         settled_delivery=args.settled_delivery,
+                        terminal_stance_check=args.terminal_stance_check,
+                        long_delivery_audit=args.long_delivery_audit,
                         center_apple_grasp=args.center_apple_grasp,
+                        robust_apple_grasp=args.robust_apple_grasp,
                         apple_stage_rollback=args.apple_stage_rollback,
                     )
                     pending[future] = (case, retry, submitted)
@@ -421,7 +451,10 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
         "foot_audit": args.foot_audit,
         "basket_arrival_tol_m": args.basket_arrival_tol_m,
         "settled_delivery": args.settled_delivery,
+        "terminal_stance_check": args.settled_delivery and args.terminal_stance_check,
+        "short_delivery_audit": args.settled_delivery and not args.long_delivery_audit,
         "center_apple_grasp": args.center_apple_grasp,
+        "robust_apple_grasp": args.robust_apple_grasp,
         "apple_stage_rollback": args.apple_stage_rollback,
         "wall_time_s": round(time.monotonic() - started, 2),
         "accepted_cases": [r["case"] for r in accepted_ordered],
