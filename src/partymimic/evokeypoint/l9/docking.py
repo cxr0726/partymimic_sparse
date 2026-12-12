@@ -191,6 +191,8 @@ def try_measured_docking(
         new_cmd = np.concatenate((cmd[:start], tail_fk))
         new_witness = np.concatenate((witness[:start], tail_witness))
         audit = audit_candidate(new_cmd, new_witness, new_hand, new_frames)
+        if audit is None:  # Measured arrival failed before the operation suffix.
+            return None
         task = audit["task"]
         if (
             task["passed"]
@@ -436,6 +438,8 @@ def try_fresh_measured_docking(
                 new_q[:observed_end], passive=idle_body == 2,
             )
         audit = audit_candidate(new_cmd, new_q, new_hand, new_frames)
+        if audit is None:
+            return None
         task = audit["task"]
         same_landings = all(np.array_equal(audit["rows"][frame]["actual"], pose) for frame, pose in frozen_poses)
         if (

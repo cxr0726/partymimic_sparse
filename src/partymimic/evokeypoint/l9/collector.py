@@ -49,9 +49,11 @@ from .replay import (
     integrate_navigation,
     load_online_reference,
     save_online_reference,
+    sliding_indices,
     sliding_windows,
 )
 from .scene import APPLE_HAND_FREE_FORCE_N, L9Scene, apple_center_inside_basket
+from .search import FrozenPrefixes, ReplayPrefix as _ReplayPrefix
 from .terminal_stance import (
     MAX_ANKLE_TRAVEL_M,
     MIN_FOOT_LOAD_N,
@@ -840,9 +842,6 @@ def _raise_apple_lift(ik, qpos0, cmd, witness, grasp, hand_index):
     return cmd, witness
 
 
-_ReplayPrefix = namedtuple("_ReplayPrefix", "scene_state controller_state rows actions forces")
-
-
 def _replay_packets(
     scene,
     controller,
@@ -857,8 +856,13 @@ def _replay_packets(
     stop_frame=None,
     observe_frame=None,
     checkpoints=None,
+    arrival_gate=None,
 ):
-    """Replay frozen packets or a chunk decoder against live proprioception."""
+    """Replay frozen packets or a chunk decoder against live proprioception.
+
+    A search-only arrival gate can end a frozen trial at the observed state
+    before that frame's action. Its last executed packet still sees full future.
+    """
     start = 0 if prefix is None else len(prefix.actions)
     if hand is None:
         if prefix is not None or stop_frame is not None:
@@ -873,6 +877,10 @@ def _replay_packets(
         steps = zip(packets[start:length], hand[start:length], strict=True)
     if length is None:
         raise ValueError("A decoded replay must declare its control step count")
+    if arrival_gate is not None:
+        gate_frame, goal, stand = arrival_gate
+        if hand is None or not start <= gate_frame < length:
+            raise ValueError("An arrival gate must be in the simulated frozen interval")
     forces = np.zeros((length, 4))
     rows, actions, soles = [], [], []
     if prefix is None:
@@ -894,6 +902,9 @@ def _replay_packets(
 
     for frame, (packet, hands) in enumerate(steps, start=start):
         rows.append(_observe(scene))
+        if arrival_gate is not None and frame == gate_frame:
+            if not arrival(rows[-1]["actual"][0], goal, stand)["passed"]:
+                return rows, actions, forces[:frame], soles
         if checkpoints is not None and frame in checkpoints:
             checkpoints[frame] = scene.snapshot(), controller.snapshot()
         if observe_frame is not None:
@@ -913,6 +924,44 @@ def _replay_packets(
     if len(actions) != length:
         raise ValueError("Replay did not consume the declared number of control steps")
     return rows, actions, forces, soles
+
+
+def _search_packets(
+    scene, controller, initial_state, packets, hand, *, cache, stage, prefix=None,
+    snapshot_frame=None, stop_frame=None, arrival_gate=None, checkpoints=None, apple_fork=None,
+):
+    """Resume only frozen search trials. Dedicated rollback checkpoints need a fresh run."""
+    remember = cache is not None and checkpoints is None and cache.compatible(scene, controller, initial_state)
+    if remember:
+        end = len(hand) if stop_frame is None else stop_frame
+        limit = min(end, snapshot_frame) if snapshot_frame is not None else end
+        if arrival_gate is not None:
+            limit = min(limit, arrival_gate[0])
+        prefix = cache.match(packets, hand, limit, stage, prefix)
+        start = 0 if prefix is None else len(prefix.actions)
+        # Sparse intermediate states for differing strides. Exact boundaries
+        # avoid redoing the walk to prepare a landing or an apple candidate.
+        points = set()
+        if stage == "approach":
+            points.update((end - controller.future, end))
+        elif stage in ("main", "docking"):
+            points.update(range(start + 32, end, 32))
+            if snapshot_frame is not None:
+                points.update((snapshot_frame - controller.future, snapshot_frame))
+            if apple_fork is not None:
+                points.add(apple_fork)
+        checkpoints = {k: None for k in points if start < k <= end}
+    replay = _replay_packets(
+        scene, controller, initial_state, packets, hand, prefix=prefix, snapshot_frame=snapshot_frame,
+        stop_frame=stop_frame, arrival_gate=arrival_gate, checkpoints=checkpoints,
+    )
+    if remember and checkpoints:
+        cache.remember(stage, packets, hand, checkpoints, replay)
+    return replay
+
+
+def _apple_approach_start(earliest, grasp):
+    return max(earliest, grasp - 44)
 
 
 def _observe(scene: L9Scene):
@@ -1509,7 +1558,7 @@ def _try_apple_stage_rollback(
 def _try_centered_apple_grasp(
     scene, controller, cpu_controller, initial_state, command, witness, hand, rows, evaluate,
     *, grasp, release, earliest, side, recorded_hold_ticks, audit_only_ticks, strict_table,
-    robust_apple_grasp=False,
+    robust_apple_grasp=False, arrival_checks=(), search_cache=None,
 ):
     from .apple_approach import (
         apple_probe_states,
@@ -1530,6 +1579,20 @@ def _try_centered_apple_grasp(
         apple_grasp_span_geometry,
     )
 
+    # Even the earliest wrist variant cannot alter the state at fork. Its
+    # first changed reference is outside every packet executed before fork.
+    approach_start = _apple_approach_start(earliest, grasp)
+    fork = max(0, approach_start - controller.future)
+    missed = [key for key, frame, passed in arrival_checks if frame <= fork and not passed]
+    if missed:
+        return None, {
+            "method": APPLE_GRASP_CENTERING_METHOD,
+            "selected": False,
+            "reason": "failed_arrival_in_fixed_prefix",
+            "failed_checks": missed,
+            "prefix_frame": fork,
+            "attempts": [],
+        }
     geometry = apple_grasp_span_geometry(scene, side)
     offsets, diagnostics = apple_centering_offsets(command, rows, grasp, release, earliest, side, geometry)
     diagnostics.update(method=APPLE_GRASP_CENTERING_METHOD, selected=False)
@@ -1552,14 +1615,12 @@ def _try_centered_apple_grasp(
     initial_error = abs(diagnostics["initial_lateral_error_m"])
     # Earlier packets can already see the changed approach. Reuse the prefix
     # only through the last packet whose entire lookahead is unchanged.
-    approach_start = max(earliest, grasp - 44)
-    fork = max(0, approach_start - controller.future)
     visible = fork + controller.future
     prefix = None
     if fork:
-        r, a, f, _ = _replay_packets(
+        r, a, f, _ = _search_packets(
             scene, controller, initial_state, sliding_windows(base, controller.future),
-            held_hand, stop_frame=fork,
+            held_hand, stop_frame=fork, cache=search_cache, stage="apple_prefix",
         )
         prefix = _ReplayPrefix(scene.snapshot(), controller.snapshot(), r[:-1], a, f)
 
@@ -2352,6 +2413,7 @@ def collect_l9(
     docking_vla = None
     legacy_raw_fallback = None
     docking_prefixes = {}
+    search_cache = FrozenPrefixes(scene, controller, initial_state) if local_recovery else None
     rollback_attempts = []
     rollback_vla = rollback_cpu = rollback_baseline = None
 
@@ -2400,7 +2462,9 @@ def collect_l9(
             )
             return task, arr, dock
 
-        def replay_docking(cmd, hands, *, snapshot_frame=None, stop_frame=None):
+        def replay_docking(
+            cmd, hands, *, snapshot_frame=None, stop_frame=None, arrival_gate=None, apple_fork=None,
+        ):
             prefix = None
             # The latest packet in the prefix saw index fork_frame - 1 + FUTURE.
             # Compare all those references and the executed hand commands.
@@ -2409,38 +2473,28 @@ def collect_l9(
                 and prefix_key == (cmd[:visible_prefix].tobytes(), hands[:fork_frame].tobytes())
             ):
                 if prefix_key not in docking_prefixes:
-                    rows, actions, forces, _ = _replay_packets(
+                    rows, actions, forces, _ = _search_packets(
                         scene, controller, initial_state, seed_windows, source.hand,
-                        stop_frame=fork_frame,
+                        stop_frame=fork_frame, cache=search_cache, stage="docking_prefix",
                     )
                     docking_prefixes[prefix_key] = _ReplayPrefix(
                         scene.snapshot(), controller.snapshot(), rows[:-1], actions, forces,
                     )
                 prefix = docking_prefixes[prefix_key]
-            return _replay_packets(
+            return _search_packets(
                 scene, controller, initial_state, sliding_windows(cmd, FUTURE), hands,
                 prefix=prefix, snapshot_frame=snapshot_frame, stop_frame=stop_frame,
+                arrival_gate=arrival_gate, cache=search_cache, stage="docking", apple_fork=apple_fork,
             )
 
         def audit_docking(cmd, witness, hand, frames):
-            result, motors, forces, _ = replay_docking(cmd, hand)
-            task, arr, dock = evaluate_docking(result, frames["carry_arrival_frame"])
-            fk = _fk_certificate_1d(scene, cmd, witness)
-            peak = float(forces.max(initial=0))
-            passed = bool(
-                task["passed"]
-                and fk["passed"]
-                and peak <= 1.0
-                and task["peak_robot_table_N"] <= 1.0
-            )
-            candidate_audit = {
-                "passed": passed,
-                "table_arrival": dock,
-                "failed_checks": [name for name, ok in task["checks"].items() if not ok],
-                "interfoot_peak_N": peak,
-                "peak_robot_table_N": task["peak_robot_table_N"],
-                "fk_passed": fk["passed"],
-            }
+            # Both docking solvers abandon this landing on a miss. Only the
+            # successful landings can use the suffix for wrist refinement.
+            frame = frames["carry_arrival_frame"]
+            gate = (frame, carry_goal, dock_stand) if mode == "plan_a" else None
+            fork = _apple_approach_start(frames["basket_settle_frame"], frames["apple_grasp_frame"]) - FUTURE
+            result, motors, forces, _ = replay_docking(cmd, hand, arrival_gate=gate, apple_fork=fork)
+            candidate_audit = {}
             if source_attempt is not None:
                 candidate_audit.update(
                     source_attempt=source_attempt,
@@ -2451,6 +2505,28 @@ def collect_l9(
             if fresh_operation:
                 candidate_audit["fresh_table_operation"] = True
             corrective_audits.append(candidate_audit)
+            peak = float(forces.max(initial=0))
+            if len(motors) < len(hand):
+                candidate_audit.update(
+                    passed=False,
+                    table_arrival=arrival(result[-1]["actual"][0], carry_goal, dock_stand),
+                    failed_checks=["arrived_at_table"],
+                    stopped_at_frame=frame,
+                    skipped_control_ticks=len(hand) - frame,
+                    prefix_interfoot_peak_N=peak,
+                    prefix_robot_table_peak_N=max(row["robot_table_N"] for row in result),
+                )
+                return None
+            task, arr, dock = evaluate_docking(result, frame)
+            fk = _fk_certificate_1d(scene, cmd, witness)
+            candidate_audit.update(
+                passed=bool(task["passed"] and fk["passed"] and peak <= 1.0 and task["peak_robot_table_N"] <= 1.0),
+                table_arrival=dock,
+                failed_checks=[name for name, ok in task["checks"].items() if not ok],
+                interfoot_peak_N=peak,
+                peak_robot_table_N=task["peak_robot_table_N"],
+                fk_passed=fk["passed"],
+            )
             return {
                 "rows": result,
                 "actions": motors,
@@ -2716,6 +2792,19 @@ def collect_l9(
         basket_shift_xy = np.zeros(2)
 
         f = 0
+        if search_cache is not None and has_approach and 0 < arrival_frame < min(carry_arr, basket_settle_frame):
+            # The first measured replan happens at arrival_frame. Freeze only
+            # the incoming packets, including their original pre-IK lookahead.
+            # Always execute the handoff itself below, even on an exact hit.
+            f = arrival_frame
+            indices = sliding_indices(len(feasible), FUTURE)[:f]
+            incoming = feasible[indices]
+            rows, actions, _, _ = _search_packets(
+                scene, controller, initial_state, incoming, hand[:f],
+                cache=search_cache, stage="approach",
+            )
+            rows.pop()  # The loop observes the handoff once in its usual place.
+            windows, witnesses = list(incoming), list(ik_state[indices])
         while f < n_frames:
             row = _observe(scene)
             rows.append(row)
@@ -3136,12 +3225,15 @@ def collect_l9(
                 from .apple_recovery import apple_checkpoints
 
                 checkpoints = apple_checkpoints(a_grasp, a_rel, basket_settle_frame, FUTURE)
-            rows, actions, candidate_forces, _ = _replay_packets(
+            rows, actions, candidate_forces, _ = _search_packets(
                 scene,
                 controller,
                 initial_state,
                 windows,
                 hand,
+                cache=search_cache,
+                stage="main",
+                apple_fork=_apple_approach_start(basket_settle_frame, a_grasp) - FUTURE,
                 snapshot_frame=carry_arr if corrective_dock else None,
                 checkpoints=checkpoints,
             )
@@ -3666,6 +3758,11 @@ def collect_l9(
                 grasp=a_grasp, release=a_rel, earliest=basket_settle_frame, side=a_hand,
                 recorded_hold_ticks=recorded_hold_ticks, audit_only_ticks=audit_only_ticks,
                 strict_table=strict_table, robust_apple_grasp=robust_apple_grasp,
+                search_cache=search_cache,
+                arrival_checks=(
+                    ("arrived_at_stance", arrival_frame, arr_info["passed"]),
+                    ("arrived_at_table", carry_arr, carry_arr_info["passed"]),
+                ) if mode == "plan_a" else (),
             )
             if centered is not None:
                 command, witnesses, centered_replay, centered_vla, centered_cpu = centered
@@ -3851,6 +3948,8 @@ def collect_l9(
         if lift_clearance_selected:
             sliding["apple_lift_wrist_clearance_m"] = 0.005
         if corrective_dock:
+            if search_cache is not None:
+                sliding["reused_search_ticks"] = dict(search_cache.reused)
             sliding["measured_docking"] = {
                 "used": corrective_diagnostics is not None,
                 "selected": corrective_diagnostics,

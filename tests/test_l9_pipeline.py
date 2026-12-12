@@ -348,6 +348,72 @@ class L9SceneAndSkillTest(unittest.TestCase):
         )
         cls.skill = extract_l9_skill(pq)
 
+    def test_interfoot_prefilter_keeps_every_collision_load(self):
+        from types import SimpleNamespace
+
+        from partymimic.evokeypoint.gait_metrics import interfoot_force
+        from partymimic.evokeypoint.l9.scene import L9Scene
+
+        init = self.skill["initial"]
+        scene = L9Scene(DATA_ROOT, init["anchors"], table_size=init["scene"]["table_size"])
+        scene.reset(init["root_pose"], init["joint_pos"], init["hand"])
+        original = SimpleNamespace(model=scene.model, data=scene.data, geom_part=scene.geom_part)
+        expected = [
+            [a == b == 5 and side != other for b, other in scene.geom_part]
+            for a, side in scene.geom_part
+        ]
+        np.testing.assert_array_equal(scene.interfoot_pairs, expected)
+        hips = [scene.model.joint(f"{side}_hip_roll_joint").qposadr.item() for side in ("left", "right")]
+        q0 = scene.data.qpos[hips].copy()
+        wrench = np.empty(6)
+        loads = []
+        for angle in np.linspace(0, 0.30, 61):
+            scene.data.qpos[hips] = q0 + [-angle, angle]
+            mj.mj_forward(scene.model, scene.data)
+            loads.append(interfoot_force(scene, wrench))
+            self.assertEqual(loads[-1], interfoot_force(original, wrench))
+        self.assertEqual(min(loads), 0.0)
+        self.assertGreater(max(loads), 1.0)
+
+    @unittest.skipUnless(Path("results/humano_a3/sparse5.onnx").exists(), "requires Sparse5 ONNX")
+    def test_approach_resume_preserves_mujoco_onnx_and_hand_off(self):
+        from partymimic.evokeypoint.controller import Sparse5Controller
+        from partymimic.evokeypoint.l9.collector import _replay_packets, _search_packets
+        from partymimic.evokeypoint.l9.replay import sliding_windows
+        from partymimic.evokeypoint.l9.scene import L9Scene
+        from partymimic.evokeypoint.l9.search import FrozenPrefixes
+
+        init = self.skill["initial"]
+        scene = L9Scene(DATA_ROOT, init["anchors"], table_size=init["scene"]["table_size"])
+        scene.reset(init["root_pose"], init["joint_pos"], init["hand"])
+        controller = Sparse5Controller("results/humano_a3/sparse5.onnx", scene)
+        initial = scene.snapshot()
+        cache = FrozenPrefixes(scene, controller, initial)
+        cmd = np.repeat(scene.keypoints()[None], 86, axis=0)
+        hand = np.zeros((len(cmd), 2))
+        windows = sliding_windows(cmd)
+        for _ in range(2):
+            _search_packets(
+                scene, controller, initial, windows[:46], hand[:46], cache=cache, stage="approach",
+            )
+        self.assertEqual(cache.reused["approach"], 46)
+        # At the handoff the new IK tail changes the old lookahead.
+        cmd[46:, 3, 0] += 0.012
+        windows = sliding_windows(cmd)
+        trial = _search_packets(
+            scene, controller, initial, windows, hand, cache=cache, stage="main", snapshot_frame=60,
+        )
+        self.assertEqual(cache.reused["main"], 36)
+        saved_state = scene.snapshot()
+        full = _replay_packets(scene, controller, initial, windows, hand, snapshot_frame=60)
+        np.testing.assert_array_equal(scene.snapshot(), saved_state)
+        np.testing.assert_array_equal(trial[1], full[1])
+        np.testing.assert_array_equal(trial[2], full[2])
+        for left, right in zip(trial[0], full[0], strict=True):
+            self.assertEqual(left.keys(), right.keys())
+            for name in left:
+                np.testing.assert_array_equal(left[name], right[name])
+
     def test_skill_extraction_distills_sparse_keyframes_with_exact_hand_edges(self):
         from partymimic.evokeypoint.l9.demo import expand_l9_keyframes
 

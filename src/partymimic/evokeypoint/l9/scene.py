@@ -196,6 +196,11 @@ class L9Scene:
         self.default_q = np.asarray(self.robot.default_joint_pos_list())
         self.scale = np.array([self.robot.action_scale[n] for n in sdk])
         self.geom_part = [self._part(i) for i in range(m.ngeom)]
+        # Layout changes move the objects but never renumber geoms. Check both
+        # orderings so the 200 Hz observer can skip unrelated contact lists.
+        feet = np.array([part == 5 for part, _ in self.geom_part])
+        sides = np.array([side for _, side in self.geom_part])
+        self.interfoot_pairs = feet[:, None] & feet[None, :] & (sides[:, None] != sides[None, :])
         self.state_spec = mj.mjtState.mjSTATE_INTEGRATION
         mj.mj_forward(m, self.data)
 

@@ -8,6 +8,13 @@ def interfoot_force(scene, wrench):
     """Sum normal loads between opposite foot geoms at this physics substep."""
     import mujoco as mj
 
+    pairs = getattr(scene, "interfoot_pairs", None)
+    if pairs is not None:
+        geom = scene.data.contact.geom
+        if not pairs[geom[:, 0], geom[:, 1]].any():
+            return 0.0
+    # Keep the original contact order and accumulation for collisions and
+    # scenes without a precomputed pair table.
     load = 0.0
     for i, contact in enumerate(scene.data.contact):
         a, b = scene.geom_part[contact.geom1], scene.geom_part[contact.geom2]

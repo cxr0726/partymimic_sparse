@@ -785,3 +785,59 @@ bash "$z/run.sh" panel reproduce31_old --no-terminal-stance-check
 - **优先优化 200 Hz 接触筛选。** [三条归档的逐子步配对测量](results/humano_l9/stance_gate_20261212/contact_benchmark.json) 轮流交换两个算法的执行顺序。预先标记左右脚几何对，先在接触数组里筛选，有命中才调用原始力求和。保持 200 Hz 频率，保留 `mj_forward`。3,580 拍的实测骨盆与归档逐帧相同。14,320 个子步共 374,511 个接触，全部无双足互碰。预筛路径从 1.462 s 降到 0.166 s，约 8.8 倍。按这三段控制、观察和物理耗时估算可省约 6.6%，仍需批量实测。另对 [300 个合成双脚接近姿态](results/humano_l9/stance_gate_20261212/contact_positive.json) 做有碰撞对照，109 个产生非零双足接触力，两算法每次输出完全一致。
 - **区分吞吐和单例延迟。** 31 布局的共享 GPU 搜索服务收到 796,849 次请求。固定 12 行 CUDA Graph 平均只有 1.69 个新请求，54.3% 的调用只有一个。Graph 与拷贝耗时 165.63 s，和其他工作并行。优先测试减少 worker 与服务间的唤醒、交接成本，比较每秒完成的控制拍和整批墙钟。变更 batch 形状或精度还要复验动作数值、搜索选择与 CPU 终验。大批量采集可优先排需要多次重试的难例，或在额度允许时让下一波布局填补空闲环境，不能把单个 CPU 回退任务重复提交给多个 worker。
 - **参考 HuScale。** [按空闲槽调度](https://github.com/GuanyuCai-SJTU/Huscale/blob/08b3c35e93aa1c0797b78acc0e8efedc92bc4501/scripts/collect_g1_interactive_task_rollouts.py#L134-L176) 与本项目现有的空闲 worker 接手 CPU 回退有相似之处。其 [相位反馈](https://github.com/GuanyuCai-SJTU/Huscale/blob/08b3c35e93aa1c0797b78acc0e8efedc92bc4501/humanoidverse/deploy_gripper/urcirobot_components/task_manipulation_feedback.py#L299-L374) 按阶段授权和尝试次数限制修正。[默认姿态回归函数](https://github.com/GuanyuCai-SJTU/Huscale/blob/08b3c35e93aa1c0797b78acc0e8efedc92bc4501/humanoidverse/deploy_gripper/phase_keypoint_runtime.py#L1429-L1575) 提供五次关节过渡、保持根部 XY 和偏航、根据脚底几何调整根高的实现。这里沿用 50 拍长度，允许骨盆在支撑面上回正，并在物理回放中检查实际双足载荷。HuScale 的 [CUDA IK](https://github.com/GuanyuCai-SJTU/Huscale/blob/08b3c35e93aa1c0797b78acc0e8efedc92bc4501/docs/release-guide.md#L147-L156) 将有限差分雅可比所需的多次 FK 放到 GPU。本项目已调用 MuJoCo 的解析雅可比并逐拍求解 35 维 QP，适合先评估 OSQP 稀疏结构复用，再决定是否迁移 IK。保留独立物理验收，避免把在线反馈或其他后端的状态写入一维训练标签。
+
+## 十六、Plan A 的三项等价加速与 55 布局复验（2026-12-12）
+
+第十五节末尾的三个试验已进入采集器。在 `speed-up` 上以 `40f4f3d` 为基线，按以下顺序累加改动。每项只和上一版比较，最后一版另与基线对照。
+
+1. **双足接触预筛。** [场景初始化](src/partymimic/evokeypoint/l9/scene.py)生成左右脚几何对的双向查找表。[200 Hz 观察器](src/partymimic/evokeypoint/gait_metrics.py)先查当拍接触数组，没有脚间接触就返回零。命中时保留原接触顺序和力累加算法。每个控制拍仍执行四个物理子步和原有的 `mj_forward`。
+2. **无效候选提前停止。** [补步搜索](src/partymimic/evokeypoint/l9/docking.py)的两条分支原来都在到桌失败时放弃该落脚。现在读到到桌帧的实测骨盆就能结束这次试跑，保留别的落脚、重规划和回退。已执行的最后一个控制拍仍使用完整前瞻。报告用 `stopped_at_frame`、`skipped_control_ticks` 和前缀峰值注明截断，未执行的操作段不填测量值。苹果修正最早影响参考帧 `s = max(放篮稳定帧, 抓苹果帧 − 44)`。若已失败的到篮或到桌检查在 `s − 10` 帧或更早，观察到的状态只依赖未改变的指令，跳过该组腕部候选。主搜索仍完整保留供排序和导航重试的数据。
+3. **扩大快照复用。** [缓存](src/partymimic/evokeypoint/l9/search.py)只活在一次带局部恢复的 Plan A 采集内。先核对场景、控制器和初始状态，再逐拍按字节比较完整的 11 帧窗口和双手闭合指令。只在相同前缀内恢复 MuJoCo 积分状态、Sparse5 的历史和前一拍动作，并取回该前缀全部观测、动作及四个子步的脚间接触力。缓存最多保留 1 条到篮、8 条主候选和 3 条到桌分支，间隔 32 拍和关键交接处留快照。到篮重试经过相同路线也仍会执行实测交接。补步和抓取复用准备阶段，苹果位置扰动各自从扰动后的状态试跑。独立终验、部署端 CPU 认证、50/15 和 50/20 均不用搜索缓存。
+
+[边界条件测试](tests/test_l9_search.py)覆盖后续窗口改变、手指改变、门限时刻、历史恢复及跨场景隔离。[真实 MuJoCo 与 ONNX 对照](tests/test_l9_pipeline.py)用第 46 帧的腕部参考变化验证只能复用前 36 拍，并核对动作、观测、每个物理子步的双足接触力和最终仿真状态。
+
+### 同口径复现
+
+[固定清单](manifests/humano_l9_speed55.json)包含原 31 例、常规新布局 12 例、边界新布局 12 例。四批依次使用全新目录，同一清单和相同调度参数。12 个环境包含 CPU 回退。共享 GPU 使用原始 Sparse5 权重，CPU 部署复验使用 ONNX。篮前 8 cm、桌前 10 cm，启用抓取对心、局部扰动评分、50 帧投递尾段和按需回正。分阶段苹果回滚关闭。
+
+```bash
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MUJOCO_GL=disable
+PYTHONPATH=src .venv/bin/python tools/data/collect_l9_vla_batch.py \
+  --manifest manifests/humano_l9_speed55.json --target 55 --workers 12 --timeout 2400 \
+  --data-root data/humano_l9 --onnx results/humano_a3/sparse5.onnx \
+  --sparse5-pt logs/g1_sparse5_flat_bones_reset32_pd20_lag02_std1_200k_s0/ckpt_200000.pt \
+  --gpu-cpu-fallback --basket-arrival-tol-m 0.08 --settled-delivery \
+  --center-apple-grasp --robust-apple-grasp --save-rejected-reference \
+  --out results/humano_l9/speed55_reproduce
+```
+
+`--target 55` 用于跑完清单。若合格数小于 55，脚本会写出 `collection_summary_fallback.json` 并以状态码 1 退出。复验先检查 `attempted=55`、无复用旧结果、无超时，再逐一对比成功集合及归档。
+
+### 12 环境实测
+
+各版各跑一批，55 个布局全部重新采集，每版另有 2 次 CPU 回退。下表中的成功数依次来自 CPU ONNX 整轨、块长 50 执行 15 拍、块长 50 执行 20 拍。分母始终为 55。每个布局的进程用时合计该布局的 GPU 搜索与可能发生的 CPU 回退，不含排队。摊销时间为批次墙钟除以合格条数，包含失败尝试的代价。离线复查、文件比对和渲染均未计入墙钟。
+
+| 累加改动 | 整轨 | 50/15 | 50/20 | 批次墙钟 | 相对上版节省 | 每布局均值 / 中位数 | 每条合格摊销 | 控制拍合计 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `40f4f3d` 基线 | 53/55 | 53/55 | 53/55 | 742.38 s | — | 143.62 / 146.89 s | 14.01 s | 1,749,523 |
+| 加接触预筛 | 53/55 | 53/55 | 53/55 | 674.21 s | 68.17 s，9.18% | 130.83 / 133.96 s | 12.72 s | 1,749,523 |
+| 再加提前停止 | 53/55 | 53/55 | 53/55 | 661.43 s | 12.78 s，1.90% | 127.45 / 131.31 s | 12.48 s | 1,667,049 |
+| 再加快照复用 | 53/55 | 53/55 | 53/55 | 607.24 s | 54.19 s，8.19% | 117.26 / 118.04 s | 11.46 s | 1,353,187 |
+
+最终比基线节省 **135.14 s（18.20%）**，相同机器上每小时合格吞吐由约 257 条增至 314 条，增幅 **22.25%**。单看 53 个成功布局，进程用时均值从 137.49 s 降至 113.50 s。所有布局合计，工作进程累计耗时从 7,898.97 s 降至 6,449.03 s。一次顺序测试会受机器负载和 GPU 合批情况影响，各项墙钟差值只代表本次实测。
+
+- 接触预筛保留全部控制拍与 GPU 请求。53/55 个布局的进程用时缩短。
+- 提前停止在 369 次补步审核中截断 155 次，省下 67,796 拍。两个失败布局分别在 GPU 搜索和 CPU 回退跳过 7 个无效苹果候选，合计少试 28 个，连同前缀准备省下 14,678 拍。总共 25 个布局减少仿真，另外 30 个拍数相同。主搜索尝试始终为 377 次，补步审核数量保持 369 次。
+- 快照复用覆盖全部 55 个布局，另省 **313,862 拍**。其中到篮预演 49,081，主候选 120,374，补步前缀准备 76,536，补步分支续跑 18,636，苹果对心前缀准备 49,235。与基线相比，总控制拍减少 22.65%，GPU 请求从 1,421,912 降至 1,051,213。每批 CPU 独立认证始终执行 266,340 拍。
+- 52/55 个布局最终进程用时短于基线。另三条 `ep1_nom_t15`、`ep1_full_s402`、`ep1_moderate_01` 分别多用 1.25、3.76、9.54 s。这三条的 CPU 认证拍数各自不变，但认证时间增加 5.20、7.84、15.95 s，均超过该布局总耗时的增量。扣除认证后，三条都更快。独立认证在最终版占工作进程累计耗时的 31.48%，下一步值得单独测并发下 ONNX 的单拍延迟和 CPU 资源竞争。本批未隔离出具体的硬件原因。
+
+### 结果一致性
+
+各版整轨和两种分块均为原 31/31、常规新布局 11/12、边界新布局 11/12，总计 96.36%，逐例成功集合一致。每版 53 条通过独立 CPU 认证。采集器在整轨失败时跳过分块，故另用对应版本的代码对每版 2 条拒收参考分别执行 CPU 整轨和两种分块，共 8 组，全部复现失败，整轨实测骨盆与归档最大差均为零。
+
+- `ep2_holdout_98201` 未提起篮子，最终 CPU 参考到桌误差为 1.1504 m。`ep2_edge_99057` 已提起篮子，但到桌误差为 0.2319 m，未放稳篮子。两者均在苹果操作之前失败。没有放宽验收门限。
+- `ep2_full_s306` 和 `ep2_holdout_98202` 仍为仅有的两条选用末段回正的布局。四版的抓取选择、终验、站立回正结果均相同。`ep2_moderate_02` 的控制拍从 43,562 降至 31,323，耗时从 191.63 s 降至 145.40 s。
+- **每版 59/59 份 NPZ 与基线逐字节一致**。分别为 53 份合格参考、2 份 GPU 拒收参考、2 份 CPU 拒收参考、2 份回正前备份。逐一核对 SHA-256、字段顺序、形状、类型及每个数组的原始字节，覆盖一维指令、双手指令、FK 见证、实测骨盆和 VLA 契约等。每版最终 55 条参考也与第十五节对应的哈希相同。
+- JSON 报告包含耗时、复用拍数和提前截断诊断，文件内容会变化。截断分支只比较已观测的到桌状态及选择结果。其余候选及最终报告去除计时和上述新增诊断后逐项一致。
+
+[实测汇总](results/humano_l9/speed55_20261212/audit.json) · [四版逐布局明细](results/humano_l9/speed55_20261212/layouts.csv) · [归档哈希与数组比对](results/humano_l9/speed55_20261212/files.csv) · [每次搜索与回退](results/humano_l9/speed55_20261212/trials.csv) · [CPU 认证耗时拆分](results/humano_l9/speed55_20261212/certification.csv) · [独立复验](results/humano_l9/speed55_20261212/replays/) · [本地对照脚本](results/humano_l9/speed55_20261212/audit.py)
