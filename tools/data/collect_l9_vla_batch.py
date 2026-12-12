@@ -119,6 +119,7 @@ def run_one_case(
     basket_arrival_tol_m: float | None = None,
     settled_delivery: bool = False,
     center_apple_grasp: bool = False,
+    apple_stage_rollback: bool = False,
 ) -> dict[str, Any]:
     from partymimic.evokeypoint.l9.collector import (
         SETTLED_DELIVERY_AUDIT_ONLY_TICKS,
@@ -170,6 +171,9 @@ def run_one_case(
             centering = report.get("apple_grasp_centering") or {}
             if center_apple_grasp and centering.get("method") != APPLE_GRASP_CENTERING_METHOD:
                 return result(False, report, "existing_report_has_different_apple_centering_method", resumed=True)
+            rollback = report.get("apple_stage_rollback") or {}
+            if bool(rollback.get("enabled")) != apple_stage_rollback:
+                return result(False, report, "existing_report_has_different_apple_stage_rollback", resumed=True)
             if (
                 basket_arrival_tol_m is not None
                 and report.get("arrival", {}).get("xy_tolerance_m") != basket_arrival_tol_m
@@ -186,6 +190,7 @@ def run_one_case(
         use_cpu=cpu_fallback, basket_arrival_tol_m=basket_arrival_tol_m,
         settled_delivery=settled_delivery,
         center_apple_grasp=center_apple_grasp,
+        apple_stage_rollback=apple_stage_rollback,
         mode="plan_a", local_recovery=True, vla_check=True,
         save_reference=True, foot_audit=foot_audit,
         save_rejected_reference=save_rejected_reference, **layout_options(case),
@@ -233,7 +238,11 @@ def main() -> int:
     )
     parser.add_argument(
         "--center-apple-grasp", action="store_true",
-        help="Test measured lateral and depth Dex3 wrist corrections before apple closure.",
+        help="Test Dex3 planar centering and apple-relative approach candidates before closure.",
+    )
+    parser.add_argument(
+        "--apple-stage-rollback", action="store_true",
+        help="Retry a failed apple stage from a saved simulation and tracker state.",
     )
     parser.add_argument(
         "--basket-arrival-tol-m", type=float,
@@ -366,6 +375,7 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
                         cpu_fallback=retry, basket_arrival_tol_m=args.basket_arrival_tol_m,
                         settled_delivery=args.settled_delivery,
                         center_apple_grasp=args.center_apple_grasp,
+                        apple_stage_rollback=args.apple_stage_rollback,
                     )
                     pending[future] = (case, retry, submitted)
                 peak_in_flight = max(peak_in_flight, len(pending))
@@ -412,6 +422,7 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
         "basket_arrival_tol_m": args.basket_arrival_tol_m,
         "settled_delivery": args.settled_delivery,
         "center_apple_grasp": args.center_apple_grasp,
+        "apple_stage_rollback": args.apple_stage_rollback,
         "wall_time_s": round(time.monotonic() - started, 2),
         "accepted_cases": [r["case"] for r in accepted_ordered],
         "accepted_run_dirs": [r["run_dir"] for r in accepted_ordered],

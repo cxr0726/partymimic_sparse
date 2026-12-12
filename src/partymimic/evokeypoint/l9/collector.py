@@ -848,6 +848,7 @@ def _replay_packets(
     prefix=None,
     stop_frame=None,
     observe_frame=None,
+    checkpoints=None,
 ):
     """Replay frozen packets or a chunk decoder against live proprioception."""
     start = 0 if prefix is None else len(prefix.actions)
@@ -885,6 +886,8 @@ def _replay_packets(
 
     for frame, (packet, hands) in enumerate(steps, start=start):
         rows.append(_observe(scene))
+        if checkpoints is not None and frame in checkpoints:
+            checkpoints[frame] = scene.snapshot(), controller.snapshot()
         if observe_frame is not None:
             observe_frame(scene, frame)
         if frame == snapshot_frame:
@@ -895,6 +898,8 @@ def _replay_packets(
         actions.append(action.copy())
         scene.step(action, hands, substep_observer=observe_substep)
     rows.append(_observe(scene))
+    if checkpoints is not None and length in checkpoints:
+        checkpoints[length] = scene.snapshot(), controller.snapshot()
     if snapshot_frame == length:
         rows[-1]["qpos"] = scene.data.qpos.copy()
     if len(actions) != length:
@@ -1216,11 +1221,11 @@ class L9CollectionRuntime:
 
 
 def _certify_cpu_reference(
-    scene, controller, initial_state, windows, hand, evaluate, strict_table, *, audit_only_ticks=0,
+    scene, controller, initial_state, windows, hand, evaluate, strict_table, *, audit_only_ticks=0, observe_frame=None,
 ):
     """Replay a GPU-generated command on the CPU target with the selected admission gates."""
     started = time.perf_counter()
-    first = _replay_packets(scene, controller, initial_state, windows, hand)
+    first = _replay_packets(scene, controller, initial_state, windows, hand, observe_frame=observe_frame)
     second = _replay_packets(scene, controller, initial_state, windows, hand)
     rows, _, forces, _ = first
     task = evaluate(rows)
@@ -1248,10 +1253,175 @@ def _certify_cpu_reference(
     }
 
 
+_APPLE_DELIVERY_CHECKS = {"apple_in_basket", "l9_hold_10_ticks", "settled_delivery_hold"}
+
+
+def _apple_delivery_only_failed(task):
+    return not task["passed"] and all(
+        ok for name, ok in task["checks"].items() if name not in _APPLE_DELIVERY_CHECKS
+    )
+
+
+def _try_apple_stage_rollback(
+    scene, controller, cpu_controller, initial_state, ref, replay, checkpoints, evaluate,
+    *, grasp, earliest, side, ideal, recorded_hold_ticks, audit_only_ticks, settled_delivery,
+    attempts, failure=None, strict_table=False,
+):
+    from .apple_recovery import apple_checkpoints, apple_stage_fault, retry_apple_stage
+
+    hold_ticks = recorded_hold_ticks + audit_only_ticks
+    table_limit = 1.0 if strict_table else max(1.0, 0.02 + max(row["robot_table_N"] for row in replay[0]))
+    future = controller.future
+    previous = replay[0]
+    prior_task = evaluate(previous, ref.release, terminal=False)
+    checks = prior_task["checks"]
+    fault = failure or apple_stage_fault(
+        previous, grasp, ref.release, side,
+        delivered=checks["apple_in_basket"] and checks.get("l9_hold_10_ticks", True),
+    )
+    order = ("grasp", "carry", "release")
+    budget = {stage: 0 for stage in order}
+    while fault is not None and budget[fault.stage] < 2 and len(attempts) < 4:
+        rows, actions, forces, _ = replay
+        variant = budget[fault.stage]
+        budget[fault.stage] += 1
+        check = {
+            "stage": fault.stage, "failure_frame": fault.frame,
+            "stable_grasp_frame": fault.stable_frame, "variant": variant,
+        }
+        attempts.append(check)
+        available = [frame for frame, state in checkpoints.items() if state is not None]
+        if fault.stage == "grasp":
+            wanted = max(0, max(earliest, grasp - 38) - future)
+            fork = wanted if wanted in available else None
+        elif fault.stage == "carry":
+            fork = min(
+                (f for f in available if fault.stable_frame <= f < fault.frame - future - 4),
+                default=None,
+            )
+        else:
+            usable = [f for f in available if fault.stable_frame <= f <= ref.release - future - 12]
+            wanted = ref.release - 30 - future
+            fork = min(usable, key=lambda f: abs(f - wanted)) if usable else None
+        if fork is None:
+            check["reason"] = "no_compatible_checkpoint"
+            break
+        check["rollback_frame"] = fork
+        trial = retry_apple_stage(
+            scene, ref, rows, fault, checkpoint=fork, grasp=grasp, earliest=earliest,
+            side=side, future=future, variant=variant, ideal=ideal,
+        )
+        if trial is None:
+            check["reason"] = "no_reachable_correction"
+            continue
+        if not (
+            np.array_equal(ref.command[:fork + future], trial.command[:fork + future])
+            and np.array_equal(ref.hand[:fork], trial.hand[:fork])
+        ):
+            check["reason"] = "prefix_changed"
+            continue
+
+        prefix = _ReplayPrefix(*checkpoints[fork], rows[:fork], actions[:fork], forces[:fork])
+        saved = apple_checkpoints(grasp, trial.release, earliest, future)
+        saved.update({f: state for f, state in checkpoints.items() if f < fork})
+        trial_windows = sliding_windows(trial.command, future)
+        run = _replay_packets(
+            scene, controller, initial_state, trial_windows, trial.hand, prefix=prefix,
+            checkpoints=saved,
+        )
+        task = evaluate(run[0], trial.release, terminal=False)
+        clean = task["peak_robot_table_N"] <= table_limit and run[2].max(initial=0.0) <= 1.0
+        check.update(
+            replay_ticks=len(trial.command) - fork, release_frame=trial.release,
+            failed_checks=[key for key, ok in task["checks"].items() if not ok],
+            apple_lift_m=task["apple_lift_m"], peak_robot_table_N=task["peak_robot_table_N"],
+        )
+        if not clean:
+            check["reason"] = "contact"
+            continue
+        next_fault = None
+        if not task["passed"]:
+            next_fault = apple_stage_fault(
+                run[0], grasp, trial.release, side,
+                delivered=task["checks"]["apple_in_basket"] and task["checks"].get("l9_hold_10_ticks", True),
+            )
+        waiting_for_delivery = (
+            settled_delivery and _apple_delivery_only_failed(task)
+            and next_fault is not None and next_fault.stage == "release"
+        )
+        if not task["passed"] and not waiting_for_delivery:
+            if next_fault is not None and order.index(next_fault.stage) > order.index(fault.stage):
+                check["reason"] = "progressed_to_" + next_fault.stage
+                ref, replay, checkpoints, fault = trial, run, saved, next_fault
+                # Wrist-only changes keep the target used to measure tracking error.
+                ideal = ref.target if next_fault.stage == "release" else ideal
+            else:
+                check["reason"] = "task"
+            continue
+        if not _fk_certificate_1d(scene, trial.command, trial.witness)["passed"]:
+            check["reason"] = "fk"
+            continue
+
+        # The nominal replay already reached its endpoint with identical padded packets.
+        # Continue from there for the audit tail, then verify the frozen stream from frame zero.
+        held_cmd = _with_delivery_hold(trial.command, hold_ticks) if hold_ticks else trial.command
+        held_hand = _with_delivery_hold(trial.hand, hold_ticks) if hold_ticks else trial.hand
+        held_windows = sliding_windows(held_cmd, future)
+        audit_run = run
+        if hold_ticks:
+            end = _ReplayPrefix(scene.snapshot(), controller.snapshot(), run[0][:-1], run[1], run[2])
+            audit_run = _replay_packets(
+                scene, controller, initial_state, held_windows, held_hand, prefix=end,
+            )
+        terminal = partial(evaluate, release=trial.release, terminal=settled_delivery)
+        end_task = terminal(audit_run[0])
+        terminal_clean = end_task["peak_robot_table_N"] <= table_limit and audit_run[2].max(initial=0.0) <= 1.0
+        if not end_task["passed"] or not terminal_clean:
+            check["reason"] = "delivery"
+            check["terminal_failed_checks"] = [key for key, ok in end_task["checks"].items() if not ok]
+            if fault.stage != "release" and terminal_clean:
+                next_fault = apple_stage_fault(
+                    run[0], grasp, trial.release, side, delivered=end_task["checks"]["apple_in_basket"],
+                )
+                if next_fault is not None and next_fault.stage == "release":
+                    check["reason"] = "progressed_to_release"
+                    ref, replay, checkpoints, fault = trial, run, saved, next_fault
+            continue
+        recorded = len(trial.command) + recorded_hold_ticks
+        vla = _audit_vla_roundtrip(
+            scene, controller, initial_state, held_cmd[:recorded], held_hand[:recorded],
+            terminal, audit_only_ticks=audit_only_ticks,
+        )
+        if not vla["passed"] or any(v["robot_table_peak_50hz_N"] > table_limit for v in vla["variants"].values()):
+            check["reason"] = "vla_replay"
+            continue
+        certified = None
+        if cpu_controller is not None:
+            certified = _certify_cpu_reference(
+                scene, cpu_controller, initial_state, held_windows, held_hand, terminal,
+                strict_table=strict_table, audit_only_ticks=audit_only_ticks,
+            )
+            if not certified[1]["passed"] or max(
+                [certified[1]["replay"]["peak_robot_table_N"]]
+                + [v["robot_table_peak_50hz_N"] for v in certified[1]["vla_replay"]["variants"].values()]
+            ) > table_limit:
+                check["reason"] = "cpu_certification"
+                continue
+        check["reason"] = "selected"
+        return trial, run, vla, certified
+    return None
+
+
 def _try_centered_apple_grasp(
     scene, controller, cpu_controller, initial_state, command, witness, hand, rows, evaluate,
     *, grasp, release, earliest, side, recorded_hold_ticks, audit_only_ticks, strict_table,
 ):
+    from .apple_approach import (
+        approach_offsets,
+        approach_rank,
+        grasp_quality,
+        improves_approach,
+    )
     from .distill import project_wrist_offsets
     from .placement import (
         APPLE_GRASP_CENTERING_METHOD,
@@ -1273,9 +1443,8 @@ def _try_centered_apple_grasp(
         depth_only, depth_info = apple_centering_depth_offsets(
             command, rows, grasp, release, earliest, side, geometry,
         )
-        if depth_only is None:
-            return None, diagnostics
-        diagnostics["start_frame"] = depth_info["start_frame"]
+        if depth_only is not None:
+            diagnostics["start_frame"] = depth_info["start_frame"]
 
     diagnostics["attempts"] = []
     recorded_ticks = len(hand) + recorded_hold_ticks
@@ -1286,7 +1455,8 @@ def _try_centered_apple_grasp(
     initial_error = abs(diagnostics["initial_lateral_error_m"])
     # Earlier packets can already see the changed approach. Reuse the prefix
     # only through the last packet whose entire lookahead is unchanged.
-    fork = max(0, diagnostics["start_frame"] - controller.future)
+    approach_start = max(earliest, grasp - 44)
+    fork = max(0, approach_start - controller.future)
     visible = fork + controller.future
     prefix = None
     if fork:
@@ -1307,6 +1477,9 @@ def _try_centered_apple_grasp(
 
     def trial_grip(delta, kind, fraction, depth_correction=None):
         cmd, q_trial = project_wrist_offsets(scene, command, witness, delta)
+        return check_grip(cmd, q_trial, kind, fraction, depth_correction)
+
+    def check_grip(cmd, q_trial, kind, fraction, depth_correction=None, *, approach=None):
         held_cmd = _with_delivery_hold(cmd, hold_ticks) if hold_ticks else cmd
         windows = sliding_windows(held_cmd, controller.future)
         replay, grip = replay_grip(held_cmd, windows)
@@ -1330,8 +1503,20 @@ def _try_centered_apple_grasp(
         lateral_limit = initial_error - 0.002
         if kind == "depth_only":
             lateral_limit = min(0.012, initial_error + 0.004)
+        if approach is not None:
+            check["approach"] = approach
+            check["quality"] = grasp_quality(observations, grasp, release, side, geometry, grip)
         if not task["passed"] or task["peak_robot_table_N"] > table_limit or forces.max(initial=0.0) > 1.0:
             check["reason"] = "physical_replay"
+        elif approach is not None:
+            if apple_displacement > 0.008 or max(r["robot_table_N"] for r in observations[approach_start:release]) > 1.0:
+                check["reason"] = "pregrasp_contact"
+            elif not improves_approach(diagnostics["approach_seed"], check["quality"]):
+                check["reason"] = "insufficient_grasp_gain"
+            elif not _fk_certificate_1d(scene, cmd, q_trial)["passed"]:
+                check["reason"] = "fk"
+            else:
+                check["reason"] = "raw_pass"
         elif (
             lateral_error is None
             or abs(lateral_error) > lateral_limit
@@ -1343,7 +1528,7 @@ def _try_centered_apple_grasp(
             check["reason"] = "raw_pass"
         return cmd, q_trial, replay, windows, check
 
-    def certify(trial):
+    def certify_single(trial):
         cmd, q_trial, replay, windows, check = trial
         if check["reason"] != "raw_pass":
             return None
@@ -1357,13 +1542,27 @@ def _try_centered_apple_grasp(
             return None
         certified = None
         if cpu_controller is not None:
+            contacts = AppleFingerContacts(scene, side, grasp) if "approach" in check else None
             certified = _certify_cpu_reference(
                 scene, cpu_controller, initial_state, windows, held_hand, evaluate, strict_table,
-                audit_only_ticks=audit_only_ticks,
+                audit_only_ticks=audit_only_ticks, observe_frame=contacts,
             )
             if not certified[1]["passed"]:
                 check["reason"] = "cpu_certification"
                 return None
+            if contacts is not None:
+                cpu_rows, certificate = certified
+                quality = grasp_quality(cpu_rows, grasp, release, side, geometry, contacts.report())
+                check["cpu_quality"] = quality
+                if (
+                    not improves_approach(diagnostics["approach_seed"], quality)
+                    or max(r["robot_table_N"] for r in cpu_rows[approach_start:release]) > 1.0
+                    or certificate["replay"]["peak_robot_table_N"] > table_limit
+                    or any(v["robot_table_peak_50hz_N"] > table_limit
+                           for v in certificate["vla_replay"]["variants"].values())
+                ):
+                    check["reason"] = "cpu_grasp_quality"
+                    return None
         check["reason"] = "selected"
         diagnostics.pop("reason", None)
         diagnostics.update(
@@ -1371,6 +1570,70 @@ def _try_centered_apple_grasp(
             final_depth_error_m=check["depth_error_m"],
         )
         return cmd, q_trial, replay, vla, certified
+
+    def refine_approach(seed, q_seed, observed, grip, mode):
+        # Spend the extra search budget once, on the first viable 2-D candidate.
+        # Rank before the expensive chunk and CPU certificates. On rejection
+        # continue the original candidate sequence, including the unchanged seed.
+        if "approach_seed" in diagnostics:
+            return None
+        before = grasp_quality(observed, grasp, release, side, geometry, grip)
+        diagnostics.update(approach_seed=before, approach_seed_mode=mode)
+        if before is None or (before["pre_xy_m"] < 0.008 and before["three_finger_ticks"] >= 11):
+            return None
+
+        def propose(kind, *, preview=None, gentle=False):
+            proposal = approach_offsets(
+                seed, observed, grasp, release, approach_start, side, geometry[0],
+                preview=preview, gentle=gentle,
+            )
+            if proposal is None:
+                return None
+            shift, tilt, details = proposal
+            cmd, q_trial = project_wrist_offsets(scene, seed, q_seed, shift, rotvec_offsets=tilt)
+            return check_grip(cmd, q_trial, kind, 1.0, approach=details)
+
+        first = propose("oblique")
+        if first is None:
+            return None
+        candidates = [first]
+        quality = first[-1]["quality"]
+        if quality is not None and quality["pre_xy_m"] >= 0.002:
+            candidates.append(propose("oblique_refined", preview=first[2][0]))
+        if not any(c[-1]["reason"] == "raw_pass" for c in candidates):
+            candidates.append(propose("gentle", gentle=True))
+        eligible = [c for c in candidates if c[-1]["reason"] == "raw_pass"]
+        for candidate in sorted(eligible, key=lambda c: approach_rank(c[-1]["quality"])):
+            result = certify_single(candidate)
+            if result is not None:
+                for other in eligible:
+                    if other[-1]["reason"] == "raw_pass":
+                        other[-1]["reason"] = "lower_rank"
+                return result
+        return None
+
+    def certify(trial):
+        cmd, q_trial, replay, _, check = trial
+        if check["reason"] != "raw_pass":
+            return None
+        improved = refine_approach(cmd, q_trial, replay[0], check["grip"], check["mode"])
+        if improved is not None:
+            check["reason"] = "preferred_approach"
+            return improved
+        return certify_single(trial)
+
+    def try_original(grip=None):
+        if "approach_seed" not in diagnostics:
+            if grip is None:
+                _, grip = replay_grip(
+                    base, sliding_windows(base, controller.future),
+                    stop_frame=min(grasp + APPLE_GRASP_CONTACT_WINDOW[1], len(base)),
+                )
+            result = refine_approach(command, witness, rows, grip, "original")
+            if result is not None:
+                return result, diagnostics
+        diagnostics["reason"] = "kept_original_grasp"
+        return None, diagnostics
 
     def combine_with_depth(full_trial):
         _, _, replay, _, _ = full_trial
@@ -1393,7 +1656,7 @@ def _try_centered_apple_grasp(
             base, sliding_windows(base, controller.future),
             stop_frame=min(grasp + APPLE_GRASP_CONTACT_WINDOW[1], len(base)),
         )
-        if grip["three_finger_ticks"] < 0.4 * grip["window_ticks"]:
+        if depth_only is not None and grip["three_finger_ticks"] < 0.4 * grip["window_ticks"]:
             depth = trial_grip(depth_only, "depth_only", 1.0, depth_info)
             if improves_grip(depth, grip):
                 result = certify(depth)
@@ -1401,8 +1664,7 @@ def _try_centered_apple_grasp(
                     return result, diagnostics
             elif depth[-1]["reason"] == "raw_pass":
                 depth[-1]["reason"] = "insufficient_contact_gain"
-        diagnostics["reason"] = "kept_original_grasp"
-        return None, diagnostics
+        return try_original(grip)
 
     full = trial_grip(offsets, "lateral", 1.0)
     grip = full[-1]["grip"]
@@ -1431,8 +1693,7 @@ def _try_centered_apple_grasp(
     result = certify(trial_grip(0.5 * offsets, "lateral", 0.5))
     if result is not None:
         return result, diagnostics
-    diagnostics["reason"] = "kept_original_grasp"
-    return None, diagnostics
+    return try_original()
 
 
 def collect_l9(
@@ -1471,6 +1732,7 @@ def collect_l9(
     use_cpu: bool = False,
     settled_delivery: bool = False,
     center_apple_grasp: bool = False,
+    apple_stage_rollback: bool = False,
 ):
     """Generate L-9 feedback packets or select a certified open-loop sequence."""
     if mode not in ("online", "plan_a", "plan_a_rigid"):
@@ -1494,6 +1756,8 @@ def collect_l9(
         raise ValueError("Settled delivery requires a frozen Plan A reference")
     if center_apple_grasp and (mode != "plan_a" or not vla_check):
         raise ValueError("Apple centering requires Plan A and both VLA replay horizons")
+    if apple_stage_rollback and (mode != "plan_a" or not vla_check):
+        raise ValueError("Apple stage rollback requires Plan A and both VLA replay horizons")
     if (save_reference or save_rejected_reference) and not open_loop:
         raise ValueError("Training commands require a sliding-window acceptance gate")
     if rounds is None:
@@ -1922,6 +2186,8 @@ def collect_l9(
     docking_vla = None
     legacy_raw_fallback = None
     docking_prefixes = {}
+    rollback_attempts = []
+    rollback_vla = rollback_cpu = rollback_baseline = None
 
     def run_measured_docking(
         seed, *, run_vla=False, source_attempt=None,
@@ -2078,6 +2344,7 @@ def collect_l9(
             gain=gain,
             max_shift=max_shift,
             clearance=clearance,
+            apple_stage_rollback=apple_stage_rollback,
             **operation_args,
         )
         if adjusted is not None:
@@ -2155,6 +2422,14 @@ def collect_l9(
         # Just before the next replan the controller still sees FUTURE old poses.
         # Keep the original seam duration even when those phases overlap.
         return min(n_frames, max(following + FUTURE, start + blend)) - start
+
+    def evaluate_apple_trial(observations, release, *, terminal):
+        return evaluate_task(
+            observations,
+            arrival(observations[arrival_frame]["actual"][0], goal0, stand),
+            arrival(observations[carry_arr]["actual"][0], carry_goal, dock_stand),
+            manip_start, carry_start, carry_arr, apple_release=release if terminal else None,
+        )
 
     for attempt in range(rounds + 1 + int(local_recovery)):
         recover_basket = attempt > rounds
@@ -2682,6 +2957,7 @@ def collect_l9(
             scene.step(action, hand[f])
             f += 1
 
+        checkpoints = None
         if open_loop:
             # Acceptance rows come from the pure 1D sliding-window replay (VLA deployment path).
             if f:
@@ -2690,6 +2966,10 @@ def collect_l9(
             cmd_seq, q_seq = feasible, ik_state
             windows = sliding_windows(cmd_seq, FUTURE)
             witnesses = q_seq
+            if apple_stage_rollback and not rollback_attempts and not recover_basket:
+                from .apple_recovery import apple_checkpoints
+
+                checkpoints = apple_checkpoints(a_grasp, a_rel, basket_settle_frame, FUTURE)
             rows, actions, candidate_forces, _ = _replay_packets(
                 scene,
                 controller,
@@ -2697,6 +2977,7 @@ def collect_l9(
                 windows,
                 hand,
                 snapshot_frame=carry_arr if corrective_dock else None,
+                checkpoints=checkpoints,
             )
             candidate_peak = float(candidate_forces.max(initial=0.0))
             candidate_fk = _fk_certificate_1d(scene, cmd_seq, q_seq)
@@ -2774,6 +3055,38 @@ def collect_l9(
                 approach_xy_error_m=arr_info["xy_error_m"],
                 carry_xy_error_m=carry_arr_info["xy_error_m"],
             )
+        if checkpoints is not None and not candidate_passed and candidate_fk["passed"]:
+            from .apple_recovery import AppleReference
+
+            checks = audit["checks"]
+            prefix_ok = all(checks[name] for name in (
+                "arrived_at_stance", "arrived_at_table", "basket_lifted", "basket_on_table",
+                "pregrasp_undisturbed", "standing", "finite",
+            )) and checks.get("basket_apple_clearance", True)
+            if prefix_ok and candidate_peak <= 1.0 and not (
+                checks["apple_lifted"] and checks["apple_in_basket"] and checks["l9_hold_10_ticks"]
+            ):
+                ref = AppleReference(cmd_seq, q_seq, iter_target, stance, hand, a_rel)
+                result = _try_apple_stage_rollback(
+                    scene, controller, runtime.cpu_controller(onnx, scene) if use_cuda else None,
+                    initial_state, ref, (rows, actions, candidate_forces, []), checkpoints,
+                    evaluate_apple_trial, grasp=a_grasp, earliest=basket_settle_frame, side=a_hand,
+                    ideal=iter_target - (working_target - target),
+                    recorded_hold_ticks=SETTLED_DELIVERY_EXTRA_TICKS if settled_delivery else 0,
+                    audit_only_ticks=SETTLED_DELIVERY_AUDIT_ONLY_TICKS if settled_delivery else 0,
+                    settled_delivery=settled_delivery, attempts=rollback_attempts,
+                    strict_table=basket_arrival_tol_m == 0.10,
+                )
+                if result is not None:
+                    rollback_baseline = ref, rows, a_grasp
+                    patched, replay, rollback_vla, rollback_cpu = result
+                    rows, actions, candidate_forces, _ = replay
+                    windows = sliding_windows(patched.command, FUTURE)
+                    witnesses = patched.witness
+                    iter_target, stance, hand, a_rel = patched.target, patched.stance, patched.hand, patched.release
+                    audit = evaluate_apple_trial(rows, a_rel, terminal=False)
+                    candidate_passed = True
+                    attempt_logs[-1]["apple_stage_rollback_selected"] = True
         timing = (
             target,
             stance,
@@ -2949,6 +3262,14 @@ def collect_l9(
                 (a_body, a_rel),
             )
             ready_for_apple = carry_arr_info["passed"] and checks["basket_on_table"]
+            needs_grasp = not checks["apple_lifted"]
+            needs_release = checks["apple_lifted"] and not checks["apple_in_basket"]
+            if apple_stage_rollback and ready_for_apple and (needs_grasp or needs_release):
+                from .apple_recovery import apple_stage_fault
+
+                fault = apple_stage_fault(rows, a_grasp, a_rel, a_hand)
+                needs_grasp = fault is not None and fault.stage in ("grasp", "carry")
+                needs_release = fault is not None and fault.stage == "release"
             clearance_failed = (
                 carry_arr_info["passed"]
                 and checks["basket_on_table"]
@@ -2961,10 +3282,8 @@ def collect_l9(
                 carry_arr_info["passed"]
                 and checks["basket_lifted"]
                 and not checks["basket_on_table"],
-                ready_for_apple and not checks["apple_lifted"],
-                ready_for_apple
-                and checks["apple_lifted"]
-                and not checks["apple_in_basket"],
+                ready_for_apple and needs_grasp,
+                ready_for_apple and needs_release,
             )
             for idx, (body, event) in enumerate(events):
                 if refine[idx]:
@@ -3157,6 +3476,7 @@ def collect_l9(
                 windows, witnesses = lift_windows, witness_lift
                 rows, actions = lift_rows, lift_actions
                 docking_vla = lift_vla
+                rollback_vla = rollback_cpu = None
                 lift_clearance_selected = True
 
     # Final independent replay from the initial snapshot.
@@ -3172,6 +3492,7 @@ def collect_l9(
     )
     centering = None
     centered_replay = centered_vla = centered_cpu = None
+    terminal_checkpoints = None
     if open_loop:
         # Rebuild windows from the selected static sequence, including the endpoint padding.
         command = np.asarray(windows)[:, 0]
@@ -3197,10 +3518,55 @@ def collect_l9(
                 final_target = _with_delivery_hold(final_target)
                 stance = _with_delivery_hold(stance)
             docking_vla = None
+            if apple_stage_rollback and rollback_baseline is None and len(rollback_attempts) < 4:
+                from .apple_recovery import apple_checkpoints
+
+                terminal_checkpoints = apple_checkpoints(a_grasp, a_rel, basket_settle_frame, FUTURE)
         windows = sliding_windows(command, FUTURE)
     replay_rows, replay_actions, foot_forces, sole_measurements = _replay_packets(
-        scene, controller, initial_state, windows, hand, foot_audit=foot_audit
+        scene, controller, initial_state, windows, hand, foot_audit=foot_audit,
+        checkpoints=terminal_checkpoints,
     )
+    if terminal_checkpoints is not None:
+        from .apple_recovery import AppleReference, apple_stage_fault
+
+        terminal_audit = evaluate_admission(replay_rows)
+        baseline_rows = replay_rows[:selected_ticks + 1]
+        fault = None
+        if _apple_delivery_only_failed(terminal_audit) and foot_forces.max(initial=0.0) <= 1.0:
+            fault = apple_stage_fault(baseline_rows, a_grasp, a_rel, a_hand)
+        if fault is not None and fault.stage == "release":
+            ref = AppleReference(
+                command[:selected_ticks], witnesses[:selected_ticks], final_target[:selected_ticks],
+                stance[:selected_ticks], hand[:selected_ticks], a_rel,
+            )
+            result = _try_apple_stage_rollback(
+                scene, controller, runtime.cpu_controller(onnx, scene) if use_cuda else None,
+                initial_state, ref, (baseline_rows, replay_actions[:selected_ticks], foot_forces[:selected_ticks], []),
+                terminal_checkpoints, evaluate_apple_trial, grasp=a_grasp, earliest=basket_settle_frame,
+                side=a_hand, ideal=ref.target, recorded_hold_ticks=recorded_hold_ticks,
+                audit_only_ticks=audit_only_ticks, settled_delivery=True, attempts=rollback_attempts,
+                failure=fault, strict_table=strict_table,
+            )
+            if result is not None:
+                rollback_baseline = ref, baseline_rows, a_grasp
+                patched, (rows, actions, _, _), rollback_vla, rollback_cpu = result
+                a_rel = patched.release
+                release_for_admission = a_rel
+                evaluate_admission = partial(evaluate_roundtrip, apple_release=a_rel)
+                selected_ticks = len(patched.command)
+                recorded_ticks = selected_ticks + recorded_hold_ticks
+                command = _with_delivery_hold(patched.command, hold_ticks)
+                witnesses = _with_delivery_hold(patched.witness, hold_ticks)
+                hand = _with_delivery_hold(patched.hand, hold_ticks)
+                if foot_audit:
+                    final_target = _with_delivery_hold(patched.target)
+                    stance = _with_delivery_hold(patched.stance)
+                windows = sliding_windows(command, FUTURE)
+                centered_replay = centered_vla = centered_cpu = None
+                replay_rows, replay_actions, foot_forces, sole_measurements = _replay_packets(
+                    scene, controller, initial_state, windows, hand, foot_audit=foot_audit,
+                )
     compared_rows = replay_rows[:selected_ticks + 1] if settled_delivery else replay_rows
     compared_actions = replay_actions[:selected_ticks] if settled_delivery else replay_actions
     max_action_err = float(np.max(abs(np.asarray(compared_actions) - actions)))
@@ -3339,6 +3705,10 @@ def collect_l9(
         "delivery_audit_only_ticks": audit_only_ticks,
         "center_apple_grasp": center_apple_grasp,
         "apple_grasp_centering": centering,
+        "apple_stage_rollback": {
+            "enabled": apple_stage_rollback,
+            "attempts": rollback_attempts,
+        },
         "sliding_window": sliding,
         "episode_index": skill["provenance"]["episode_index"],
         "instruction": skill["provenance"]["instruction"],
@@ -3435,6 +3805,8 @@ def collect_l9(
         vla_summary = {"evaluated": False, "passed": False, "variants": {}}
         if accepted and centered_vla is not None:
             vla_summary = centered_vla
+        elif accepted and rollback_vla is not None:
+            vla_summary = rollback_vla
         elif accepted and docking_vla is not None:
             vla_summary = docking_vla
         elif accepted:
@@ -3451,6 +3823,8 @@ def collect_l9(
         if accepted:
             if centered_cpu is not None:
                 archive_rows, certification = centered_cpu
+            elif rollback_cpu is not None:
+                archive_rows, certification = rollback_cpu
             else:
                 archive_rows, certification = _certify_cpu_reference(
                     scene, runtime.cpu_controller(onnx, scene), initial_state,
@@ -3478,6 +3852,13 @@ def collect_l9(
         })
         report["rejected_reference_1d"] = path.name
         report["rejected_reference_includes_audit_only_ticks"] = bool(audit_only_ticks)
+    if save_rejected_reference and rollback_baseline is not None:
+        baseline, baseline_rows, baseline_grasp = rollback_baseline
+        name = "apple_stage_baseline_1d.npz"
+        _write_reference(out / name, baseline.command, baseline.witness, baseline.hand, baseline_rows, {})
+        report["apple_stage_rollback"]["baseline"] = {
+            "reference": name, "grasp_frame": baseline_grasp, "release_frame": baseline.release,
+        }
     (out / "report.json").write_text(json.dumps(report, indent=2))
     return report
 
@@ -4007,7 +4388,11 @@ def main():
     )
     parser.add_argument(
         "--center-apple-grasp", action="store_true",
-        help="Test bounded Dex3 lateral and depth corrections from the measured pregrasp.",
+        help="Test Dex3 planar centering and apple-relative approach candidates before closure.",
+    )
+    parser.add_argument(
+        "--apple-stage-rollback", action="store_true",
+        help="Retry a failed apple stage from a saved simulation and tracker state.",
     )
     parser.add_argument("--rounds", type=int)
     parser.add_argument(
@@ -4110,6 +4495,8 @@ def main():
         parser.error("--settled-delivery requires a Plan A mode")
     if args.center_apple_grasp and (args.mode != "plan_a" or not args.vla_check):
         parser.error("--center-apple-grasp requires --mode plan_a --vla-check")
+    if args.apple_stage_rollback and (args.mode != "plan_a" or not args.vla_check):
+        parser.error("--apple-stage-rollback requires --mode plan_a --vla-check")
     if args.mode == "plan_b":
         if args.basket_arrival_tol_m is not None:
             parser.error("--basket-arrival-tol-m requires a newly generated rollout")
@@ -4160,6 +4547,7 @@ def main():
         vla_check=args.vla_check,
         settled_delivery=args.settled_delivery,
         center_apple_grasp=args.center_apple_grasp,
+        apple_stage_rollback=args.apple_stage_rollback,
         corrective_dock=args.corrective_dock,
         dock_first=args.dock_first,
         local_recovery=args.local_recovery,

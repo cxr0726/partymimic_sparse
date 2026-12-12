@@ -10,7 +10,7 @@ from ..skill import _quintic
 from ..walking import _angle_difference, _yaw
 
 
-APPLE_GRASP_CENTERING_METHOD = "adaptive_2d_contact"
+APPLE_GRASP_CENTERING_METHOD = "apple_relative_approach_v1"
 APPLE_GRASP_CONTACT_WINDOW = (5, 31)
 APPLE_GRASP_MIN_DEPTH_ERROR_M = 0.008
 

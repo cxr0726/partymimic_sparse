@@ -94,11 +94,12 @@ def _arm_dofs(scene, side):
     )
 
 
-def project_wrist_offsets(scene, cmd, witness, offsets):
-    """Apply wrist translations through arm-only FK with bounded joint updates.
+def project_wrist_offsets(scene, cmd, witness, offsets, *, rotvec_offsets=None):
+    """Apply wrist offsets through arm-only FK with bounded joint updates.
 
-    The input wrist attitude is retained as an IK objective. Root, waist and
-    legs remain at the input witness, and inactive frames are preserved exactly.
+    Optional rotation vectors are in the reference world frame. Without them
+    the original translation-only solver retains the input attitude. Root,
+    waist, legs and inactive frames stay at the input witness.
     """
     result = np.asarray(cmd, dtype=float).copy()
     q = np.asarray(witness, dtype=float).copy()
@@ -113,6 +114,15 @@ def project_wrist_offsets(scene, cmd, witness, offsets):
     ):
         raise ValueError("Invalid pose, FK witness or wrist correction arrays")
     active = np.linalg.norm(offsets, axis=-1) > 1e-9
+    pose_ik = rotvec_offsets is not None
+    if pose_ik:
+        rotvec_offsets = np.asarray(rotvec_offsets, dtype=float)
+        if rotvec_offsets.shape != offsets.shape or not np.isfinite(rotvec_offsets).all():
+            raise ValueError("Invalid wrist rotation vectors")
+        active |= np.linalg.norm(rotvec_offsets, axis=-1) > 1e-9
+    trust = 0.58 if pose_ik else 0.18
+    rot_weight = 0.22 if pose_ik else 0.24
+    damping_weight = 0.003 if pose_ik else 0.0025
     model = scene.model
     data = mj.MjData(model)
     qroot = slice(scene.root_qadr, scene.root_qadr + 7)
@@ -128,23 +138,34 @@ def project_wrist_offsets(scene, cmd, witness, offsets):
             body_id = scene.body_ids[body]
             goal_p = result[f, body, :3] + offsets[f, side]
             goal_r = Rotation.from_quat(result[f, body, 3:], scalar_first=True)
+            if pose_ik:
+                goal_r = Rotation.from_rotvec(rotvec_offsets[f, side]) * goal_r
             center = q[f, 7 + idx]
-            lower = np.maximum(limits[:, 0], center - 0.18)
-            upper = np.minimum(limits[:, 1], center + 0.18)
-            damping = 0.0025 * np.eye(len(idx))
-            for _ in range(6):
+            lower = np.maximum(limits[:, 0], center - trust)
+            upper = np.minimum(limits[:, 1], center + trust)
+            damping = damping_weight * np.eye(len(idx))
+            for _ in range(14 if pose_ik else 6):
                 mj.mj_kinematics(model, data)
                 mj.mj_comPos(model, data)
                 error_p = goal_p - data.xpos[body_id]
                 current_r = Rotation.from_quat(data.xquat[body_id], scalar_first=True)
                 error_r = (goal_r * current_r.inv()).as_rotvec()
-                if np.linalg.norm(error_p) < 0.0003 and np.linalg.norm(error_r) < 0.001:
+                if not pose_ik and np.linalg.norm(error_p) < 0.0003 and np.linalg.norm(error_r) < 0.001:
                     break
                 mj.mj_jacBody(model, data, jac_pos, jac_rot, body_id)
-                jac = np.r_[jac_pos[:, dofs], 0.24 * jac_rot[:, dofs]]
-                error = np.r_[error_p, 0.24 * error_r]
-                delta = np.linalg.solve(jac.T @ jac + damping, jac.T @ error)
-                data.qpos[qidx] = np.clip(data.qpos[qidx] + delta, lower, upper)
+                jac = np.r_[jac_pos[:, dofs], rot_weight * jac_rot[:, dofs]]
+                error = np.r_[error_p, rot_weight * error_r]
+                rhs = jac.T @ error
+                if pose_ik:
+                    # Keep the elbow on the demonstrated branch during the wrist tilt.
+                    rhs += (0.2 * damping_weight) * (center - data.qpos[qidx])
+                delta = np.linalg.solve(jac.T @ jac + damping, rhs)
+                if pose_ik:
+                    delta = np.clip(delta, -0.16, 0.16)
+                update = np.clip(data.qpos[qidx] + delta, lower, upper)
+                if pose_ik and np.linalg.norm(update - data.qpos[qidx]) < 1e-5:
+                    break
+                data.qpos[qidx] = update
             q[f, 7 + idx] = data.qpos[qidx]
         mj.mj_kinematics(model, data)
         result[f] = np.c_[data.xpos[scene.body_ids], data.xquat[scene.body_ids]]

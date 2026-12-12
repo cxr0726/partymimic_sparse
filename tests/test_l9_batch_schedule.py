@@ -42,6 +42,7 @@ class BatchScheduleTest(unittest.TestCase):
             target=3, workers=2, sparse5_pt=None, gpu_cpu_fallback=True,
             timeout=60, foot_audit=False, save_rejected_reference=False,
             basket_arrival_tol_m=0.08, settled_delivery=True, center_apple_grasp=False,
+            apple_stage_rollback=False,
             manifest=Path("panel.json"),
         )
         retry_started = threading.Event()

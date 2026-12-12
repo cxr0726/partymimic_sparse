@@ -12,6 +12,38 @@ from partymimic.evokeypoint.l9.replay import sliding_indices
 
 
 class WristProjectionTest(unittest.TestCase):
+    def test_pure_rotation_is_bounded_and_does_not_change_the_other_arm(self):
+        model = mj.MjModel.from_xml_string("""
+<mujoco><compiler angle="radian"/><worldbody>
+<body name="root"><freejoint/><geom size=".1"/>
+  <body name="head"/><body name="l_ankle"/><body name="r_ankle"/>
+  <body name="l_hand"><joint name="left_wrist_pitch" range="-.8 .8"/><geom size=".02"/></body>
+  <body name="r_hand"><joint name="right_wrist_pitch" range="-.8 .8"/><geom size=".02"/></body>
+</body></worldbody></mujoco>""")
+        scene = SimpleNamespace(
+            model=model, root_qadr=0, q_indices=np.array([7, 8]),
+            body_ids=np.array([model.body(k).id for k in ("root", "head", "l_hand", "r_hand", "l_ankle", "r_ankle")]),
+            robot=SimpleNamespace(joint_names=("left_wrist_pitch", "right_wrist_pitch")),
+        )
+        witness = np.tile(model.qpos0, (4, 1))
+        poses = np.zeros((4, 6, 7))
+        poses[..., 3] = 1.0
+        offsets = np.zeros((4, 2, 3))
+        rotvec = np.zeros_like(offsets)
+        rotvec[1:3, 1, 2] = [0.2, -1.2]
+        projected, q = project_wrist_offsets(scene, poses, witness, offsets, rotvec_offsets=rotvec)
+        np.testing.assert_array_equal(q[:, :-1], witness[:, :-1])
+        np.testing.assert_array_equal(projected[:, [0, 1, 2, 4, 5]], poses[:, [0, 1, 2, 4, 5]])
+        np.testing.assert_array_equal(projected[[0, 3]], poses[[0, 3]])
+        self.assertAlmostEqual(q[1, -1], 0.2, delta=0.005)
+        self.assertAlmostEqual(q[2, -1], -0.58)
+        np.testing.assert_allclose(projected[:, 3, -1], np.sin(q[:, -1] / 2))
+        with self.assertRaises(ValueError):
+            project_wrist_offsets(scene, poses, witness, offsets, rotvec_offsets=rotvec[:-1])
+        rotvec[2, 1, 1] = np.nan
+        with self.assertRaises(ValueError):
+            project_wrist_offsets(scene, poses, witness, offsets, rotvec_offsets=rotvec)
+
     def test_fit_removes_navigation_and_excludes_duplicate_previews(self):
         length = 42
         cmd = np.zeros((length, 6, 7))

@@ -67,7 +67,8 @@ def _bake(target, body, first, event, last, delta):
 
 
 def _wrist_refinement(
-    rows, checks, ideal, start, frames, basket_body, apple_body, table=None
+    rows, checks, ideal, start, frames, basket_body, apple_body, table=None,
+    *, apple_stage_rollback=False,
 ):
     basket_release = frames["basket_release_frame"]
     apple_grasp = frames["apple_grasp_frame"]
@@ -81,7 +82,15 @@ def _wrist_refinement(
     if not checks.get("basket_apple_clearance", True) and table is not None:
         y_axis = rotation(table[3:]).as_matrix()[:, 1]
         return 0, np.array([y_axis[0], y_axis[1], 0.0]) * 0.035
-    if not checks["apple_lifted"]:
+    needs_grasp = not checks["apple_lifted"]
+    needs_release = not checks["apple_in_basket"]
+    if apple_stage_rollback and (needs_grasp or needs_release):
+        from .apple_recovery import apple_stage_fault
+
+        fault = apple_stage_fault(rows, apple_grasp, apple_release, apple_body - 2)
+        needs_grasp = fault is not None and fault.stage in ("grasp", "carry")
+        needs_release = fault is not None and fault.stage == "release"
+    if needs_grasp:
         pre_contact = slice(apple_grasp - 5, apple_grasp + 1)
         commanded = ideal[
             apple_grasp - 5 - start : apple_grasp + 1 - start, apple_body, :3
@@ -91,7 +100,7 @@ def _wrist_refinement(
         )
         error = np.median(commanded - measured, axis=0)
         return 1, _bounded(0.64 * error, 0.05)
-    if not checks["apple_in_basket"]:
+    if needs_release:
         row = rows[apple_release - 4]
         basket = row["basket"]
         orientation = rotation(basket[3:]).as_matrix()
@@ -126,6 +135,7 @@ def try_measured_docking(
     gain=1.0,
     max_shift=0.16,
     clearance=0.095,
+    apple_stage_rollback=False,
 ):
     """Insert a short loaded re-approach, solve the tail, and audit from reset.
 
@@ -222,6 +232,7 @@ def try_measured_docking(
             basket_body,
             apple_body,
             table=table,
+            apple_stage_rollback=apple_stage_rollback,
         )
         if refinement is None:
             break
@@ -264,6 +275,7 @@ def try_fresh_measured_docking(
     dock_goal, dock_stand, table, table_size, basket_body, apple_body, operation,
     operation_stance, operation_hand, operation_start, future, measure, blend_seam,
     audit_candidate, apple_world, apple_drop_world, gain, max_shift, clearance,
+    apple_stage_rollback=False,
 ):
     """Preview up to two corrections, then solve a new operation from the replayed stance."""
     start = frames["carry_arrival_frame"]
@@ -450,7 +462,7 @@ def try_fresh_measured_docking(
             return None
         refinement = _wrist_refinement(
             audit["rows"], task["checks"], physical, cut, new_frames, basket_body, apple_body,
-            table=table,
+            table=table, apple_stage_rollback=apple_stage_rollback,
         )
         if refinement is None:
             return None
