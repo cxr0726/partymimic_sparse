@@ -9,6 +9,59 @@ from scipy.spatial.transform import Rotation
 
 @unittest.skipUnless(find_spec("osqp"), "requires the humano-a3 extra")
 class OfflineReplanTest(unittest.TestCase):
+    def test_station_replan_does_not_pull_the_body_back_over_planted_feet(self):
+        from partymimic.evokeypoint.l9.collector import (
+            _align_pickup_station, _join_approach_to_manip,
+        )
+
+        walk = np.zeros((6, 6, 7))
+        walk[..., 3] = 1
+        walk[:, 4:6, 1] = [0.12, -0.12]
+        walk[:, :2, 0] = 0.035
+        operation = np.repeat(walk[-1:], 90, axis=0)
+        operation[:, 3, 0] = 0.36
+        for delta in ([0., 0.], [0.15, -0.09], [-0.06, 0.1]):
+            shifted = walk.copy()
+            shifted[-1, :, :2] += delta
+            poses, _, start = _join_approach_to_manip(
+                shifted, np.ones((6, 2)), operation, np.ones((90, 2)), bridge_ticks=12,
+            )
+            baseline = poses.copy()
+            carry = start + 21
+            _align_pickup_station(poses, 5, start, carry, np.array(delta), True)
+            # A planted IK replaces both feet by the same measured pose.
+            np.testing.assert_allclose(poses[5:carry+1, :2, :2], baseline[5:6, :2, :2].repeat(carry-4, 0))
+            np.testing.assert_array_equal(poses[:6], baseline[:6])
+            np.testing.assert_array_equal(poses[:, 2:], baseline[:, 2:])
+            np.testing.assert_array_equal(poses[carry+50:], baseline[carry+50:])
+
+    def test_table_guard_allows_fixable_docking_and_momentary_loss_of_contact(self):
+        from partymimic.evokeypoint.l9.collector import _table_handoff_fault
+
+        row = dict(actual=np.zeros((6, 7)), basket=[0., 0., 0.1], basket_left_N=0.)
+        rows = [dict(row, basket_left_N=3.), row]
+        distant = np.array([[1.2, 0., 0.], [0.5, 0., 0.]])
+        self.assertIsNone(_table_handoff_fault(rows, 0.1, 0, [0.21, 0.0], distant))
+        self.assertEqual(_table_handoff_fault([row]*12, 0.1, 0, [0.21, 0.0], distant),
+                         "basket_not_carried")
+        row["basket"][2] = 0.75
+        self.assertEqual(_table_handoff_fault(rows, 0.1, 0, [0.8, 0.], distant),
+                         "unreachable_table")
+        self.assertIsNone(_table_handoff_fault(rows, 0.1, 0, [0.8, 0.], distant / 2))
+
+    def test_touch_repair_never_excuses_contacts_outside_the_apple_grasp(self):
+        from partymimic.evokeypoint.l9.collector import _local_grasp_touch
+
+        rows = [dict(robot_table_N=0.) for _ in range(160)]
+        rows[108]["robot_table_N"] = 1.
+        self.assertFalse(_local_grasp_touch(rows, 74, 100))
+        rows[108]["robot_table_N"] = 3.
+        self.assertTrue(_local_grasp_touch(rows, 74, 100))
+        for i in (73, 132):
+            rows[i]["robot_table_N"] = 2.
+            self.assertFalse(_local_grasp_touch(rows, 74, 100))
+            rows[i]["robot_table_N"] = 0.
+
     def test_swing_starts_from_held_pose_and_keeps_planned_landing(self):
         from partymimic.evokeypoint.ik import _anchor_swing, rotation
         from partymimic.evokeypoint.skill import _quintic

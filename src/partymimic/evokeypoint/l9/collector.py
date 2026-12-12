@@ -512,6 +512,45 @@ def _trim_stage1a_leading_idle(
     return poses[trim:].copy(), hand[trim:].copy(), int(trim)
 
 
+def _align_pickup_station(target, arrival, pickup, carry, walk_shift, has_carry):
+    """Keep the pickup body in the same station frame as the incoming walk.
+
+    Only the walk was replanned. Its terminal feet stay planted during the
+    bridge, so the nominal pickup must not undo that shift relative to them.
+    Later, measured landing registration applies to both in the same frame.
+    Never translate the incoming command or the object-relative wrists.
+    """
+    if not np.any(walk_shift):
+        return
+    t = np.arange(arrival, len(target))
+    ramp = _quintic(np.clip((t - arrival) / max(1, pickup - arrival), 0, 1))
+    start, duration = (carry, 50) if has_carry else (arrival, 60)
+    fade = 1 - _quintic(np.clip((t - start) / duration, 0, 1))
+    target[arrival:, :2, :2] += (ramp * fade)[:, None, None] * walk_shift
+
+
+def _table_handoff_fault(rows, basket_z, side, goal_xy, wrist_targets):
+    """Reject an implausible place solve, not an ordinary correctable missed dock."""
+    last = rows[-1]
+    key = ("basket_left_N", "basket_right_N")[side]
+    if last["basket"][2] - basket_z < 0.15 and max(r[key] for r in rows[-10:]) <= 0.5:
+        return "basket_not_carried"
+    pelvis = last["actual"][0, :3]
+    # A generous envelope beyond the ordinary correction steps. Require both
+    # gross station error and a distant wrist, so leaning alone does not veto IK.
+    if (np.linalg.norm(pelvis[:2] - goal_xy) > 0.45
+            and np.linalg.norm(wrist_targets - pelvis, axis=1).max() > 1.0):
+        return "unreachable_table"
+    return None
+
+
+def _local_grasp_touch(rows, earliest, grasp):
+    """Only a strike inside the editable apple approach/lift may be repaired."""
+    hits = [i for i, row in enumerate(rows) if row["robot_table_N"] > 1.0]
+    return bool(hits and hits[0] >= _apple_approach_start(earliest, grasp)
+                and hits[-1] < grasp + 32)
+
+
 def _join_approach_to_manip(
     walk_poses,
     walk_stance,
@@ -1611,7 +1650,7 @@ def _try_centered_apple_grasp(
     hold_ticks = recorded_hold_ticks + audit_only_ticks
     held_hand = _with_delivery_hold(hand, hold_ticks) if hold_ticks else hand
     base = _with_delivery_hold(command, hold_ticks) if hold_ticks else command
-    table_limit = max(1.0, 0.02 + max(row["robot_table_N"] for row in rows))
+    table_limit = 1.0 if strict_table else max(1.0, 0.02 + max(row["robot_table_N"] for row in rows))
     initial_error = abs(diagnostics["initial_lateral_error_m"])
     # Earlier packets can already see the changed approach. Reuse the prefix
     # only through the last packet whose entire lookahead is unchanged.
@@ -2313,6 +2352,10 @@ def collect_l9(
             arrival_frame = 0
 
         carry_start = manip_start + carry_start_rel
+        if mode == "plan_a" and has_approach:
+            _align_pickup_station(
+                target, arrival_frame, manip_start, carry_start, approach_shift, has_carry_walk,
+            )
         carry_arr = manip_start + carry_arr_rel
         table_start = manip_start + table_start_rel
         b_grasp = manip_start + b_grasp_in_lift
@@ -2414,13 +2457,30 @@ def collect_l9(
     legacy_raw_fallback = None
     docking_prefixes = {}
     search_cache = FrozenPrefixes(scene, controller, initial_state) if local_recovery else None
+    repaired_grasp = None
+    placement_retry = False
     rollback_attempts = []
     rollback_vla = rollback_cpu = rollback_baseline = None
+
+    def repair_touch(cmd, witness, hands, observed, evaluate, grasp, release, earliest):
+        """Try the existing optimizer before discarding a locally repairable contact."""
+        if not center_apple_grasp or not _local_grasp_touch(observed, earliest, grasp):
+            return None, None
+        repaired, info = _try_centered_apple_grasp(
+            scene, controller, runtime.cpu_controller(onnx, scene) if use_cuda else None,
+            initial_state, cmd, witness, hands, observed, evaluate,
+            grasp=grasp, release=release, earliest=earliest, side=a_hand,
+            recorded_hold_ticks=recorded_hold_ticks, audit_only_ticks=audit_only_ticks,
+            strict_table=True, robust_apple_grasp=robust_apple_grasp, search_cache=search_cache,
+        )
+        info["before_table_peak_N"] = max(r["robot_table_N"] for r in observed)
+        return repaired, info
 
     def run_measured_docking(
         seed, *, run_vla=False, source_attempt=None,
         gain=1.0, max_shift=0.16, clearance=0.095, fresh_operation=False,
     ):
+        nonlocal repaired_grasp
         from .docking import try_fresh_measured_docking, try_measured_docking
 
         (
@@ -2454,11 +2514,11 @@ def collect_l9(
             "basket_settle_frame": source.basket_settle_frame,
         }
 
-        def evaluate_docking(result, d):
+        def evaluate_docking(result, d, *, release=None):
             arr = arrival(result[source.arrival_frame]["actual"][0], goal0, stand)
             dock = arrival(result[d]["actual"][0], carry_goal, dock_stand)
             task = evaluate_task(
-                result, arr, dock, source.manip_start, source.carry_start, d,
+                result, arr, dock, source.manip_start, source.carry_start, d, apple_release=release,
             )
             return task, arr, dock
 
@@ -2519,6 +2579,31 @@ def collect_l9(
                 return None
             task, arr, dock = evaluate_docking(result, frame)
             fk = _fk_certificate_1d(scene, cmd, witness)
+            repair = None
+            if task["passed"] and fk["passed"] and peak <= 1.0 and task["peak_robot_table_N"] > 1.0:
+                release = frames["apple_release_frame"]
+                def evaluate_repair(observations):
+                    return evaluate_docking(
+                        observations, frame, release=release if settled_delivery else None,
+                    )[0]
+
+                fixed, info = repair_touch(
+                    cmd, witness, hand, result, evaluate_repair,
+                    frames["apple_grasp_frame"], release, frames["basket_settle_frame"],
+                )
+                if info is not None:
+                    candidate_audit.update(
+                        grasp_touch_repair=info["selected"], before_table_peak_N=info["before_table_peak_N"],
+                    )
+                if fixed is not None:
+                    repair = fixed, info
+                    replay = fixed[2]
+                    result, motors = replay[0][:len(hand) + 1], replay[1][:len(hand)]
+                    peak = float(replay[2].max(initial=0))
+                    task, arr, dock = evaluate_docking(
+                        replay[0], frame, release=release if settled_delivery else None,
+                    )
+                    fk = _fk_certificate_1d(scene, fixed[0], fixed[1])
             candidate_audit.update(
                 passed=bool(task["passed"] and fk["passed"] and peak <= 1.0 and task["peak_robot_table_N"] <= 1.0),
                 table_arrival=dock,
@@ -2530,6 +2615,7 @@ def collect_l9(
             return {
                 "rows": result,
                 "actions": motors,
+                "repair": repair,
                 "task": task,
                 "arrival": dock,
                 "approach_arrival": arr,
@@ -2591,7 +2677,10 @@ def collect_l9(
         )
         if adjusted is not None:
             shifted = adjusted.frames
-            if run_vla:
+            if adjusted.audit.get("repair") is not None:
+                repaired_grasp = adjusted.audit["repair"]
+                adjusted.cmd, adjusted.witness, _, vla, _ = repaired_grasp[0]
+            elif run_vla:
                 def evaluate_roundtrip(rows):
                     return evaluate_docking(rows, shifted["carry_arrival_frame"])[0]
 
@@ -2788,6 +2877,7 @@ def collect_l9(
         handoff0_done = False
         carry_handoff_done = False
         stage2_retargeted = False
+        table_fault = None
         apple_shift_xy = np.zeros(2)
         basket_shift_xy = np.zeros(2)
 
@@ -2831,6 +2921,10 @@ def collect_l9(
                     walk, support = _walk_leg(
                         measured, correction, turn, stance_width=0.23, approach=True
                     )
+                    # A bounded corrective step may end at a different station
+                    # from the original walk. Move only the unissued body
+                    # targets after the new landing, never the walking prefix.
+                    station_change = walk[-1, 0, :2] - iter_target[f, 0, :2]
                     added = len(walk) - 1
                     iter_target = np.concatenate((iter_target[:f], walk, iter_target[f + 1 :]))
                     target = np.concatenate((target[:f], walk, target[f + 1 :]))
@@ -2848,6 +2942,12 @@ def collect_l9(
                     a_rel += added
                     basket_settle_frame += added
                     n_frames += added
+                    if np.linalg.norm(station_change) > 1e-6:
+                        for poses in (target, iter_target):
+                            _align_pickup_station(
+                                poses, arrival_frame, arrival_frame + 1, carry_start,
+                                station_change, has_carry_walk,
+                            )
                     q_prev = witnesses[-1][0].copy()
                     tail_fk, tail_q = ik.solve(
                         iter_target[f:], stance[f:], scene.data.qpos.copy(),
@@ -2964,6 +3064,13 @@ def collect_l9(
                 actual_pose = row["actual"]
                 align_stance = mode == "plan_a"
                 if align_stance:
+                    table_fault = _table_handoff_fault(
+                        rows, basket_act[2], b_hand, carry_goal[:2], iter_target[f, 2:4, :3],
+                    )
+                    if table_fault:
+                        # Never solve the table motion around a fallen / empty
+                        # robot. Retain the original lookahead for prefix replay.
+                        break
                     delta_xy = (actual_pose[4:6, :2] - iter_target[f, 4:6, :2]).mean(axis=0)
                 else:
                     delta_xy = actual_pose[0, :2] - iter_target[f, 0, :2]
@@ -3221,7 +3328,11 @@ def collect_l9(
             cmd_seq, q_seq = feasible, ik_state
             windows = sliding_windows(cmd_seq, FUTURE)
             witnesses = q_seq
-            if apple_stage_rollback and not rollback_attempts and not recover_basket:
+            if table_fault:
+                # Frozen replay is still required for the next station or
+                # wrist update. No padded failed suffix can enter selection.
+                windows = windows[:carry_arr]
+            if not table_fault and apple_stage_rollback and not rollback_attempts and not recover_basket:
                 from .apple_recovery import apple_checkpoints
 
                 checkpoints = apple_checkpoints(a_grasp, a_rel, basket_settle_frame, FUTURE)
@@ -3230,7 +3341,7 @@ def collect_l9(
                 controller,
                 initial_state,
                 windows,
-                hand,
+                hand[:len(windows)],
                 cache=search_cache,
                 stage="main",
                 apple_fork=_apple_approach_start(basket_settle_frame, a_grasp) - FUTURE,
@@ -3238,7 +3349,7 @@ def collect_l9(
                 checkpoints=checkpoints,
             )
             candidate_peak = float(candidate_forces.max(initial=0.0))
-            candidate_fk = _fk_certificate_1d(scene, cmd_seq, q_seq)
+            candidate_fk = _fk_certificate_1d(scene, cmd_seq, q_seq) if not table_fault else {"passed": False}
         else:
             rows.append(_observe(scene))
         arr_info = arrival(rows[arrival_frame]["actual"][0], goal0, stand)
@@ -3254,12 +3365,32 @@ def collect_l9(
         audit = evaluate_task(
             rows, arr_info, carry_arr_info, manip_start, carry_start, carry_arr,
         )
-        candidate_passed = audit["passed"]
+        candidate_passed = audit["passed"] and not table_fault
         if open_loop:
             candidate_passed &= candidate_peak <= 1.0 and candidate_fk["passed"]
+        touch_repair = None
+        if center_apple_grasp and candidate_passed and audit["peak_robot_table_N"] > 1.0:
+            evaluate_repair = partial(evaluate_apple_trial, release=a_rel, terminal=settled_delivery)
+            repaired, touch_repair = repair_touch(
+                cmd_seq, q_seq, hand, rows, evaluate_repair, a_grasp, a_rel, basket_settle_frame,
+            )
+            if repaired is not None:
+                repaired_grasp = repaired, touch_repair
+                cmd_seq, witnesses, fixed, docking_vla, _ = repaired
+                windows = sliding_windows(cmd_seq, FUTURE)
+                rows, actions = fixed[0][:len(hand) + 1], fixed[1][:len(hand)]
+                audit = evaluate_repair(fixed[0])
+                candidate_forces = fixed[2][:len(hand)]
+                candidate_peak = float(fixed[2].max(initial=0))
+                candidate_fk = _fk_certificate_1d(scene, cmd_seq, witnesses)
+                candidate_passed = audit["passed"] and candidate_peak <= 1.0 and candidate_fk["passed"]
+            elif touch_repair is not None:
+                candidate_passed = False
         if recover_basket:
             candidate_passed &= audit["peak_robot_table_N"] <= 1.0
-            if candidate_passed and vla_check:
+            if touch_repair is not None and touch_repair["selected"]:
+                basket_recovery["vla_passed"] = True
+            elif candidate_passed and vla_check:
                 def evaluate_basket_recovery(observations):
                     return evaluate_task(
                         observations,
@@ -3278,14 +3409,14 @@ def collect_l9(
                 if candidate_passed:
                     docking_vla = vla
         b_err = rows[b_grasp]["actual"][b_body, :3] - iter_target[b_grasp, b_body, :3]
-        a_err = rows[a_grasp]["actual"][a_body, :3] - iter_target[a_grasp, a_body, :3]
+        a_err = None if table_fault else rows[a_grasp]["actual"][a_body, :3] - iter_target[a_grasp, a_body, :3]
         attempt_logs.append(
             {
                 "attempt": attempt,
                 "passed": bool(candidate_passed),
                 "failed_checks": [k for k, ok in audit["checks"].items() if not ok],
                 "basket_grasp_err_m": float(np.linalg.norm(b_err)),
-                "apple_grasp_err_m": float(np.linalg.norm(a_err)),
+                "apple_grasp_err_m": None if a_err is None else float(np.linalg.norm(a_err)),
                 "apple_retarget_shift_xy_m": apple_shift_xy.tolist(),
                 "basket_retarget_shift_xy_m": basket_shift_xy.tolist(),
             }
@@ -3293,6 +3424,9 @@ def collect_l9(
         if open_loop:
             attempt_logs[-1].update(
                 task_passed=audit["passed"],
+                table_handoff_stop=table_fault,
+                coordinated_place_retry=placement_retry,
+                grasp_touch_repair=None if touch_repair is None else touch_repair["selected"],
                 foot_peak_N=candidate_peak,
                 fk_passed=candidate_fk["passed"],
             )
@@ -3386,6 +3520,7 @@ def collect_l9(
         checks = audit["checks"]
         if (
             corrective_dock
+            and not table_fault
             and not recover_basket
             and has_carry_walk
             and (
@@ -3412,14 +3547,14 @@ def collect_l9(
             if docking_score[0] and (dock_seed is None or docking_score > dock_seed_score):
                 dock_seed, dock_seed_score = cand, docking_score
         if (
-            local_recovery and has_carry_walk
+            local_recovery and has_carry_walk and not table_fault
             and checks["arrived_at_stance"] and checks["basket_lifted"]
             and np.min(rows[carry_arr]["foot_ground_N"]) >= 20.0
             and max(row["robot_table_N"] for row in rows[: carry_arr + 1]) <= 1.0
             and candidate_forces[:carry_arr].max(initial=0) <= 1.0
         ):
             recovery_seeds.append((carry_arr_info["xy_error_m"], attempt, cand))
-        if (not recover_basket or candidate_passed) and (
+        if not table_fault and (not recover_basket or candidate_passed or best_result is None) and (
             best_result is None or score > best_score
         ):
             best_result = cand
@@ -3492,12 +3627,36 @@ def collect_l9(
                 cached_base_ik = None
             continue
         if open_loop:
-            if has_approach:
+            # A valid pickup and a valid dock need not both move to resolve
+            # a placement conflict. First try the coordinated table-frame
+            # reach on unshifted templates. Preserve the stance for one more
+            # grasp refinement, then return to ordinary station search.
+            placed = (
+                not table_fault and arr_info["passed"] and carry_arr_info["passed"]
+                and checks["basket_on_table"] and checks["basket_lifted"]
+            )
+            if (
+                local_recovery and attempt == 0 and placed
+                and not checks.get("basket_apple_clearance", True)
+                and basket_place_y_shift_m is None and not resolved_basket_y_shift
+            ):
+                settled = rows[basket_settle_frame]
+                away = (settled["basket"][:3] - settled["apple"][:3]) @ table_rot[:, 1]
+                resolved_basket_y_shift = float(np.copysign(0.085, away))
+                table_manip_poses = _shift_stage1c_basket_place(
+                    table_manip_poses, table_rot, b_body, b_rel_in_table,
+                    a_grasp_in_table, resolved_basket_y_shift,
+                )
+                placement_retry = True
+                last_geometry = None
+                continue
+            keep_stance = placement_retry and attempt == 1 and placed
+            if has_approach and not keep_stance:
                 error = rows[arrival_frame]["actual"][0, :2] - goal0[:2]
                 stations_xy[0] = _update_station(
                     stations_xy[0], error, tolerance=0.045, limit=0.33
                 )
-            if has_carry_walk:
+            if has_carry_walk and not keep_stance:
                 error = rows[carry_arr]["actual"][0, :2] - carry_goal[:2]
                 stations_xy[1] = _update_station(
                     stations_xy[1], error, tolerance=0.055, limit=0.34
@@ -3518,7 +3677,7 @@ def collect_l9(
                 (a_body, a_grasp),
                 (a_body, a_rel),
             )
-            ready_for_apple = carry_arr_info["passed"] and checks["basket_on_table"]
+            ready_for_apple = not table_fault and carry_arr_info["passed"] and checks["basket_on_table"]
             needs_grasp = not checks["apple_lifted"]
             needs_release = checks["apple_lifted"] and not checks["apple_in_basket"]
             if apple_stage_rollback and ready_for_apple and (needs_grasp or needs_release):
@@ -3528,7 +3687,7 @@ def collect_l9(
                 needs_grasp = fault is not None and fault.stage in ("grasp", "carry")
                 needs_release = fault is not None and fault.stage == "release"
             clearance_failed = (
-                carry_arr_info["passed"]
+                not table_fault and carry_arr_info["passed"]
                 and checks["basket_on_table"]
                 and not checks.get("basket_apple_clearance", True)
             )
@@ -3536,7 +3695,7 @@ def collect_l9(
                 arr_info["passed"]
                 and checks["pregrasp_undisturbed"]
                 and not checks["basket_lifted"],
-                carry_arr_info["passed"]
+                not table_fault and carry_arr_info["passed"]
                 and checks["basket_lifted"]
                 and not checks["basket_on_table"],
                 ready_for_apple and needs_grasp,
@@ -3590,6 +3749,28 @@ def collect_l9(
                 working_target, a_body, a_err, a_grasp, basket_settle_frame + 5, a_rel
             )
             cached_base_ik = None
+
+    if best_result is None:
+        # No complete trajectory exists. In particular, do not publish an
+        # artificially padded reference or a successful horizon for a prefix.
+        from .placement import APPLE_GRASP_CENTERING_METHOD
+
+        report = {
+            "task": TASK, "mode": mode, "accepted": False, "attempts": attempt_logs,
+            "settled_delivery": settled_delivery, "short_delivery_audit": short_delivery_audit,
+            "delivery_hold_ticks": recorded_hold_ticks, "delivery_audit_only_ticks": audit_only_ticks,
+            "center_apple_grasp": center_apple_grasp, "robust_apple_grasp": robust_apple_grasp,
+            "apple_grasp_centering": {"method": APPLE_GRASP_CENTERING_METHOD, "selected": False},
+            "apple_stage_rollback": {"enabled": apple_stage_rollback, "attempts": []},
+            "terminal_stance": {"enabled": settled_delivery and terminal_stance_check, "evaluated": False},
+            "arrival": arr_info, "carry_arrival": carry_arr_info,
+            "elapsed_s": round(time.perf_counter() - t_start, 2),
+            "replay": {"passed": False, "checks": {"complete_handoff": False}},
+            "vla_replay": {"evaluated": False, "passed": False, "variants": {}},
+            "search_backend": "torch_cuda_fp32" if use_cuda else "onnx_cpu",
+        }
+        (out / "report.json").write_text(json.dumps(report, indent=2))
+        return report
 
     if (
         not legacy_dock_tried and dock_seed is not None
@@ -3744,6 +3925,7 @@ def collect_l9(
     strict_table = (
         corrective_diagnostics is not None or basket_selected or lift_clearance_selected
         or basket_arrival_tol_m == 0.10
+        or (center_apple_grasp and _local_grasp_touch(rows, basket_settle_frame, a_grasp))
     )
     centering = None
     centered_replay = centered_vla = centered_cpu = None
@@ -3751,7 +3933,11 @@ def collect_l9(
     if open_loop:
         # Rebuild windows from the selected static sequence, including the endpoint padding.
         command = np.asarray(windows)[:, 0]
-        if center_apple_grasp:
+        if repaired_grasp is not None and np.array_equal(command, repaired_grasp[0][0]):
+            centered, centering = repaired_grasp
+            command, witnesses, centered_replay, centered_vla, centered_cpu = centered
+            strict_table = True
+        elif center_apple_grasp:
             centered, centering = _try_centered_apple_grasp(
                 scene, controller, runtime.cpu_controller(onnx, scene) if use_cuda else None,
                 initial_state, command, witnesses, hand, rows, evaluate_admission,
@@ -4012,6 +4198,10 @@ def collect_l9(
     )
     if sliding is not None:
         accepted = bool(accepted and sliding["gate_passed"])
+        if strict_table and replay_audit["peak_robot_table_N"] > 1.0:
+            accepted = sliding["gate_passed"] = False
+            replay_audit["checks"]["table_contact"] = False
+            replay_audit["passed"] = False
     report = {
         "task": TASK,
         "mode": mode,
@@ -4128,9 +4318,14 @@ def collect_l9(
                 scene, controller, initial_state, cmd_1d[:recorded_ticks], hand[:recorded_ticks],
                 evaluate_admission, audit_only_ticks=audit_only_ticks,
             )
+        if strict_table:
+            for variant in vla_summary["variants"].values():
+                if variant["robot_table_peak_50hz_N"] > 1.0:
+                    variant["passed"] = vla_summary["passed"] = False
+                    variant["failed_checks"].append("table_contact")
         report["vla_replay"] = vla_summary
     archive_rows, archive_vla = replay_rows, vla_summary
-    archive_passed = accepted
+    archive_passed = accepted and (vla_summary is None or vla_summary["passed"])
     if use_cuda:
         report["search_backend"] = "torch_cuda_fp32"
         report["cpu_certification"] = {"passed": False, "evaluated": False}
@@ -4150,7 +4345,7 @@ def collect_l9(
             )
             report["cpu_certification"] = certification
             archive_vla = certification["vla_replay"]
-        archive_passed = bool(vla_summary["passed"] and report["cpu_certification"]["passed"])
+        archive_passed = bool(archive_passed and report["cpu_certification"]["passed"])
     if archive_passed and save_reference:
         _save_accepted_reference(
             out, cmd_1d[:recorded_ticks], q_1d[:recorded_ticks], hand[:recorded_ticks],
@@ -4896,6 +5091,9 @@ def main():
     else:
         rep = run(args.out)
     r = rep["replay"]
+    if r["checks"].get("complete_handoff") is False:
+        print(f"L-9 ep={args.episode} no complete table handoff after {len(rep['attempts'])} attempts")
+        raise SystemExit(2)
     cw = rep["foot_alignment"].get("stage1_carry_walk", {})
     print(
         f"L-9 ep={args.episode} acc={rep['accepted']} det={rep['deterministic']} "
