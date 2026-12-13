@@ -76,7 +76,7 @@ class Lambda0Sparse5Client:
         mock_policy: bool = False,
     ):
         self.openlambda_root = Path(openlambda_root).resolve()
-        python_bin = self.openlambda_root / ".venv/bin/python"
+        python_bin = Path(os.environ.get("L9_OPENLAMBDA_PYTHON", self.openlambda_root / ".venv/bin/python"))
         worker_script = self.openlambda_root / "scripts/sparse5_eval_worker.py"
         if not python_bin.is_file() or not worker_script.is_file():
             raise FileNotFoundError(
@@ -116,15 +116,15 @@ class Lambda0Sparse5Client:
             cwd=str(self.openlambda_root),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            # Never fill an unread stderr pipe during a long evaluation.
+            stderr=None,
             env=env,
         )
         try:
             ready, _ = _read_packet(self._proc.stdout)
         except Exception as exc:
-            err = self._proc.stderr.read().decode("utf-8", errors="replace") if self._proc.stderr else ""
             self.close()
-            raise RuntimeError(f"Lambda0 eval worker failed during startup: {exc}\n{err}") from exc
+            raise RuntimeError(f"Lambda0 eval worker failed during startup: {exc}") from exc
         if ready.get("status") != "ready":
             self.close()
             raise RuntimeError(f"Unexpected worker ready packet: {ready}")
@@ -287,6 +287,23 @@ def build_l9_scene_from_case(
     return scene, rd
 
 
+def restore_p1a_start(scene: L9Scene, controller: Sparse5Controller, case: dict, root: Path) -> None:
+    """Resume the first observation of a training clip, with no teacher action queue."""
+    pair = case["p1a"]
+    path = root / "p1a_starts" / f"{case['case']}.npz"
+    with np.load(path, allow_pickle=False) as saved:
+        if (saved["case"].item() != case["case"] or saved["parent"].item() != pair["parent_case"]
+                or saved["frame"].item() != pair["parent_frame"]
+                or not np.array_equal(saved["delta"], pair["apple_delta_table_xy_m"])):
+            raise ValueError(f"Mismatched P1-A start: {path}")
+        scene.restore(saved["state"])
+        controller.restore((saved["history"], saved["orientations"], saved["previous"], False))
+        for key, value in {"keypoints": scene.keypoints(), **scene.anchors()}.items():
+            np.testing.assert_allclose(value, saved[key], rtol=0, atol=1e-8, err_msg=f"{path}: {key}")
+    if not scene.basket_on_table():
+        raise ValueError(f"Basket not on table at clip start: {path}")
+
+
 def extract_live_proprio46(scene: L9Scene) -> np.ndarray:
     """Extract live 46D HUMANO (`id=5`) canonical G1+Dex3 proprio matching training bit-for-bit."""
     d = scene.data
@@ -413,6 +430,8 @@ def evaluate_l9_episode(
     scene, rd = build_l9_scene_from_case(skill, case, data_root)
     controller = Sparse5Controller(onnx, scene)
     controller.reset()
+    if "p1a" in case:
+        restore_p1a_start(scene, controller, case, data_root)
 
     ego_renderer = mj.Renderer(scene.model, height=EGO_HEIGHT, width=EGO_WIDTH)
     ov_renderer = (
@@ -455,6 +474,9 @@ def evaluate_l9_episode(
     max_tilt_deg = 0.0
     peak_vram_gb = 0.0
 
+    left_closed = right_closed = False
+    releases, closures = [], []
+    first_apple_contact = None
     reached_basket_on_table = False
     reached_apple_in_basket = False
     consecutive_both = 0
@@ -521,6 +543,15 @@ def evaluate_l9_episode(
             max_interfoot_N = max(max_interfoot_N, step_interfoot[0])
 
             c = scene.contacts()
+            # Post-handoff commands at 50 Hz. These events never drive the policy.
+            left, right = hands[tick] >= 0.5
+            if left_closed and not left and max_basket_lift_m >= 0.12:
+                releases.append(step)
+            if right and not right_closed:
+                closures.append(step)
+            left_closed, right_closed = left, right
+            if first_apple_contact is None and c["apple_right"] > 0.05:
+                first_apple_contact = step
             max_robot_table_N = max(max_robot_table_N, float(c["robot_table_N"]))
             b_ok = scene.basket_on_table(c)
             a_ok = scene.apple_in_basket(c)
@@ -610,6 +641,14 @@ def evaluate_l9_episode(
             "max_unrebased_seam_m": round(max_seam_m, 4),
             "max_pre_blend_limb_jump_m": round(max_limb_jump_m, 4),
             "total_ankle_z_clamped": total_ankle_clamped,
+        },
+        "hand_events": {
+            "basket_open_after_lift": releases,
+            "right_close": closures,
+            "first_apple_contact": first_apple_contact,
+            "open_to_close_frames": next(
+                (g - releases[0] for g in closures if releases and g >= releases[0]), None
+            ),
         },
         "timing": {
             "mean_infer_ms": round(float(np.mean(infer_times_ms)), 2) if infer_times_ms else 0.0,
