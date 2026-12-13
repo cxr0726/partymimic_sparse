@@ -8,6 +8,8 @@ import json
 import time
 from pathlib import Path
 
+import numpy as np
+
 from partymimic.evokeypoint.l9.vla_eval import (
     DEFAULT_L9_INSTRUCTION,
     Lambda0Sparse5Client,
@@ -66,6 +68,12 @@ def main() -> None:
     parser.add_argument("--require-fast-linear-attention", action="store_true")
     parser.add_argument("--mock-policy", action="store_true")
     parser.add_argument("--record-video", action="store_true")
+    parser.add_argument("--save-trace", action="store_true", help="Save per-step wrist/apple trace.npy.")
+    parser.add_argument(
+        "--legacy-appearance",
+        action="store_true",
+        help="Use pre-9787b76 visual appearance (white hands, grey floor, brown table, no shadow).",
+    )
     parser.add_argument("--instruction", type=str, default=DEFAULT_L9_INSTRUCTION)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=Path, required=True)
@@ -107,6 +115,7 @@ def main() -> None:
             case_dir = out_dir / case["case"]
             case_dir.mkdir(parents=True, exist_ok=True)
             vid = case_dir / "rollout.mp4" if args.record_video else None
+            trace_rows = [] if args.save_trace else None
             rep = evaluate_l9_episode(
                 case,
                 client,
@@ -121,7 +130,11 @@ def main() -> None:
                 instruction=args.instruction,
                 video_path=vid,
                 seed_base=args.seed + i * 10000,
+                trace=trace_rows,
+                legacy_appearance=args.legacy_appearance,
             )
+            if trace_rows is not None:
+                np.save(case_dir / "trace.npy", np.asarray(trace_rows, dtype=np.float64))
             (case_dir / "eval_report.json").write_text(
                 json.dumps(rep, indent=2) + "\n", encoding="utf-8"
             )

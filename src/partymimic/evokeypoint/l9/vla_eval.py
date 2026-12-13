@@ -233,8 +233,104 @@ def resolve_case_randomization(
     }
 
 
+def _build_legacy_l9_scene_model(robot, resources, anchors, table_size):
+    """Build the pre-9787b76 visual XML (white Dex3 hands, grey floor, brown table, no shadow)
+    for evaluating checkpoints trained on datasets exported before commit 9787b76."""
+    import xml.etree.ElementTree as ET
+    from mjlab.entity import Entity
+    from ..scene import SIDES, _numbers
+    from .scene import _add_l9_object
+
+    spec = Entity(robot.robot_cfg()).spec
+    root = ET.fromstring(spec.to_xml())
+    root.remove(root.find("keyframe"))
+    for mesh in root.findall("asset/mesh"):
+        mesh.set("file", str(Path(spec.modelfiledir) / spec.meshdir / mesh.get("file")))
+    root.find("compiler").attrib.pop("meshdir", None)
+
+    # Graft Dex3 with original white hand appearance (no dex3_graphite material).
+    xml = resources / "robots/g1_sonic/g1_29dof_with_hand.xml"
+    dex = ET.parse(xml)
+    for geom in dex.iter("geom"):
+        if "hand" in (geom.get("name") or geom.get("mesh") or ""):
+            geom.set("solimp", "0.9 0.99 0.0001 0.5 2")
+            geom.set("solref", "0.005 1")
+    root.find("default").append(dex.find(".//default[@class='finger_motor']"))
+    for mesh in dex.findall("asset/mesh"):
+        if "_hand_" in mesh.get("name"):
+            mesh.set("file", str(xml.parent / "meshes" / mesh.get("file")))
+            root.find("asset").append(mesh)
+    for side in SIDES:
+        wrist = root.find(f".//body[@name='{side}_wrist_yaw_link']")
+        source_wrist = dex.find(f".//body[@name='{side}_wrist_yaw_link']")
+        for elem in list(wrist):
+            if (
+                elem.tag == "inertial"
+                or elem.get("name") == f"{side}_hand_collision"
+                or elem.get("mesh") == f"{side}_rubber_hand"
+            ):
+                wrist.remove(elem)
+        wrist.insert(0, source_wrist.find("inertial"))
+        for elem in list(source_wrist):
+            if elem.tag == "body" or elem.get("mesh") == f"{side}_hand_palm_link":
+                if elem.get("mesh") and elem.get("contype") != "0":
+                    elem.set("name", f"{side}_dex3_palm_collision")
+                wrist.append(elem)
+        for motor in dex.findall("actuator/motor"):
+            if motor.get("joint").startswith(f"{side}_hand_"):
+                root.find("actuator").append(motor)
+
+    for name in ("apple", "basket"):
+        _add_l9_object(root, name, resources, anchors[name])
+    world = root.find("worldbody")
+    ET.SubElement(
+        world, "geom", name="ground", type="plane", size="0 0 1",
+        rgba="0.48 0.5 0.48 1", friction="1 0.005 0.0001",
+    )
+    pose = anchors["table"]
+    table = ET.SubElement(
+        world, "body", name="table", pos=_numbers(pose[:3]), quat=_numbers(pose[3:])
+    )
+    ET.SubElement(
+        table, "geom", name="table_geom", type="box",
+        size=_numbers(np.asarray(table_size) / 2),
+        condim="6", priority="10", friction="2 0.04 0.0005",
+        rgba="0.42 0.27 0.16 1",
+    )
+    hand_camera = np.empty(4)
+    mj.mju_mulQuat(
+        hand_camera,
+        np.array([0.91496, 0.0, 0.40355, 0.0]),
+        np.array([0.5, 0.5, -0.5, -0.5]),
+    )
+    ET.SubElement(
+        root.find(".//body[@name='torso_link']"), "camera", name="ego",
+        pos="0.05762354 0.01752999 0.4298702", quat=_numbers(hand_camera),
+        fovy=str(np.rad2deg(2 * np.arctan(180 / 224.06641222710718))),
+    )
+    ET.SubElement(
+        world, "camera", name="overview", pos="-2.25 -1.85 1.65",
+        xyaxes="0.62 -0.785 0 0.34 0.27 0.90", fovy="44",
+    )
+    ET.SubElement(
+        world, "light", pos="-0.5 -1.5 3", dir="0.2 0.3 -1",
+        directional="true", castshadow="false",
+    )
+    model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+    model.opt.timestep = 0.005
+    model.opt.integrator = mj.mjtIntegrator.mjINT_IMPLICITFAST
+    model.opt.cone = mj.mjtCone.mjCONE_ELLIPTIC
+    model.opt.impratio = 10
+    model.opt.noslip_iterations = 2
+    return model
+
+
 def build_l9_scene_from_case(
-    skill: dict[str, Any], case: dict[str, Any], asset_root: Path | str
+    skill: dict[str, Any],
+    case: dict[str, Any],
+    asset_root: Path | str,
+    *,
+    legacy_appearance: bool = False,
 ) -> tuple[L9Scene, dict[str, Any]]:
     """Deterministically construct the exact L9Scene initial state for a manifest case."""
     initial = skill["initial"]
@@ -276,7 +372,17 @@ def build_l9_scene_from_case(
         * rotation(base_root_in_basket[3:7])
     ).as_quat(scalar_first=True)
 
-    scene = L9Scene(asset_root, anchors, table_size=table_size)
+    if legacy_appearance:
+        from . import scene as l9_scene_mod
+
+        orig_builder = l9_scene_mod._l9_scene_model
+        l9_scene_mod._l9_scene_model = _build_legacy_l9_scene_model
+        try:
+            scene = L9Scene(asset_root, anchors, table_size=table_size)
+        finally:
+            l9_scene_mod._l9_scene_model = orig_builder
+    else:
+        scene = L9Scene(asset_root, anchors, table_size=table_size)
     scene.reset(
         spawn_root,
         initial["joint_pos"],
@@ -400,6 +506,8 @@ def evaluate_l9_episode(
     instruction: str = DEFAULT_L9_INSTRUCTION,
     video_path: Path | None = None,
     seed_base: int = 0,
+    trace: list | None = None,
+    legacy_appearance: bool = False,
 ) -> dict[str, Any]:
     """Run one synchronous non-RTC closed-loop MuJoCo rollout and return full diagnostics."""
     data_root = Path(data_root)
@@ -410,7 +518,9 @@ def evaluate_l9_episode(
         extract_l9_skill(parquet, skill_path)
     skill = json.loads(skill_path.read_text(encoding="utf-8"))
 
-    scene, rd = build_l9_scene_from_case(skill, case, data_root)
+    scene, rd = build_l9_scene_from_case(
+        skill, case, data_root, legacy_appearance=legacy_appearance
+    )
     controller = Sparse5Controller(onnx, scene)
     controller.reset()
 
@@ -529,7 +639,23 @@ def evaluate_l9_episode(
             max_basket_lift_m = max(max_basket_lift_m, b_lift)
             max_apple_lift_m = max(max_apple_lift_m, a_lift)
 
-            kp0 = scene.keypoints()[0]
+            kp_all = scene.keypoints()
+            kp0 = kp_all[0]
+            if trace is not None:
+                yaw_inv = Rotation.from_euler(
+                    "z", Rotation.from_quat(kp0[3:7], scalar_first=True).as_euler("xyz")[2]
+                ).inv()
+                apple_w = scene.data.body("apple").xpos
+                trace.append(
+                    [
+                        step,
+                        float(hands[tick, 1]),
+                        *yaw_inv.apply(apple_w - kp0[:3]),
+                        *yaw_inv.apply(kp_all[3, :3] - kp0[:3]),
+                        *(kp_all[3, :3] - apple_w),
+                        float(apple_w[2]),
+                    ]
+                )
             pz = float(kp0[2])
             tilt = _pelvis_tilt_deg(kp0[3:])
             min_pelvis_z = min(min_pelvis_z, pz)
