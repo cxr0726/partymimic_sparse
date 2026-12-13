@@ -54,6 +54,21 @@ class FrozenSearchTest(unittest.TestCase):
             self.scene, self.controller, 0, sliding_windows(self.command[:-1]), self.hands[:-1], **kwargs
         )
 
+    def test_decoded_suffix_inherits_physics_and_controller_history(self):
+        cut = 37
+        expected = self.replay()
+        rows, actions, forces, _ = self.replay(stop_frame=cut)
+        prefix = collector._ReplayPrefix(self.scene.frame, self.controller.memory, rows[:-1], actions, forces)
+        steps = zip(sliding_windows(self.command[:-1])[cut:], self.hands[cut:-1], strict=True)
+        self.scene.frame = self.controller.memory = -1
+        actual = collector._replay_packets(
+            self.scene, self.controller, 0, steps, None, prefix=prefix, command_count=len(self.hands) - 1 - cut,
+        )
+        for got, want in zip(actual[0], expected[0], strict=True):
+            np.testing.assert_array_equal(got["actual"], want["actual"])
+        np.testing.assert_array_equal(expected[1], actual[1])
+        np.testing.assert_array_equal(expected[2], actual[2])
+
     def test_arrival_cutoff_keeps_full_lookahead_and_all_substeps(self):
         rows, actions, forces, _ = self.replay()
         stand = {"xy_tol": 0.08, "yaw_tol_deg": 12}

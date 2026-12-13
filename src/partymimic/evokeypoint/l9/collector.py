@@ -904,9 +904,12 @@ def _replay_packets(
     """
     start = 0 if prefix is None else len(prefix.actions)
     if hand is None:
-        if prefix is not None or stop_frame is not None:
-            raise ValueError("Only frozen commands can resume or stop at a replay frame")
-        steps, length = packets, command_count
+        if stop_frame is not None:
+            raise ValueError("Only frozen commands can stop at a replay frame")
+        # A suffix decoder starts its chunk clock at zero, but the robot and
+        # controller must resume the same physical history as the recorded cut.
+        steps = packets
+        length = None if command_count is None else start + command_count
     elif prefix is None and stop_frame is None:
         steps, length = zip(packets, hand, strict=True), len(hand)
     else:
@@ -1248,7 +1251,9 @@ def _render_video(scene: L9Scene, actions, hand, initial_state, out_mp4: Path):
         eg.close()
 
 
-def _audit_vla_roundtrip(scene, controller, initial_state, command, hand, evaluate, *, audit_only_ticks=0):
+def _audit_vla_roundtrip(
+    scene, controller, initial_state, command, hand, evaluate, *, audit_only_ticks=0, prefix=None,
+):
     from ..vla_chunk import ACTION_CONTRACT
     from .vla_check import hold_last_vla_step, vla_command_steps
 
@@ -1263,6 +1268,7 @@ def _audit_vla_roundtrip(scene, controller, initial_state, command, hand, evalua
             steps = hold_last_vla_step(steps, audit_only_ticks)
         rows, _, forces, _ = _replay_packets(
             scene, controller, initial_state, steps, None, command_count=len(hand) + audit_only_ticks,
+            prefix=prefix,
         )
         task = evaluate(rows)
         peak = float(forces.max(initial=0))

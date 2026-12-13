@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -32,6 +33,7 @@ from ..vla_chunk import ReplayChunkSource
 from .collector import FUTURE, _transform_pose_se2
 from .demo import TASK, extract_l9_skill
 from .scene import L9Scene
+from .tabletop import START_FILE, TABLETOP_MODE, OperationStart, joint_offsets
 
 EGO_WIDTH = 640
 EGO_HEIGHT = 360
@@ -187,7 +189,7 @@ def compute_stage_ids(num_frames: int, report: dict[str, Any]) -> np.ndarray:
 
 
 def build_l9_scene_from_report(
-    skill: dict[str, Any], report: dict[str, Any], asset_root: Path | str
+    skill: dict[str, Any], report: dict[str, Any], asset_root: Path | str, *, reuse_scene=None,
 ) -> L9Scene:
     """Deterministically reconstruct the exact L9Scene initial state from report.json."""
     initial = skill["initial"]
@@ -235,7 +237,13 @@ def build_l9_scene_from_report(
         * rotation(base_root_in_basket[3:7])
     ).as_quat(scalar_first=True)
 
-    scene = L9Scene(asset_root, anchors, table_size=table_size)
+    scene = reuse_scene
+    if scene is None:
+        scene = L9Scene(asset_root, anchors, table_size=table_size)
+    else:
+        if not np.array_equal(scene.table_size, table_size):
+            raise ValueError("Reusing a scene requires the same table dimensions")
+        scene.set_layout(anchors)
     scene.reset(
         spawn_root,
         initial["joint_pos"],
@@ -278,6 +286,44 @@ def _validate_run_for_vla_export(run_dir: Path) -> tuple[dict[str, Any], ReplayC
         )
     source = ReplayChunkSource(ref_path)
     return report, source
+
+
+def _export_segment(report, frames):
+    """Support both legacy full references and self-contained tabletop suffixes."""
+    if "p1a" not in report:
+        if report.get("mode") == TABLETOP_MODE:
+            raise ValueError("Missing tabletop metadata")
+        return 0, {}
+    pair = report["p1a"]
+    start = int(pair["start_frame"])
+    stages = report["stages"]
+    standalone = report.get("mode") == TABLETOP_MODE
+    offset = 0 if standalone else start
+    if not (
+        stages["basket_release_frame"] + 25 <= start < stages["apple_grasp_frame"]
+        < stages["apple_release_frame"] < frames + start - offset
+        and pair["same_state"]
+        and report["vla_replay"]["start_frame"] == offset
+    ):
+        raise ValueError("Invalid P1-A cut or missing operation replay")
+    segment = {
+        "parent_case": pair["parent_case"],
+        "parent_episode_index": pair["parent_episode_index"],
+        "parent_frame": start,
+        "apple_hand": stages["apple_hand"],
+        "apple_delta_table_xy_m": pair["apple_delta_table_xy_m"],
+        "apple_grasp_frame": stages["apple_grasp_frame"] - start,
+        "apple_release_frame": stages["apple_release_frame"] - start,
+    }
+    if standalone:
+        joint_offsets([pair["apple_delta_table_xy_m"], pair["basket_delta_table_xy_m"]])
+        segment.update(
+            mode=TABLETOP_MODE,
+            basket_delta_table_xy_m=pair["basket_delta_table_xy_m"],
+            target_shifts_cmd_m=pair["target_shifts_cmd_m"],
+            ik=pair["ik"],
+        )
+    return offset, segment
 
 
 def _fixed_list_array(arr: np.ndarray) -> pa.Array:
@@ -327,6 +373,19 @@ def export_l9_episode(
     hand = np.asarray(source.hand, dtype=np.float64)
     archived_pelvis = np.asarray(source.measured, dtype=np.float64)
     n_frames = len(cmd)
+    start, segment = _export_segment(report, n_frames)
+    parent_offset = 0
+    prev_kp = prev_hand = None
+    if report.get("mode") == TABLETOP_MODE:
+        initial = OperationStart.load(run_dir / START_FILE)
+        initial.restore(scene, controller)
+        parent_offset = segment["parent_frame"]
+        prev_kp, prev_hand = initial.previous_kp, initial.previous_hand
+        for name in ("basket", "apple"):
+            if not np.allclose(
+                scene.data.body(name).xpos, report["p1a"][f"{name}_center_w"], atol=1e-9, rtol=0
+            ):
+                raise ValueError(f"Tabletop snapshot does not match {name} layout")
 
     # Preallocate synchronized observation buffers
     obs_proprio = np.empty((n_frames, RAW_PROPRIO_DIM), dtype=np.float32)
@@ -362,12 +421,10 @@ def export_l9_episode(
             codec="libx264",
             quality=8,
             macro_block_size=1,
-            ffmpeg_params=["-g", "15", "-pix_fmt", "yuv420p"],
+            ffmpeg_params=["-g", "15", "-pix_fmt", "yuv420p", "-threads", "2"],
         )
 
     max_pelvis_sync_err = 0.0
-    prev_kp = None
-    prev_hand = None
     try:
         for f in range(n_frames):
             d = scene.data
@@ -414,7 +471,7 @@ def export_l9_episode(
             prev_kp = kp.copy()
             prev_hand = cur_hand.copy()
 
-            if renderer is not None and writer is not None:
+            if f >= start and renderer is not None and writer is not None:
                 renderer.update_scene(d, camera="ego")
                 writer.append_data(renderer.render())
 
@@ -428,8 +485,8 @@ def export_l9_episode(
         if renderer is not None:
             renderer.close()
 
-    stage_id = compute_stage_ids(n_frames, report)
-    frame_index = np.arange(n_frames, dtype=np.int64)
+    stage_id = compute_stage_ids(n_frames + parent_offset, report)[parent_offset:]
+    frame_index = np.arange(n_frames, dtype=np.int64) - start
     ep_col = np.full(n_frames, episode_index, dtype=np.int64)
     timestamp = (frame_index.astype(np.float64) / CONTROL_HZ).astype(np.float32)
     task_col = np.full(n_frames, task_index, dtype=np.int64)
@@ -456,6 +513,8 @@ def export_l9_episode(
             "label.impel_engagement": _fixed_list_array(impel),
         }
     )
+    # Slice all columns at once, including the history-dependent engagement labels.
+    table = table.slice(start)
     pq.write_table(table, parquet_path, compression="zstd")
 
     return {
@@ -463,7 +522,8 @@ def export_l9_episode(
         "case": run_dir.name,
         "source_episode_index": src_ep,
         "seed": report["randomization"]["seed"],
-        "length": n_frames,
+        "length": len(table),
+        **({"p1a": segment} if segment else {}),
         "tasks": [str(report["instruction"])],
         "task_index": task_index,
         "parquet": str(parquet_path.relative_to(out_root)),
@@ -471,12 +531,12 @@ def export_l9_episode(
         "max_pelvis_sync_err_m": max_pelvis_sync_err,
         "vla_50_15_passed": bool(report["vla_replay"]["variants"]["50_15"]["passed"]),
         "vla_50_20_passed": bool(report["vla_replay"]["variants"]["50_20"]["passed"]),
-        "impel_mean": [round(float(x), 4) for x in impel.mean(axis=0)],
-        "impel_max": [round(float(x), 4) for x in impel.max(axis=0)],
-        "obs_proprio": obs_proprio,
-        "obs_meas_pelvis": obs_meas_pelvis,
-        "cmd_ref_kp": cmd.astype(np.float32),
-        "cmd_hand": hand.astype(np.float32),
+        "impel_mean": [round(float(x), 4) for x in impel[start:].mean(axis=0)],
+        "impel_max": [round(float(x), 4) for x in impel[start:].max(axis=0)],
+        "obs_proprio": obs_proprio[start:],
+        "obs_meas_pelvis": obs_meas_pelvis[start:],
+        "cmd_ref_kp": cmd.astype(np.float32)[start:],
+        "cmd_hand": hand.astype(np.float32)[start:],
     }
 
 
@@ -514,6 +574,9 @@ def _export_episode_worker(job: dict[str, Any]) -> dict[str, Any]:
         task_index=job["task_index"],
         render_rgb=job["render_rgb"],
     )
+    # The controller retains a bound predictor. Reclaim its native scene and
+    # ONNX session before a persistent worker creates the next one.
+    gc.collect()
     # Strip large in-memory arrays before IPC return; main process reads Parquet for stats.
     for key in ("obs_proprio", "obs_meas_pelvis", "cmd_ref_kp", "cmd_hand"):
         ep.pop(key, None)
@@ -707,6 +770,7 @@ def export_l9_dataset(
                 "length": ep["length"],
                 "tasks": ep["tasks"],
                 "case": ep["case"],
+                **({"p1a": ep["p1a"]} if "p1a" in ep else {}),
                 "source_episode_index": ep["source_episode_index"],
                 "seed": ep["seed"],
                 "vla_50_15_passed": ep["vla_50_15_passed"],
