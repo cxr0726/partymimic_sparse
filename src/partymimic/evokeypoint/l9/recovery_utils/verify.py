@@ -8,14 +8,14 @@ from pathlib import Path
 import mujoco as mj
 import numpy as np
 
-from ..controller import Sparse5Controller
-from ..gait_metrics import interfoot_force
-from .collector import _fk_certificate_1d
-from .recovery_ik import project_reference, replay_fk_certificate
-from .recovery_monitor import Monitor
-from .recovery_stream import LOOKAHEAD
-from .replay import sliding_windows
-from .vla_eval import build_l9_scene_from_case, extract_live_proprio46
+from ...controller import Sparse5Controller
+from ...gait_metrics import interfoot_force
+from ..collector import _fk_certificate_1d
+from ..replay import sliding_windows
+from ..vla_eval import build_l9_scene_from_case, extract_live_proprio46
+from .ik import project_reference, replay_fk_certificate
+from .monitor import Monitor
+from .stream import LOOKAHEAD
 
 
 def write_json(file, data):

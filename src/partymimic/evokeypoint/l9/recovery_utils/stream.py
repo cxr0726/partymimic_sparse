@@ -6,8 +6,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..skill import _interpolate
-from .vla_eval import (
+from ...skill import _interpolate
+from ..vla_eval import (
     DEFAULT_L9_INSTRUCTION,
     apply_chunk_handoff,
     extract_live_proprio46,

@@ -12,8 +12,8 @@ import mujoco as mj
 import numpy as np
 
 from partymimic.evokeypoint.l9.recovery import Recovery
-from partymimic.evokeypoint.l9.recovery_rollout import Engine
-from partymimic.evokeypoint.l9.recovery_verify import (
+from partymimic.evokeypoint.l9.recovery_utils.rollout import Engine
+from partymimic.evokeypoint.l9.recovery_utils.verify import (
     render_rgb,
     save_failure,
     write_json,

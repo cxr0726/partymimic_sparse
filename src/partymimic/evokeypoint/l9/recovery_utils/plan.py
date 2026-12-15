@@ -7,13 +7,13 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from ..ik import rotation
-from ..skill import _interpolate, _quintic, compose, inverse
-from ..walking import _yaw
-from .placement import apple_grasp_span_geometry
-from .recovery_ik import project_repair
-from .recovery_rollout import project_queue
-from .recovery_stream import LOOKAHEAD, Queue
+from ...ik import rotation
+from ...skill import _interpolate, _quintic, compose, inverse
+from ...walking import _yaw
+from ..placement import apple_grasp_span_geometry
+from .ik import project_repair
+from .rollout import project_queue
+from .stream import LOOKAHEAD, Queue
 
 
 @dataclass

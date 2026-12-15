@@ -6,8 +6,8 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from partymimic.evokeypoint.l9 import recovery_reach as reach
-from partymimic.evokeypoint.l9.recovery_stream import LOOKAHEAD, Queue
+from partymimic.evokeypoint.l9.recovery_utils import reach
+from partymimic.evokeypoint.l9.recovery_utils.stream import LOOKAHEAD, Queue
 from partymimic.evokeypoint.skill import compose
 
 

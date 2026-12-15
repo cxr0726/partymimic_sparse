@@ -11,7 +11,7 @@ from __future__ import annotations
 import mujoco as mj
 import numpy as np
 
-from ..ik import WholeBodyIK, rotation
+from ...ik import WholeBodyIK, rotation
 
 
 def _poses(a, name):

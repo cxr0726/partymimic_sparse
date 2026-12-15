@@ -8,7 +8,7 @@ import mujoco as mj
 import numpy as np
 
 from partymimic.evokeypoint.ik import WholeBodyIK, verify_fk_packets
-from partymimic.evokeypoint.l9.recovery_ik import (
+from partymimic.evokeypoint.l9.recovery_utils.ik import (
     project_reference,
     project_repair,
     replay_fk_certificate,

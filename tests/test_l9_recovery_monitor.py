@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from partymimic.evokeypoint.l9 import recovery_monitor as rm
+from partymimic.evokeypoint.l9.recovery_utils import monitor as rm
 
 
 class LadderTest(unittest.TestCase):

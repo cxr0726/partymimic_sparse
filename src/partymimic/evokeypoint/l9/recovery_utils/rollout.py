@@ -7,12 +7,12 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..controller import Sparse5Controller
-from ..gait_metrics import interfoot_force
-from .recovery_ik import project_reference
-from .recovery_monitor import Monitor, ladder
-from .recovery_stream import EXECUTE, LOOKAHEAD, Queue, predict
-from .vla_eval import apply_chunk_handoff
+from ...controller import Sparse5Controller
+from ...gait_metrics import interfoot_force
+from ..vla_eval import apply_chunk_handoff
+from .ik import project_reference
+from .monitor import Monitor, ladder
+from .stream import EXECUTE, LOOKAHEAD, Queue, predict
 
 
 @dataclass

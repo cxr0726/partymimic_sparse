@@ -7,10 +7,10 @@ from pathlib import Path
 
 import numpy as np
 
-from .recovery_plan import changes, plan
-from .recovery_rollout import project_queue
-from .recovery_stream import LOOKAHEAD
-from .recovery_verify import save_failure, verify, write_json
+from .recovery_utils.plan import changes, plan
+from .recovery_utils.rollout import project_queue
+from .recovery_utils.stream import LOOKAHEAD
+from .recovery_utils.verify import save_failure, verify, write_json
 
 
 def handback_result(trace, stage, handback_t):
@@ -37,7 +37,7 @@ def proposals(engine, trace, skill, node, stage):
         node.t == node.monitor.milestones.get("M3")
         or not any(x.hands[1] >= 0.5 for x in trace.rows)
     ):
-        from .recovery_reach import reach
+        from .recovery_utils.reach import reach
 
         yield from reach(engine, trace, node, skill)
         return

@@ -11,7 +11,7 @@ from math import cos, radians
 import mujoco as mj
 import numpy as np
 
-from .scene import apple_center_inside_basket
+from ..scene import apple_center_inside_basket
 
 
 @dataclass(frozen=True)

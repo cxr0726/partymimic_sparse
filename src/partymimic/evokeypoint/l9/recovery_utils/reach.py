@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..ik import rotation
-from ..skill import _interpolate, compose
-from ..walking import _yaw
-from .placement import apple_grasp_span_geometry
-from .recovery_ik import _solve
-from .recovery_plan import Plan, _ease, _grasp
-from .recovery_rollout import project_queue
-from .recovery_stream import LOOKAHEAD, Queue
+from ...ik import rotation
+from ...skill import _interpolate, compose
+from ...walking import _yaw
+from ..placement import apple_grasp_span_geometry
+from .ik import _solve
+from .plan import Plan, _ease, _grasp
+from .rollout import project_queue
+from .stream import LOOKAHEAD, Queue
 
 _CLOSE = 94
 _DURATION = 150
