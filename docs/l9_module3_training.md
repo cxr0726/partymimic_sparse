@@ -89,16 +89,14 @@ mapfile -t dirs < <(.venv/bin/python -c 'import json,sys; print(*json.load(open(
 
 增量扩充时传 `--base-bundle` 指定上一包，只传新轨迹目录，保持原索引和媒体内容。可省略 `--fm-report`，或用 `--fm-cache "$run/frames"` 仅缓存每个新增案例计分时需要的四帧。在 FM 命令中传同一个 `--fm-cache` 及新增目录，可用 `--reference-report` 复用同一冻结策略与清单的校准。完成后清理图像缓存。
 
-在 OpenLambda 仓库根目录运行以下检查。本次配套提交为 `f2bcb18`。训练配置从 30k 已合并的权重启动，重新初始化 LoRA 增量和优化器，不恢复原训练步数。冻结视觉端和 merger，保留动作头。非 RTC，学习率 3e-5，全局批量 32，计划 5,000 步。启用 53 维分组加权，双腕位置 2.5、旋转 1.5、手指 8、其他 1。分组指标与验证仍用原尺度。每 500 步做内置验证，每 1,000 步保存。未开启额外仿真评估。
+### 本地核验导出的恢复数据
+
+在 OpenLambda 根目录运行。沿用 30k 的归一化统计量，检查混采比例、合法起点与监督掩码。动作通道的损失权重由 OpenLambda 训练配置决定，采样权重仅影响起点分布。
 
 ```bash
 cd "$HOME/workspace/openlambda"
-cfg=configs/lambda0/posttrain/partymimic_l9/sparse5_lora32_recovery_round1.train.json
-.venv/bin/lambda0 train --config "$cfg" --check-only
 .venv/bin/python scripts/check_sparse5_recovery.py \
   --bundle data/l9_v2_new/l9_recovery_round1 --num-workers 2 --batches 64 \
   --reference-bundle outputs/l9_v2_p1a_sparse5_posttrain_lora32/ckpt-30000/data_bundle \
   --out /tmp/l9_recovery_audit.json
-# 确定开始正式微调后执行下一行
-# .venv/bin/lambda0 train --config "$cfg"
 ```
