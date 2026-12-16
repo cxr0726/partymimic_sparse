@@ -79,6 +79,27 @@ def _grips(scene, tags):
     return loads[:3] > 0.05, loads[3:] > 0.1
 
 
+def _settled(scene, contacts, hands):
+    """A grasp-recovery fork needs supported objects, not a ballistic pass.
+
+    MuJoCo free-joint velocities are linear then angular. At 50 Hz the
+    thresholds correspond to 1 mm of travel and 0.01 rad per control tick.
+    """
+    if (
+        contacts.get("basket_table", 0.0) <= 0.05
+        or max(hands) >= 0.5
+        or max(contacts.get("apple_left", 0.0), contacts["apple_right"]) > 0.05
+    ):
+        return False
+    basket = scene.data.joint("basket_free").qvel
+    apple = scene.data.joint("apple_free").qvel
+    return (
+        np.linalg.norm(basket[:3]) <= 0.05
+        and np.linalg.norm(basket[3:]) <= 0.5
+        and np.linalg.norm(apple[:3]) <= 0.05
+    )
+
+
 class Monitor:
     """Copyable 50 Hz rollout state. Keep one instance per live branch."""
 
@@ -88,6 +109,9 @@ class Monitor:
         self._basket = scene.initial_anchors["basket"][:3].copy()
         self.stage = "basket"
         self.milestones = {}
+        # Recovery-only anchor. Never substitute it in official milestones,
+        # which also drive event timing, task acceptance and cached summaries.
+        self.stable_m3: int | None = None
         self.events = []
         self.detected = {}
         self.event = None
@@ -189,7 +213,7 @@ class Monitor:
         """The caller can also flag a shorter, externally imposed horizon."""
         return Event(int(t), self.stage, "timeout")
 
-    def step(self, scene, t, hands, foot_peak):
+    def step(self, scene, t, hands, foot_peak, *, m3_floor=0):
         """Consume one post-step state and the maximum over its four substeps."""
         t = int(t)
         self._tick = t
@@ -242,18 +266,47 @@ class Monitor:
         elif "M2" in self.milestones:
             self.stage = "carry"
 
-        self._gates = self._rollback_gates(
-            unbalanced=self.fell
+        unbalanced = (
+            self.fell
             or z < 0.35
             or up < cos(radians(55))
-            or sum(c["foot_ground_N"]) < 20,
+            or sum(c["foot_ground_N"]) < 20
+        )
+        apple_moved = da > 0.02 or abs(ah) > 0.02
+        self._gates = self._rollback_gates(
+            unbalanced=unbalanced,
             tipped=tilted or db > 0.02,
-            apple_moved=da > 0.02 or abs(ah) > 0.02,
+            apple_moved=apple_moved,
             placed=placed,
             holds_basket=grasp_b,
             holds_apple=grasp_a,
             touches_apple=held,
         )
+        # Count from the first placed tick so a genuinely settled M3 can
+        # serve immediately. A later disturbance must close the near/mid
+        # gate again without invalidating an already saved earlier fork.
+        settled = (
+            self._count(
+                "settled_placement",
+                placed
+                and not tilted
+                and not unbalanced
+                and not apple_moved
+                and _settled(scene, c, hands),
+            )
+            >= 5
+        )
+        if not settled and not self._gates["apple"]:
+            self._gates["apple"] = "basket_unsettled"
+        if self.stable_m3 is not None and self.stable_m3 < m3_floor:
+            self.stable_m3 = None
+        if (
+            self.stable_m3 is None
+            and self.stage == "apple"
+            and t + 1 >= m3_floor
+            and not self._gates["apple"]
+        ):
+            self.stable_m3 = t + 1
 
         if self.fell:
             return self._fault(t - 9, "fall")

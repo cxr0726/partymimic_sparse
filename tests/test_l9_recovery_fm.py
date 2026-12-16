@@ -52,7 +52,16 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(phase, "apple")
             np.testing.assert_array_equal(ticks, data["rgb"][:, 0, 0, 0])
 
-    def test_insufficient_calibration_cannot_pass(self):
+            cached = path / "frames.npz"
+            np.savez(cached, ticks=ticks, frames=data["rgb"])
+            state, ids, stage = fm.recovery_data(path, {"segments": [segment]}, cached)
+            np.testing.assert_array_equal(state["rgb"], data["rgb"])
+            self.assertEqual((ids, stage), (ticks, phase))
+            np.savez(cached, ticks=ticks[::-1], frames=data["rgb"])
+            with self.assertRaisesRegex(ValueError, "Cached FM ticks"):
+                fm.recovery_data(path, {"segments": [segment]}, cached)
+
+    def test_insufficient_calibration_has_no_q95(self):
         self.assertIsNone(fm.cutoff([0.1] * 19))
         self.assertIsNone(fm.cutoff([0.1] * 19 + [float("nan")]))
         self.assertAlmostEqual(fm.cutoff(list(range(20))), 18.05)
@@ -96,13 +105,30 @@ class GateTests(unittest.TestCase):
         meta = {"dataset_name": "p0", "datalist": items, "fps": 50, "embodiment_id": 1}
         (self.bundle / "train" / self.stats.name).write_text(json.dumps(meta))
 
+    def test_frozen_reference_reuse(self):
+        scores = [{"case": f"a{i}", "fm_loss_score": i} for i in range(20)]
+        r = {
+            "model": str(self.ckpt),
+            "stats_sha256": self.digest,
+            "seed": 6,
+            "k": fm.BLOCKS,
+            "noise_samples": fm.SAMPLES,
+            "calibration": {"apple": {"references": scores, "q95": -1}},
+        }
+        result = fm.reference_scores(r, self.ckpt, self.digest, 6, self.items)
+        self.assertAlmostEqual(result["apple"]["q95"], 18.05)
+        with self.assertRaises(ValueError):
+            fm.reference_scores(r, self.ckpt, self.digest, 6, self.items[::-1])
+        with self.assertRaises(ValueError):
+            fm.reference_scores(r, self.ckpt, "changed", 6, self.items)
+
     def test_bad_training_split_rejected(self):
         self.items[1]["case"] = "held"
         self.write_train(self.items)
         with self.assertRaisesRegex(ValueError, "held-out"):
             fm.reference_meta(self.bundle, self.stats)
 
-    def test_no_candidate_can_raise_threshold_or_bypass_p0(self):
+    def test_fm_outlier_stays_in_pool_but_never_bypasses_p0_or_split(self):
         paths = []
         for case in ("good", "outlier", "held", "test", "failed", "mismatch"):
             path = self.root / case
@@ -116,6 +142,7 @@ class GateTests(unittest.TestCase):
                 "stats_sha256": self.digest if case != "mismatch" else "incorrect",
             }
             (path / "metadata.json").write_text(json.dumps(md))
+            (path / "trajectory.npz").write_bytes(b"test")
             paths.append(path)
         out = self.root / "out"
         argv = [
@@ -134,12 +161,20 @@ class GateTests(unittest.TestCase):
             patch.object(fm, "FrozenFlow") as cls,
             patch.object(fm, "training_reference", return_value=("ref", [])) as ref,
             patch.object(
-                fm, "recovery_data", side_effect=lambda p, _: (p.name, [], "apple")
+                fm,
+                "recovery_data",
+                side_effect=lambda p, _: (
+                    {"name": p.name, "rgb": np.zeros(1)},
+                    [],
+                    "apple",
+                ),
             ),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             cls.return_value.score.side_effect = lambda label, *_: {
-                "fm_loss_score": 1 if label == "outlier" else 0.1
+                "fm_loss_score": 1
+                if isinstance(label, dict) and label["name"] == "outlier"
+                else 0.1
             }
             fm.main()
             self.assertEqual(ref.call_count, 20)
@@ -147,8 +182,9 @@ class GateTests(unittest.TestCase):
             self.assertEqual(report["calibration"]["apple"]["q95"], 0.1)
             self.assertEqual(
                 [r["case"] for r in fm.read_json(out / "D_corr.json")["datalist"]],
-                ["good"],
+                ["good", "outlier"],
             )
+            self.assertTrue(report["candidates"][1]["fm_above_q95"])
             self.assertEqual(cls.return_value.score.call_count, 24)
             self.train_config.write_text(json.dumps({"freeze_vlm": False}))
             with (

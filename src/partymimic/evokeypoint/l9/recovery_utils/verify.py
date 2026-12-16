@@ -29,7 +29,7 @@ def write_json(file, data):
     )
 
 
-def replay(scene, controller, poses, hands):
+def replay(scene, controller, poses, hands, *, finish=None):
     """No calls to restore, policy, IK, or teacher. Record observations before acting."""
     window = sliding_windows(poses)
     if hands.shape != (len(poses), 2) or not np.all((hands >= 0) & (hands <= 1)):
@@ -39,9 +39,11 @@ def replay(scene, controller, poses, hands):
     states, actual, proprio, objects, qpos = [], [], [], [], []
     peak = 0.0
 
-    def substep(s, _):
+    def substep(s, step):
         nonlocal peak
         peak = max(peak, interfoot_force(s, wrench))
+        if finish is not None and t >= finish[0]:
+            finish[1].observe(s, step)
 
     controller.reset()
     for t, packet in enumerate(window):
@@ -79,7 +81,15 @@ def verify(trace, case, skill, root, onnx):
         # Flatten only for a counterfactual check, never certify a changed prefix.
         poses, witness, _ = project_reference(scene, poses)
     fk = _fk_certificate_1d(scene, poses, witness)
-    stats, pack = replay(scene, Sparse5Controller(onnx, scene), poses, hands)
+    finish = None
+    if trace.spans and trace.spans[-1].get("terminal"):
+        from .terminal import Safety
+
+        finish = (trace.spans[-1]["takeover_t"], Safety())
+    stats, pack = replay(
+        scene, Sparse5Controller(onnx, scene), poses, hands, finish=finish
+    )
+    safety = {} if finish is None else finish[1].summary()
     pack["witness"] = witness
     live = np.stack([x.actual for x in trace.rows])
     d = np.abs(pack["measured"][1 : len(live) + 1] - live)
@@ -88,6 +98,7 @@ def verify(trace, case, skill, root, onnx):
     observed = replay_fk_certificate(scene, pack["qpos"], pack["measured"])
     passed = bool(
         certified_stream
+        and safety.get("ok", True)
         and stats["ok"]
         and stats["hold"] >= 10
         and fk["passed"]
@@ -97,6 +108,7 @@ def verify(trace, case, skill, root, onnx):
     )
     return {
         "p0_passed": passed,
+        **({"terminal_safety": safety} if safety else {}),
         "certified_stream": certified_stream,
         "replay": stats,
         "fk": fk,

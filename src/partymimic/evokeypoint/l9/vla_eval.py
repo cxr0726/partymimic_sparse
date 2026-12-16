@@ -166,6 +166,37 @@ class Lambda0Sparse5Client:
         action = np.frombuffer(payload, dtype=np.float32).reshape(CHUNK_FRAMES, 53).copy()
         return action, float(resp["infer_ms"]), float(resp.get("vram_gb", 0.0))
 
+    def predict_batch(self, rgb, proprio, instruction: str, *, seeds, ode_steps=10):
+        """One non-RTC query per independent simulator, in input order."""
+        if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
+            raise RuntimeError("Lambda0Sparse5Client is not started.")
+        images = np.ascontiguousarray(rgb, dtype=np.uint8)
+        state = np.asarray(proprio, dtype=np.float32)
+        batch = len(seeds)
+        if (not batch or images.ndim != 4 or images.shape[0] != batch
+                or images.shape[-1] != 3 or state.shape != (batch, 46)):
+            raise ValueError("Expected one image and a 46D state per seed")
+        _write_packet(
+            self._proc.stdin,
+            {
+                "cmd": "predict_batch",
+                "height": images.shape[1],
+                "width": images.shape[2],
+                "proprio46": state.tolist(),
+                "instruction": instruction,
+                "ode_steps": int(ode_steps),
+                "seeds": [int(s) for s in seeds],
+            },
+            payload=images.tobytes(),
+        )
+        resp, payload = _read_packet(self._proc.stdout)
+        if resp.get("status") != "ok":
+            raise RuntimeError(f"Lambda0 batch prediction error: {resp}")
+        action = np.frombuffer(payload, dtype=np.float32).reshape(batch, CHUNK_FRAMES, 53).copy()
+        if not np.isfinite(action).all():
+            raise ValueError("Non-finite teacher input from VLA")
+        return action, float(resp["infer_ms"]), float(resp.get("vram_gb", 0.0))
+
     def close(self) -> None:
         if self._proc is None:
             return

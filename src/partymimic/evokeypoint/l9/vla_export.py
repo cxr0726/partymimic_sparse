@@ -50,6 +50,36 @@ STAGE_NAMES = (
 )
 
 
+def ego_video_writer(path: Path):
+    """Shared 50 Hz encoding for full trajectories, tabletop variants and repairs."""
+    import imageio.v2 as imageio
+
+    return imageio.get_writer(
+        str(path),
+        fps=CONTROL_HZ,
+        codec="libx264",
+        quality=8,
+        macro_block_size=1,
+        pixelformat="yuv420p",
+        ffmpeg_params=["-g", "15", "-threads", "2"],
+    )
+
+
+def ego_video_feature():
+    return {
+        "dtype": "video",
+        "shape": [EGO_HEIGHT, EGO_WIDTH, 3],
+        "names": ["height", "width", "channel"],
+        "video_info": {
+            "video.fps": float(CONTROL_HZ),
+            "video.codec": "h264",
+            "video.pix_fmt": "yuv420p",
+            "video.height": EGO_HEIGHT,
+            "video.width": EGO_WIDTH,
+        },
+    }
+
+
 def _joint_groups(joint_names: Sequence[str]) -> dict[str, np.ndarray]:
     groups = {"torso": [], "arms": [], "wrists": [], "base_legs": []}
     for i, name in enumerate(joint_names):
@@ -412,17 +442,8 @@ def export_l9_episode(
     renderer = None
     writer = None
     if render_rgb:
-        import imageio.v2 as imageio
-
         renderer = mj.Renderer(scene.model, height=EGO_HEIGHT, width=EGO_WIDTH)
-        writer = imageio.get_writer(
-            str(video_path),
-            fps=CONTROL_HZ,
-            codec="libx264",
-            quality=8,
-            macro_block_size=1,
-            ffmpeg_params=["-g", "15", "-pix_fmt", "yuv420p", "-threads", "2"],
-        )
+        writer = ego_video_writer(video_path)
 
     max_pelvis_sync_err = 0.0
     try:
@@ -716,18 +737,7 @@ def export_l9_dataset(
         "proprio_dim": PROPRIO_DIM,
         "action_dim": ACTION_DIM,
         "features": {
-            VIDEO_KEY: {
-                "dtype": "video",
-                "shape": [EGO_HEIGHT, EGO_WIDTH, 3],
-                "names": ["height", "width", "channel"],
-                "video_info": {
-                    "video.fps": float(CONTROL_HZ),
-                    "video.codec": "h264",
-                    "video.pix_fmt": "yuv420p",
-                    "video.height": EGO_HEIGHT,
-                    "video.width": EGO_WIDTH,
-                },
-            },
+            VIDEO_KEY: ego_video_feature(),
             "obs.proprio": {"dtype": "float32", "shape": [RAW_PROPRIO_DIM]},
             "obs.qvel": {"dtype": "float32", "shape": [29]},
             "obs.base_ang_vel_b": {"dtype": "float32", "shape": [3]},

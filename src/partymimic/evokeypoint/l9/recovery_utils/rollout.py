@@ -12,7 +12,7 @@ from ...gait_metrics import interfoot_force
 from ..vla_eval import apply_chunk_handoff
 from .ik import project_reference
 from .monitor import Event, Monitor, ladder
-from .stream import EXECUTE, LOOKAHEAD, Queue, predict
+from .stream import EXECUTE, HANDOVER, LOOKAHEAD, Queue, predict
 
 
 @dataclass
@@ -33,6 +33,7 @@ class Sample:
     apple: np.ndarray
     basket: np.ndarray
     witness: np.ndarray | None
+    place: dict | None = None
 
 
 @dataclass
@@ -47,6 +48,7 @@ class Trace:
     before_grip: Fork | None = None
     handback: Fork | None = None
     release_t: int | None = None
+    release_rejected: bool = False
 
     def event(self):
         # A warning during a lift may be superseded by a later stable milestone.
@@ -59,7 +61,7 @@ class Trace:
         # we reach the episode limit the useful release forks have expired.
         if (
             self.release_t is not None
-            and not self.monitor.success
+            and (not self.monitor.success or self.release_rejected)
             and event.stage == "delivery"
             and event.reason == "timeout"
         ):
@@ -67,6 +69,8 @@ class Trace:
         return event
 
     def candidates(self):
+        if self.spans and self.spans[-1].get("terminal"):
+            return
         nodes = {**self.saved, **{x.t: x for x in self.ring}}
         floor = self.spans[-1]["handback_t"] if self.spans else 0
         nodes = {t: node for t, node in nodes.items() if t >= floor}
@@ -81,7 +85,16 @@ class Trace:
         ):
             grip = None
         early_slip = event.t - self.monitor.milestones.get("M2", 0) <= 60
-        for tag, t, stage in ladder(event, nodes, self.monitor.milestones):
+        milestones = self.monitor.milestones.copy()
+        # The official M3 may still be in free fall. Only a settled fork is
+        # an apple repair anchor, including when rolling back from delivery.
+        # Keep it separate from the periodic rungs, even on a 10-tick grid.
+        original = milestones.pop("M3", None)
+        stable = getattr(self.monitor, "stable_m3", None)
+        if stable in nodes:
+            milestones["M3"] = stable
+        periodic = nodes.keys() - {original, stable}
+        for tag, t, stage in ladder(event, periodic, milestones):
             # Losing the handle within the first lift window is often a
             # grasp fault. Try the pre-contact node before spending all
             # handbacks on M2 variants with the very same finger contacts.
@@ -179,8 +192,12 @@ class Engine:
     def foot(self, scene, _):
         self.peak = max(self.peak, interfoot_force(scene, self.wrench))
 
-    def execute(self, trace, queue, count, witness=None, *, capture=True):
+    def execute(
+        self, trace, queue, count, witness=None, *, capture=True, finish_observer=None
+    ):
         """Consume a frozen packet with enough unexecuted future for the next query."""
+        if trace.spans and trace.spans[-1].get("terminal"):
+            raise ValueError("Cannot extend a terminal teacher trajectory")
         if len(queue.pose) < count + LOOKAHEAD or len(queue.hands) != len(queue.pose):
             raise ValueError("Missing Sparse5 lookahead")
         if self.certify and trace.tail is not None:
@@ -199,12 +216,37 @@ class Engine:
                 raise ValueError("Short FK witness")
             witness.flags.writeable = False
         queue.seal()
+        # A partial repair can place the basket before the student resumes.
+        # In that case save the first eligible stable fork on this new suffix.
+        m3_floor = (
+            trace.spans[-1].get(
+                "independent_t", trace.spans[-1]["handback_t"] + LOOKAHEAD + HANDOVER
+            )
+            + 1
+            if trace.spans
+            else 0
+        )
+
+        def observe(scene, step):
+            self.foot(scene, step)
+            finish_observer(scene, step)
+
+        substep = self.foot if finish_observer is None else observe
         for i in range(count):
             t = len(trace.rows)
             self.peak = 0.0
             act = self.controller.act(queue.pose[i : i + LOOKAHEAD + 1])
-            self.scene.step(act, queue.hands[i], substep_observer=self.foot)
-            event = trace.monitor.step(self.scene, t, queue.hands[i], self.peak)
+            self.scene.step(act, queue.hands[i], substep_observer=substep)
+            event = trace.monitor.step(
+                self.scene, t, queue.hands[i], self.peak, m3_floor=m3_floor
+            )
+            place = None
+            if finish_observer is not None or (
+                trace.spans and trace.spans[-1].get("stage_id") == "delivery"
+            ):
+                from .delivery import placement_state
+
+                place = placement_state(self.scene)
             trace.rows.append(
                 Sample(
                     queue.pose[i],
@@ -213,6 +255,7 @@ class Engine:
                     self.scene.data.body("apple").xpos.copy(),
                     self.scene.data.body("basket").xpos.copy(),
                     None if witness is None else witness[i],
+                    place,
                 )
             )
             trace.tail = queue.tail(i + 1)
@@ -224,7 +267,10 @@ class Engine:
                     trace.before_grip = min(
                         trace.ring, key=lambda s: abs(t - 35 - s.t), default=None
                     )
-                milestone = t + 1 in trace.monitor.milestones.values()
+                milestone = (
+                    t + 1 in trace.monitor.milestones.values()
+                    or t + 1 == trace.monitor.stable_m3
+                )
                 if (t + 1) % 10 == 0 or milestone:
                     node = self.fork(trace)
                     if milestone:
@@ -243,7 +289,9 @@ class Engine:
                     # Pin just the two periodic nodes needed after delayed detection.
                     for name, tick, _ in ladder(event, [s.t for s in trace.ring], {}):
                         trace.saved[tick] = next(s for s in trace.ring if s.t == tick)
-            if trace.monitor.fell or trace.monitor.hold >= 30:
+            if trace.monitor.fell or (
+                finish_observer is None and trace.monitor.hold >= 30
+            ):
                 break
 
     def student(
@@ -258,6 +306,8 @@ class Engine:
         handback_audit=None,
     ):
         """Continue from a live node. C never consumes predictions from a failed fork."""
+        if trace.spans and trace.spans[-1].get("terminal"):
+            raise ValueError("Cannot request VLA actions after terminal delivery")
         start = len(trace.rows)
         while (
             len(trace.rows) < limit
@@ -272,6 +322,9 @@ class Engine:
                 self.seed + t // self.period,
                 trace.tail,
                 handback=handback and t == start,
+                pose_blend=trace.spans[-1].get("pose_blend")
+                if handback and t == start and trace.spans
+                else None,
                 audit=handback_audit if handback and t == start else None,
             )
             count = min(self.period, limit - t)

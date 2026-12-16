@@ -7,8 +7,8 @@ r"""Module 3 step 4. Run in the OpenLambda venv, independently of the simulator.
 Scores velocity-flow errors, never generated action MSE. Reference cutoffs are
 computed only on clean training demonstrations from the checkpoint manifest,
 grouped by the stage of the first intervention. Use all 99 training demos for
-the most stable q95. Fewer than 20 cannot resolve a 5% tail and never admit.
-Default output is diagnostic. --production also indexes eligible train recoveries
+the most stable q95. FM scores and quantiles are descriptive only.
+--production also indexes physically eligible train recoveries independently of FM
 under D_corr.json, leaving their complete physical replay files in place.
 """
 
@@ -24,10 +24,16 @@ import numpy as np
 
 HORIZON, BLOCKS, SAMPLES = 50, 4, 32
 MIN_REFERENCES = 20
+# Keep this OpenLambda-only script independent of MuJoCo and PartyMimic.
+LOOKAHEAD = 10  # Sparse5 future ticks included in the physical replay file
 
 
 def read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+class NoDiagnosticWindow(ValueError):
+    """The episode can still be used for masked training."""
 
 
 def block_starts(length: int, spans: list[tuple[int, int]]) -> list[int]:
@@ -37,16 +43,15 @@ def block_starts(length: int, spans: list[tuple[int, int]]) -> list[int]:
     previous = 0
     for a, b in spans:
         if type(a) is not int or type(b) is not int or not previous <= a < b <= length:
-            raise ValueError("invalid or overlapping [takeover_t, handback_t) spans")
+            raise ValueError("invalid or overlapping half-open repair spans")
         if b - a < HORIZON:
-            raise ValueError("repair shorter than 50 ticks cannot be certified")
+            raise NoDiagnosticWindow("repair shorter than a full FM window")
         previous = b
-    boundaries = [t for span in spans for t in span] + [length]
-    available = [
-        i for a, b in itertools.pairwise(boundaries) for i in range(a, b - HORIZON + 1)
-    ]
+    # The unsuccessful student continuations between repairs are not trained.
+    intervals = [*spans, (previous, length)]
+    available = [i for a, b in intervals for i in range(a, b - HORIZON + 1)]
     if len(available) < BLOCKS:
-        raise ValueError("not enough distinct 50-tick windows")
+        raise NoDiagnosticWindow("not enough distinct 50-tick windows")
     selected = [
         available[i]
         for i in np.linspace(0, len(available) - 1, BLOCKS).round().astype(int)
@@ -78,10 +83,10 @@ def reference_meta(bundle: Path, stats: Path) -> tuple[dict, set[str]]:
     split = manifest["datasets"][name]
     forbidden = set(manifest["validation_parents"])
     # The external rollout set includes layouts not in data_bundle at all.
-    holdout = (
-        Path(__file__).resolve().parents[2] / "manifests/humano_l9_module3_val15.json"
-    )
-    forbidden.update(row["case"] for row in read_json(holdout))
+    manifests = Path(__file__).resolve().parents[2] / "manifests"
+    for suffix in ("val15", "unseen20"):
+        holdout = manifests / f"humano_l9_module3_{suffix}.json"
+        forbidden.update(row["case"] for row in read_json(holdout))
     train = [r["episode_index"] for r in meta["datalist"]]
     if (
         train != split["train"]
@@ -102,9 +107,45 @@ def reference_meta(bundle: Path, stats: Path) -> tuple[dict, set[str]]:
     return meta, forbidden
 
 
-def recovery_data(path: Path, meta: dict) -> tuple[dict, list[int], str]:
+def recovery_starts(length: int, segments: list[dict], *, certified=False) -> list[int]:
+    """A terminal delivery ends with teacher actions and no student continuation."""
+    spans = []
+    usable = length - LOOKAHEAD if certified else length
+    for i, segment in enumerate(segments):
+        end = segment.get("handback_t")
+        terminal = segment.get("terminal", False)
+        if not isinstance(terminal, bool):
+            raise TypeError("expected a boolean terminal flag")
+        if terminal:
+            if (
+                i != len(segments) - 1
+                or segment.get("stage_id") != "delivery"
+                or "handback_t" not in segment
+                or end is not None
+                or "handback_query" in segment
+                or "independent_t" in segment
+                or segment.get("end_t") != length - LOOKAHEAD
+            ):
+                raise ValueError("invalid terminal delivery or unexpected handback")
+            # The preview is executed for P0 certification only. It is neither
+            # part of the teacher intervention nor a subsequent student phase.
+            end = segment["end_t"]
+            usable = end
+            for prior, next_span in itertools.pairwise(segments):
+                resume = prior.get("independent_t", prior.get("handback_t"))
+                if type(resume) is not int or resume >= next_span["takeover_t"]:
+                    raise ValueError("missing student continuation before next repair")
+        spans.append((segment["takeover_t"], end))
+    return block_starts(usable, spans)
+
+
+def recovery_data(path: Path, meta: dict, cache=None) -> tuple[dict, list[int], str]:
     raw_spans = meta.get("segments") or [meta]
-    spans = [(s["takeover_t"], s["handback_t"]) for s in raw_spans]
+    terminal = raw_spans[-1].get("terminal", False)
+    if "terminal" in meta and meta["terminal"] is not terminal:
+        raise ValueError("inconsistent final repair type")
+    if terminal and "handback" in meta and meta["handback"] is not (len(raw_spans) > 1):
+        raise ValueError("inconsistent handback flag for terminal delivery")
     with np.load(path / "trajectory.npz", allow_pickle=False) as z:
         poses, hands, measured, proprio = (
             z[key] for key in ("cmd", "hands", "measured", "proprio")
@@ -125,16 +166,29 @@ def recovery_data(path: Path, meta: dict) -> tuple[dict, list[int], str]:
         for p in (poses, measured)
     ):
         raise ValueError("expected unit wxyz quaternions")
-    starts = block_starts(length, spans)
-    frames = np.load(path / "rgb.npy", mmap_mode="r", allow_pickle=False)
-    if frames.shape != (length, 360, 640, 3) or frames.dtype != np.uint8:
-        raise ValueError("expected RGB uint8, one 640x360 frame per command")
+    starts = recovery_starts(
+        length, raw_spans, certified=meta.get("certified_stream", False)
+    )
+    if cache is not None:
+        with np.load(cache, allow_pickle=False) as sparse:
+            if not np.array_equal(sparse["ticks"], starts):
+                raise ValueError(
+                    "Cached FM ticks disagree with the supervision windows"
+                )
+            selected = sparse["frames"]
+    else:
+        frames = np.load(path / "rgb.npy", mmap_mode="r", allow_pickle=False)
+        if len(frames) != length:
+            raise ValueError("expected one frame per command")
+        selected = frames[starts]
+    if selected.shape != (len(starts), 360, 640, 3) or selected.dtype != np.uint8:
+        raise ValueError("expected 640x360 RGB uint8")
     data = {
         "cmd_ref_kp": poses,
         "cmd_hand": hands,
         "meas_pelvis": measured[:, 0],
         "proprio": proprio,
-        "rgb": frames[starts],
+        "rgb": selected,
     }
     stage = str(
         raw_spans[0].get(
@@ -281,6 +335,49 @@ def cutoff(scores: list[float]) -> float | None:
     return float(np.quantile(scores, 0.95))
 
 
+def reference_scores(report, model, stats_digest, seed, refs):
+    """Reuse only the same frozen anchor's clean demonstration calibration."""
+    if (
+        Path(report["model"]).resolve() != model
+        or report["stats_sha256"] != stats_digest
+        or report["seed"] != seed
+        or report["k"] != BLOCKS
+        or report["noise_samples"] != SAMPLES
+    ):
+        raise ValueError("Incompatible FM calibration anchor or scoring settings")
+    phases = {}
+    for phase, record in report["calibration"].items():
+        scores = record["references"]
+        if [s["case"] for s in scores] != [s["case"] for s in refs]:
+            raise ValueError("FM calibration split or reference order changed")
+        phases[phase] = {
+            "references": scores,
+            "q95": cutoff([s["fm_loss_score"] for s in scores]),
+        }
+    return phases
+
+
+def eligibility(result, md, forbidden, digest, production):
+    """FM describes a repair. Only provenance determines indexing after P0."""
+    q95 = result.get("q95")
+    result["fm_above_q95"] = None if q95 is None else result["fm_loss_score"] > q95
+    result["accepted"] = False
+    if (
+        md.get("split") != "train"
+        or not md.get("case")
+        or md["case"] in forbidden
+        or md.get("parent_case") in forbidden
+    ):
+        result["reason"] = "not_an_eligible_training_case"
+    elif md.get("stats_sha256") != digest:
+        result["reason"] = "missing_locked_stats"
+    elif not production:
+        result["reason"] = "diagnostic_only"
+    else:
+        result.pop("reason", None)
+        result["accepted"] = True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidates", type=Path, nargs="+")
@@ -291,6 +388,14 @@ def main():
     parser.add_argument("--data-root", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--reference-count", type=int, default=20)
+    parser.add_argument(
+        "--reference-report",
+        type=Path,
+        help="Previous FM report for the same clean training references",
+    )
+    parser.add_argument(
+        "--fm-cache", type=Path, help="Compact frame directory from export_l9_recovery"
+    )
     parser.add_argument("--seed", type=int, default=297)
     parser.add_argument("--device", default="cuda")
     parser.add_argument(
@@ -326,8 +431,12 @@ def main():
     train = meta["datalist"]
     rng = np.random.default_rng(args.seed)
     refs = [train[int(i)] for i in rng.permutation(len(train))[: args.reference_count]]
+    if args.reference_report:
+        calibration = reference_scores(
+            read_json(args.reference_report), model, digest, args.seed, refs
+        )
     for path in dict.fromkeys(p.resolve() for p in args.candidates):
-        result = {"path": str(path.resolve()), "accepted": False, "fm_passed": False}
+        result = {"path": str(path.resolve()), "accepted": False}
         records.append(result)
         try:
             md = read_json(path / "metadata.json")
@@ -338,10 +447,39 @@ def main():
                 raise ValueError("trajectory stats differ from frozen checkpoint")
             if md.get("instruction", instruction) != instruction:
                 raise ValueError("unexpected task instruction")
-            data, starts, phase = recovery_data(path, md)
+            # Bind optional diagnostics to this stream and segment description.
+            result["metadata_sha256"] = hashlib.sha256(
+                (path / "metadata.json").read_bytes()
+            ).hexdigest()
+            with (path / "trajectory.npz").open("rb") as stream:
+                result["trajectory_sha256"] = hashlib.file_digest(
+                    stream, "sha256"
+                ).hexdigest()
+            if args.fm_cache:
+                filename = args.fm_cache / (result["trajectory_sha256"] + ".npz")
+                data, starts, phase = recovery_data(path, md, filename)
+            else:
+                data, starts, phase = recovery_data(path, md)
+            result["scored_rgb_sha256"] = hashlib.sha256(
+                data["rgb"].tobytes()
+            ).hexdigest()
             result["segments"] = md.get("segments") or [
-                {"takeover_t": md["takeover_t"], "handback_t": md["handback_t"]}
+                {
+                    key: md[key]
+                    for key in (
+                        "stage_id",
+                        "takeover_t",
+                        "handback_t",
+                        "terminal",
+                        "end_t",
+                    )
+                    if key in md
+                }
             ]
+        except NoDiagnosticWindow as e:
+            result["fm_unavailable"] = str(e)
+            eligibility(result, md, forbidden, digest, args.production)
+            continue
         except (ValueError, OSError, KeyError, TypeError) as e:
             result["reason"] = str(e)
             continue
@@ -349,7 +487,9 @@ def main():
             scorer = FrozenFlow(model, stats, args.device)
         if phase not in calibration:
             scores = []
-            for item in refs:
+            for ref_index, item in enumerate(refs):
+                if ref_index % 20 == 0:
+                    print(f"Calibrating {phase}: {ref_index}/{len(refs)}", flush=True)
                 if item["tasks"] != [instruction]:
                     raise ValueError("inconsistent task in reference split")
                 example, ticks = training_reference(meta, item, args.data_root, phase)
@@ -369,30 +509,13 @@ def main():
             q95=threshold,
             **scorer.score(data, starts, instruction, args.seed),
         )
-        if threshold is None:
-            result["reason"] = "uncalibrated"
-        elif result["fm_loss_score"] > threshold:
-            result["reason"] = "above_train_q95"
-        else:
-            result["fm_passed"] = True
-            if (
-                md.get("split") != "train"
-                or not md.get("case")
-                or md["case"] in forbidden
-                or md.get("parent_case") in forbidden
-            ):
-                result["reason"] = "not_an_eligible_training_case"
-            elif md.get("stats_sha256") != digest:
-                result["reason"] = "missing_locked_stats"
-            elif not args.production:
-                result["reason"] = "diagnostic_only"
-            else:
-                result["accepted"] = True
+        eligibility(result, md, forbidden, digest, args.production)
     report = {
         "model": str(model),
         "stats_sha256": digest,
         "proxy": not anchor,
         "production": args.production,
+        "fm_policy": "diagnostic_only",
         "k": BLOCKS,
         "noise_samples": SAMPLES,
         "seed": args.seed,

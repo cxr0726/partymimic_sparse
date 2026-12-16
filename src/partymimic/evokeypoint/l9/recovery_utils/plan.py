@@ -53,7 +53,8 @@ def changes(scene, skill, rows, stage, t0):
     hands = np.stack([r.hands for r in rows])
     if stage in ("basket", "apple"):
         idx = int(stage == "apple")
-        g = _first(hands[:, idx] >= 0.5)
+        # A pulse during an earlier phase is not a grasp on this branch.
+        g = _first((np.arange(len(rows)) >= t0) & (hands[:, idx] >= 0.5))
         if g is None or g - t0 < LOOKAHEAD + 8:
             return
         anchors = scene.anchors()

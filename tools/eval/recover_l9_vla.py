@@ -12,6 +12,7 @@ import mujoco as mj
 import numpy as np
 
 from partymimic.evokeypoint.l9.recovery import Recovery
+from partymimic.evokeypoint.l9.recovery_utils.parallel import shared_rollouts
 from partymimic.evokeypoint.l9.recovery_utils.rollout import Engine
 from partymimic.evokeypoint.l9.recovery_utils.verify import (
     render_rgb,
@@ -124,11 +125,15 @@ def run_case(args, policy, case, seed):
         "instruction": DEFAULT_L9_INSTRUCTION,
         "max_steps": args.max_steps,
         "budget": args.budget,
+        "delivery_mode": "handback"
+        if args.native_archive
+        else getattr(args, "delivery_mode", "teacher"),
         "max_repairs": args.max_repairs,
         "stats_sha256": digest(args.stats),
         "onnx_sha256": digest(args.onnx),
         "hz": 50,
         "execute": args.execute,
+        "batch_inference": getattr(args, "batch_inference", False),
         "mode": "native_diagnostic" if args.native_archive else "certified_stream",
         "p0_passed": False,
         "handback": False,
@@ -159,11 +164,16 @@ def run_case(args, policy, case, seed):
                 budget=args.budget,
                 max_repairs=args.max_repairs,
                 max_steps=args.max_steps,
+                delivery_mode=meta["delivery_mode"],
             )
             meta["event"] = vars(trace.event())
             print(name, meta["event"], flush=True)
             result = rec.search(trace)
-            meta.update(handbacks=rec.calls, attempts=len(rec.attempts))
+            meta.update(
+                handbacks=rec.calls,
+                terminal_trials=rec.terminal_trials,
+                attempts=len(rec.attempts),
+            )
             if result is None:
                 # A failed search still has useful negative evidence. Keep it
                 # outside any training index, together with the attempted fork.
@@ -174,13 +184,18 @@ def run_case(args, policy, case, seed):
             else:
                 _, checks, pack = rec.best
                 meta.update(checks)
+                meta.update(result.spans[0])
+                handbacks = sum(s["handback_t"] is not None for s in result.spans)
                 meta.update(
                     segments=result.spans,
-                    **result.spans[0],
+                    terminal=result.spans[-1].get("terminal", False),
+                    accepted_handbacks=handbacks,
+                    final_stream_sha256=stream_hash(result),
                     repair_spans=[
-                        [s["takeover_t"], s["handback_t"]] for s in result.spans
+                        [s["takeover_t"], s.get("end_t", s["handback_t"])]
+                        for s in result.spans
                     ],
-                    handback=True,
+                    handback=bool(handbacks),
                     live=result.monitor.summary(),
                     outcome="p0_passed" if checks["p0_passed"] else "diagnostic_only",
                 )
@@ -214,9 +229,26 @@ def main():
     p.add_argument("--onnx", type=Path, default=Path("results/humano_a3/sparse5.onnx"))
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--cases", nargs="+")
+    p.add_argument(
+        "--workers", type=int, default=1, help="Simulators sharing one policy"
+    )
+    p.add_argument(
+        "--batch-inference",
+        action="store_true",
+        help="Group independent VLA requests. BF16 batch numerics can differ from single-query evaluation.",
+    )
+    p.add_argument(
+        "--target-passed", type=int, help="Stop after this many P0 train recoveries"
+    )
     p.add_argument("--split", choices=["train", "test"], default="test")
     p.add_argument(
         "--budget", type=int, default=5, help="VLA handback attempts per scene"
+    )
+    p.add_argument(
+        "--delivery-mode",
+        choices=("teacher", "handback"),
+        default="teacher",
+        help="Finish failed certified deliveries with WB-IK or use the legacy VLA handback",
     )
     p.add_argument("--execute", type=int, choices=[15, 25], default=15)
     p.add_argument(
@@ -241,6 +273,17 @@ def main():
     args = p.parse_args()
     if min(args.max_steps, args.budget, args.max_repairs) < 1:
         p.error("All budgets must be positive")
+    if args.workers < 1 or (args.batch_inference and args.workers < 2):
+        p.error("Use positive --workers, at least 2 with --batch-inference")
+    if args.target_passed is not None and (
+        args.target_passed < 1
+        or args.baseline_only
+        or args.split != "train"
+        or args.native_archive
+    ):
+        p.error(
+            "--target-passed requires certified train recovery and a positive count"
+        )
     args.model = args.model.resolve()
     matches = list((args.model / "data_bundle/stats").glob("*p0*.json"))
     if len(matches) != 1 or (args.stats and digest(args.stats) != digest(matches[0])):
@@ -269,7 +312,8 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     if any(args.out.iterdir()):
         p.error("Use a fresh output directory to avoid mixing runs")
-    results = []
+    results = {}
+    accepted = 0
     with Lambda0Sparse5Client(
         model=args.model,
         stats=args.stats,
@@ -281,13 +325,28 @@ def main():
         ):
             raise ValueError("Invalid worker")
         write_json(args.out / "worker.json", policy.info)
-        for name in names:
-            if (args.out / name / "metadata.json").is_file():
-                raise FileExistsError(
-                    f"Result exists for {name}. Use a separate output directory."
-                )
-            results.append(run_case(args, policy, *index[name]))
-            write_json(args.out / "summary.json", results)
+        jobs = [index[name] for name in names]
+        stream = (
+            shared_rollouts(policy, run_case, args, jobs)
+            if args.workers > 1
+            else (run_case(args, policy, *job) for job in jobs)
+        )
+        for row in stream:
+            results[row["case"]] = row
+            accepted += int(row["p0_passed"])
+            write_json(
+                args.out / "summary.json", [results[n] for n in names if n in results]
+            )
+            print(
+                f"Completed {len(results)} layouts, {accepted} verified recoveries",
+                flush=True,
+            )
+            if args.workers == 1 and accepted == args.target_passed:
+                break
+    if args.target_passed and accepted < args.target_passed:
+        raise RuntimeError(
+            f"Ran out of layouts at {accepted}/{args.target_passed} recoveries"
+        )
 
 
 if __name__ == "__main__":

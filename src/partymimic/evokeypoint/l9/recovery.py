@@ -7,10 +7,63 @@ from pathlib import Path
 
 import numpy as np
 
+from .recovery_utils.delivery import check_release, delivery, ready_to_place
 from .recovery_utils.plan import changes, plan
 from .recovery_utils.rollout import project_queue
 from .recovery_utils.stream import HANDOVER, LOOKAHEAD
 from .recovery_utils.verify import save_failure, verify, write_json
+
+
+def recovery_rungs(trace):
+    """Map saved forks to at most four executable rungs, never cross a handback.
+
+    M1 can be several hundred ticks before the left grasp. When the repair
+    horizon cannot contain both, keep the unmodified M1-to-pregrip prefix
+    and test its pre-contact fork in the M1 slot. Do not spend an extra rung.
+    """
+    if trace.spans and trace.spans[-1].get("terminal"):
+        return []
+    lower = (
+        trace.spans[-1].get(
+            "independent_t", trace.spans[-1]["handback_t"] + LOOKAHEAD + HANDOVER
+        )
+        + 1
+        if trace.spans
+        else 0
+    )
+    options = {
+        tag: (node, phase)
+        for tag, node, phase in trace.candidates()
+        if node.t >= lower and tag != "handback"
+    }
+    grip = trace.before_grip
+    if "M1" in options and grip is not None and grip.t >= lower:
+        m1, _ = options["M1"]
+        if grip.t > m1.t and not grip.monitor.gates()["basket"]:
+            close = next(
+                (
+                    t
+                    for t in range(grip.t, len(trace.rows))
+                    if trace.rows[t].hands[0] >= 0.5
+                ),
+                None,
+            )
+            if close is not None and close - m1.t > 86:
+                options.pop("M1")
+                options["pregrip"] = (grip, "basket")
+    if "M1" in options:
+        options.pop("pregrip", None)
+    selected = []
+    seen = set()
+    for tag in ("near", "mid", "M4", "M3", "M2", "M1", "pregrip"):
+        if tag not in options:
+            continue
+        node, stage = options[tag]
+        if (node.t, stage) in seen:
+            continue
+        seen.add((node.t, stage))
+        selected.append((tag, node, stage))
+    return selected
 
 
 def handback_result(trace, stage, handback_t):
@@ -33,10 +86,13 @@ def proposals(engine, trace, skill, node, stage):
         # A slower lift cannot fix navigation stalled with an intact grip.
         yield None, {"reason": "no_local_transport_target"}
         return
-    missing_close = stage == "apple" and not any(x.hands[1] >= 0.5 for x in trace.rows)
-    if stage == "apple" and (
-        node.t == node.monitor.milestones.get("M3") or missing_close
-    ):
+    if stage == "delivery" and engine.certify:
+        yield from delivery(engine, trace, node)
+        return
+    missing_close = stage == "apple" and not any(
+        x.hands[1] >= 0.5 for x in trace.rows[node.t :]
+    )
+    if stage == "apple" and (node.t == node.monitor.stable_m3 or missing_close):
         from .recovery_utils.reach import reach
         from .recovery_utils.restep import restep
 
@@ -47,7 +103,7 @@ def proposals(engine, trace, skill, node, stage):
         yield from reach(engine, trace, node, skill)
         # Only consider moving the support after exhausting the planted
         # solutions. An M3 fork still has the original apple and a free hand.
-        if node.t == node.monitor.milestones.get("M3") and engine.certify:
+        if node.t == node.monitor.stable_m3 and engine.certify:
             yield from restep(engine, trace, node, skill)
         return
     edits = list(changes(engine.scene, skill, trace.rows, stage, node.t))
@@ -68,7 +124,7 @@ def local_ready(trace, stage):
         return "M2" in m.milestones and not m.gates()["carry"]
     if stage == "apple":
         return "M4" in m.milestones and not m.gates()["delivery"]
-    # Delivery is deliberately handed back with the object still in hand.
+    # Release is permitted only from a supported, opposed grasp.
     return not m.gates()[stage]
 
 
@@ -87,12 +143,17 @@ class Recovery:
         budget=5,
         max_repairs=2,
         max_steps=1600,
+        delivery_mode="teacher",
     ):
         self.engine, self.policy, self.renderer = engine, policy, renderer
         self.skill, self.case, self.root, self.onnx = skill, case, root, onnx
         self.path = Path(directory)
         self.budget, self.max_repairs, self.max_steps = budget, max_repairs, max_steps
         self.attempts = []
+        if delivery_mode not in ("teacher", "handback"):
+            raise ValueError("Unknown delivery mode")
+        self.terminal_delivery = delivery_mode == "teacher" and engine.certify
+        self.terminal_trials = 0
         self.calls = 0
         self.best = None
 
@@ -111,19 +172,139 @@ class Recovery:
                 flush=True,
             )
 
-    def search(self, trace):
+    def _finish_delivery(self, trace):
+        """Try only forks with a supported fruit. Never request another VLA chunk."""
+        from .recovery_utils.terminal import FINISH_TICKS, Safety, finish, finish_plan
+
+        engine = self.engine
+        depth = len(trace.spans)
+        for tag, node, stage in recovery_rungs(trace):
+            if stage != "delivery":
+                continue
+            base = {
+                "stage": stage,
+                "depth": depth,
+                "event": asdict(trace.event()),
+                "rung": tag,
+                "takeover_t": node.t,
+                "terminal": True,
+            }
+            if reason := node.monitor.gates()[stage]:
+                self.log(**base, gate=1, reason=reason)
+                continue
+            for variant, (trial, audit) in enumerate(delivery(engine, trace, node)):
+                flags = dict(**base, variant=variant, plan=audit)
+                if trial is None:
+                    self.log(**flags, gate=2, reason=audit["reason"])
+                    continue
+                if node.t + trial.ticks + FINISH_TICKS + LOOKAHEAD > self.max_steps:
+                    self.log(**flags, gate=2, reason="no_terminal_horizon")
+                    continue
+                candidate = engine.restore(trace, node)
+                approach = Safety()
+                engine.execute(
+                    candidate,
+                    trial.queue,
+                    trial.ticks,
+                    trial.witness,
+                    capture=False,
+                    finish_observer=approach.observe,
+                )
+                flags["approach"] = approach.summary(require_upright=False)
+                if approach.basket > 0.05 or approach.table > 1:
+                    self.log(**flags, gate=3, reason="approach_collision")
+                    continue
+                if not local_ready(candidate, stage):
+                    self.log(
+                        **flags,
+                        gate=3,
+                        reason="local_predicate",
+                        predicates=candidate.monitor.gates(),
+                    )
+                    continue
+                placement = ready_to_place(engine.scene, candidate)
+                flags["placement"] = placement
+                if not placement["ok"]:
+                    self.log(**flags, gate=3, reason="not_over_opening")
+                    continue
+                held = engine.fork(candidate)
+                for path in (
+                    {},
+                    {"early_left": False},
+                    {"outward": 0.155, "back": 0.055, "lift": 0.0},
+                    {"outward": 0.075, "back": 0.085, "lift": -0.04},
+                ):
+                    engine.restore(candidate, held)
+                    motion, info = finish_plan(engine.scene, held, **path)
+                    options = dict(**flags, motion=info)
+                    if motion is None:
+                        self.log(**options, gate=2, reason=info["reason"])
+                        continue
+                    self.terminal_trials += 1
+                    branch, outcome = finish(engine, candidate, held, motion)
+                    if not outcome["ok"]:
+                        self.log(
+                            **options,
+                            gate=3,
+                            reason="terminal_predicate",
+                            finish=outcome,
+                        )
+                        # Changing the withdrawal cannot fix an earlier missed release.
+                        if not outcome["release"]["ok"]:
+                            break
+                        continue
+                    span = dict(
+                        stage_id=stage,
+                        terminal=True,
+                        takeover_t=node.t,
+                        handback_t=None,
+                        rung=tag,
+                        variant=variant,
+                        method=audit["method"],
+                        placement=placement,
+                        withdraw_delta_m=info["withdraw_delta_m"],
+                        **outcome,
+                    )
+                    branch.spans.append(span)
+                    checks, pack = verify(
+                        branch, self.case, self.skill, self.root, self.onnx
+                    )
+                    self.log(
+                        **options,
+                        finish=outcome,
+                        status="terminal" if checks["p0_passed"] else "rollback",
+                        **checks,
+                    )
+                    if checks["p0_passed"]:
+                        save_failure(
+                            self.path / "D_f" / f"fork_{depth}", trace, node, stage
+                        )
+                        self.best = (branch, checks, pack)
+                        return branch
+        return None
+
+    def search(self, trace, *, branch_limit=None):
         """Depth-first by rung, never backtrack across a committed student segment."""
-        if len(trace.spans) >= self.max_repairs or self.calls >= self.budget:
+        ceiling = (
+            self.budget if branch_limit is None else min(self.budget, branch_limit)
+        )
+        if len(trace.spans) >= self.max_repairs:
+            return None
+        if self.terminal_delivery and trace.monitor.stage == "delivery":
+            return self._finish_delivery(trace)
+        if self.calls >= ceiling:
             return None
         e = self.engine
         depth = len(trace.spans)
-        for tag, node, stage in trace.candidates():
-            if trace.spans and (
-                node.t - trace.spans[-1]["handback_t"] < LOOKAHEAD + HANDOVER + 1
-            ):
-                # Never count an interrupted handback with no independent
-                # student control before the next intervention.
-                continue
+        rungs = recovery_rungs(trace)
+        for index, (tag, node, stage) in enumerate(rungs):
+            # Reserve one call for each still-eligible earlier fork. A
+            # single locally plausible but unsuccessful edit must not
+            # consume the entire search before causal alternatives run.
+            reserve = sum(not n.monitor.gates()[s] for _, n, s in rungs[index + 1 :])
+            call_limit = max(self.calls + 1, ceiling - reserve)
+            if self.calls >= ceiling:
+                return None
             base = {
                 "rung": tag,
                 "takeover_t": node.t,
@@ -138,11 +319,14 @@ class Recovery:
             for variant, (trial, audit) in enumerate(
                 proposals(e, trace, self.skill, node, stage)
             ):
-                if self.calls >= self.budget:
-                    return None
+                if self.calls >= call_limit:
+                    break
                 flags = dict(**base, variant=variant, plan=audit)
                 if trial is None:
                     self.log(**flags, gate=2, reason=audit["reason"])
+                    continue
+                if node.t + trial.ticks + LOOKAHEAD + HANDOVER >= self.max_steps:
+                    self.log(**flags, gate=2, reason="no_independent_horizon")
                     continue
                 step_ticks = audit.get("restep_ticks", 0)
                 if not (
@@ -165,8 +349,8 @@ class Recovery:
                 # Retry from the exact post-IK node. The short extension
                 # consumes the remaining planned motion, never a failed C.
                 for extra in (0, 18):
-                    if self.calls >= self.budget:
-                        return None
+                    if self.calls >= call_limit:
+                        break
                     branch = e.restore(candidate, hb)
                     if extra:
                         if len(branch.rows) + extra - node.t - step_ticks > 150:
@@ -196,8 +380,22 @@ class Recovery:
                     ):
                         self.log(**flags, gate=3, reason="opening_already_committed")
                         break
+                    if stage == "delivery" and e.certify:
+                        flags["placement"] = ready_to_place(e.scene, branch)
+                        if not flags["placement"]["ok"]:
+                            self.log(
+                                **flags,
+                                gate=3,
+                                extension=extra,
+                                reason="not_over_opening",
+                            )
+                            continue
                     handback = len(branch.rows)
-                    if handback + LOOKAHEAD + HANDOVER >= self.max_steps:
+                    # Following a lateral detour the new pose prediction can
+                    # accelerate a still-grasped fruit during release. Blend
+                    # the body longer without delaying the student's fingers.
+                    blend = 15 if audit.get("method") == "around_post" else HANDOVER
+                    if handback + LOOKAHEAD + blend >= self.max_steps:
                         break
                     span = {
                         "stage_id": stage,
@@ -207,7 +405,8 @@ class Recovery:
                         "variant": variant,
                         "extension": extra,
                         "method": audit.get("method", stage),
-                        "independent_t": handback + LOOKAHEAD + HANDOVER,
+                        "pose_blend": blend,
+                        "independent_t": handback + LOOKAHEAD + blend,
                     }
                     if step_ticks:
                         span["step_end_t"] = node.t + step_ticks
@@ -237,6 +436,11 @@ class Recovery:
                         raise RuntimeError("Missing fresh VLA query at handback")
                     span["handback_query"] = query
                     status = handback_result(branch, stage, handback)
+                    if stage == "delivery" and e.certify:
+                        span["placement"] = flags["placement"]
+                        span["release"] = check_release(branch.rows, handback)
+                        if not span["release"]["ok"]:
+                            status = "rollback"
                     if len(branch.rows) <= span["independent_t"]:
                         status = "rollback"
                     detail = dict(
@@ -248,6 +452,7 @@ class Recovery:
                         student=branch.monitor.summary(),
                         student_ticks=len(branch.rows) - handback,
                         handback_query=query,
+                        release=span.get("release"),
                     )
                     if status == "solved":
                         checks, pack = verify(
@@ -260,10 +465,34 @@ class Recovery:
                             )
                             self.best = (branch, checks, pack)
                             return branch
-                        continue
-                    self.log(**detail)
+                        # A short-lived goal after a grasp repair can be
+                        # undone by a hook or bounce in the terminal preview.
+                        # Retry the failed release from the same student path.
+                        if not (
+                            self.terminal_delivery
+                            and branch.monitor.stage == "delivery"
+                            and branch.release_t is not None
+                            and checks["replay"]["hold"] < 10
+                        ):
+                            continue
+                        branch.release_rejected = True
+                        status = "partial"
+                    else:
+                        self.log(**detail)
+                    if (
+                        stage == "delivery"
+                        and e.certify
+                        and status == "rollback"
+                        and abs(flags["placement"]["xyz_m"][0]) < 0.075
+                    ):
+                        # Another 18 stationary ticks do not move the hand
+                        # away from the handle. Try another reach instead.
+                        break
                     if status == "partial":
-                        result = self.search(branch)
+                        # A second repair belongs to this same branch. It
+                        # must not spend the calls reserved for other rungs
+                        # of the original fault.
+                        result = self.search(branch, branch_limit=call_limit)
                         if result is not None:
                             save_failure(
                                 self.path / "D_f" / f"fork_{depth}", trace, node, stage

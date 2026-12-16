@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Generate a strictly bounded, MuJoCo t=0 basket-visible L-9 ep2 candidate manifest.
 
 Every generated layout:
@@ -6,7 +5,7 @@ Every generated layout:
   2. Stays strictly within the moderate randomization envelope of the 31 validated
      L-9 layouts (never exceeding the 31-layout min/max bounds).
   3. Guarantees >= 0.18 m air gap between the ground basket and the table edge,
-     >= 0.45 m robot-to-basket spawn distance, and zero non-ground initial contacts.
+     >= 0.48 m robot-to-basket spawn distance, and only expected support contacts.
   4. Passes exact MuJoCo t=0 head-camera (`ego`, 640x360) visibility checks:
      - Robot-to-basket bearing in robot heading frame |bearing| <= 30 deg
      - Basket center projects inside [96, 544] x [48, 312] with z in [0.6, 2.2] m
@@ -120,34 +119,14 @@ def _robot_to_basket_bearing_deg(spawn_root: np.ndarray, basket_pose: np.ndarray
     return float(np.rad2deg(np.arctan2(cross, dot)))
 
 
-def _update_scene_in_place(
-    scene: L9Scene,
-    table_bid: int,
-    anchors: dict[str, np.ndarray],
-    spawn_root: np.ndarray,
-    initial_joint_pos: np.ndarray,
-    initial_hand: np.ndarray,
-) -> None:
-    scene.model.body_pos[table_bid] = anchors["table"][:3]
-    scene.model.body_quat[table_bid] = anchors["table"][3:7]
-    scene.initial_anchors["table"] = anchors["table"].copy()
-    scene.initial_anchors["basket"] = anchors["basket"].copy()
-    scene.initial_anchors["apple"] = anchors["apple"].copy()
-    scene.reset(spawn_root, initial_joint_pos, initial_hand, np.zeros(6), np.zeros(29))
-
-
 def _has_forbidden_initial_contact(scene: L9Scene) -> bool:
-    d = scene.data
-    for i in range(d.ncon):
-        c = d.contact[i]
-        p1 = scene.geom_part[c.geom1]
-        p2 = scene.geom_part[c.geom2]
-        pair = {p1, p2}
-        # Allow ground-foot, ground-basket, table-apple contacts only
-        if pair in ({"ground", "foot"}, {"ground", "basket"}, {"table", "apple"}):
-            continue
-        # Any robot contact with basket/table/self is forbidden at spawn
-        if "basket" in pair or "table" in pair or "apple" in pair:
+    """L9Scene uses (part_id, side_or_body) tuples, not object names alone."""
+    for contact in scene.data.contact:
+        pair = {
+            "foot" if part == 5 else name
+            for part, name in (scene.geom_part[g] for g in contact.geom)
+        }
+        if pair not in ({"world", "foot"}, {"world", "basket"}, {"table", "apple"}):
             return True
     return False
 
@@ -161,7 +140,10 @@ def generate_manifest(
     preview_path: Path | None = None,
     min_basket_px: int = 1600,
     max_bearing_deg: float = 30.0,
+    case_prefix: str = "ep2_vla",
 ) -> dict[str, Any]:
+    if not case_prefix.replace("_", "").replace("-", "").isalnum():
+        raise ValueError("Invalid case prefix")
     skill_path = data_root / "skills/episode_000002.json"
     if not skill_path.exists():
         parquet = data_root / f"train/long/{TASK}/data/chunk-000/episode_000002.parquet"
@@ -175,7 +157,6 @@ def generate_manifest(
     # Instantiate one reusable L9Scene + segmentation renderer for fast exact t=0 checking
     demo_anchors = {k: np.asarray(v, dtype=float) for k, v in initial["anchors"].items()}
     scene = L9Scene(data_root, demo_anchors, table_size=table_size)
-    table_bid = scene.model.body("table").id
     basket_bid = scene.model.body("basket").id
     basket_gids = np.array(
         [i for i in range(scene.model.ngeom) if scene.model.geom_bodyid[i] == basket_bid],
@@ -254,7 +235,8 @@ def generate_manifest(
                 stats["rejected_bearing"] += 1
                 continue
 
-            _update_scene_in_place(scene, table_bid, anchors, spawn_root, init_q, init_hand)
+            scene.set_layout(anchors)
+            scene.reset(spawn_root, init_q, init_hand, np.zeros(6), np.zeros(29))
             if _has_forbidden_initial_contact(scene):
                 stats["rejected_contact"] += 1
                 continue
@@ -282,7 +264,7 @@ def generate_manifest(
                 continue
 
             idx = len(accepted) + 1
-            case_name = f"ep2_vla_{idx:04d}"
+            case_name = f"{case_prefix}_{idx:04d}"
             entry = {
                 "case": case_name,
                 "episode": 2,
@@ -332,6 +314,8 @@ def generate_manifest(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case-prefix", default="ep2_vla")
+    parser.add_argument("--no-preview", action="store_true")
     parser.add_argument("--count", type=int, default=120)
     parser.add_argument("--seed", type=int, default=20261209)
     parser.add_argument("--data-root", type=Path, default=Path("data/humano_l9"))
@@ -351,7 +335,8 @@ def main() -> None:
         seed=args.seed,
         data_root=args.data_root,
         out_path=args.out,
-        preview_path=args.preview,
+        preview_path=None if args.no_preview else args.preview,
+        case_prefix=args.case_prefix,
     )
     print(json.dumps(summary, indent=2))
 

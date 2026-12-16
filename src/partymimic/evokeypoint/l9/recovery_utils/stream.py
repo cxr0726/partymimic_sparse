@@ -29,17 +29,25 @@ class Queue:
     def tail(self, n):
         return Queue(self.pose[n:], self.hands[n:])
 
-    def splice(self, incoming, blend=8, lock=LOOKAHEAD):
+    def splice(self, incoming, blend=8, lock=LOOKAHEAD, *, pose_blend=None):
         """Lock shared poses, then ease between moving paths (zero end slopes)."""
-        n = lock + blend
-        if min(len(self.pose), len(incoming.pose)) < n or blend < 2:
+        pose_blend = blend if pose_blend is None else pose_blend
+        n = lock + max(blend, pose_blend)
+        if min(len(self.pose), len(incoming.pose)) < n or min(blend, pose_blend) < 2:
             raise ValueError("Insufficient overlap for a committed lookahead and seam")
         p, h = incoming.pose.copy(), incoming.hands.copy()
         p[:lock], h[:lock] = self.pose[:lock], self.hands[:lock]
-        u = np.linspace(0, 1, blend)
-        w = (u**3 * (10 + u * (-15 + 6 * u)))[:, None]
-        p[lock:n] = _interpolate(self.pose[lock:n], p[lock:n], w[..., None])
-        h[lock:n] = self.hands[lock:n] * (1 - w) + h[lock:n] * w
+
+        def weight(length):
+            u = np.linspace(0, 1, length)
+            return (u**3 * (10 + u * (-15 + 6 * u)))[:, None]
+
+        body = slice(lock, lock + pose_blend)
+        fingers = slice(lock, lock + blend)
+        w = weight(blend)
+        alpha = w if pose_blend == blend else weight(pose_blend)
+        p[body] = _interpolate(self.pose[body], p[body], alpha[..., None])
+        h[fingers] = self.hands[fingers] * (1 - w) + h[fingers] * w
         return Queue(p, h)
 
     def seal(self):
@@ -47,7 +55,9 @@ class Queue:
         self.pose.flags.writeable = self.hands.flags.writeable = False
 
 
-def predict(scene, renderer, policy, seed, tail, *, handback=False, audit=None):
+def predict(
+    scene, renderer, policy, seed, tail, *, handback=False, audit=None, pose_blend=None
+):
     renderer.update_scene(scene.data, camera="ego")
     rgb, proprio = renderer.render(), extract_live_proprio46(scene)
     labels, _, _ = policy.predict(
@@ -77,5 +87,5 @@ def predict(scene, renderer, policy, seed, tail, *, handback=False, audit=None):
     )
     new = Queue(pose, hands)
     if tail is not None:
-        new = tail.splice(new, blend=HANDOVER if handback else 4)
+        new = tail.splice(new, blend=HANDOVER if handback else 4, pose_blend=pose_blend)
     return new, labels

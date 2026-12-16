@@ -325,7 +325,9 @@ def _upper_audit(scene, target, projected, witness, gap, active, *, locked=0):
     }
 
 
-def project_upper_queue(scene, nominal, locked_q, ticks, *, start_qpos=None):
+def project_upper_queue(
+    scene, nominal, locked_q, ticks, *, start_qpos=None, elbow_out=False
+):
     """Certify an apple repair in command coordinates, preserving the prefix.
 
     Only rows [LOOKAHEAD, ticks + LOOKAHEAD) are solved. Return the complete
@@ -350,6 +352,12 @@ def project_upper_queue(scene, nominal, locked_q, ticks, *, start_qpos=None):
         raise ValueError("Expected a finite full MuJoCo start_qpos")
     seed[scene.root_qadr : scene.root_qadr + 7] = locked_q[-1, :7]
     seed[scene.q_indices] = locked_q[-1, 7:]
+    if elbow_out:
+        # Select the elbow-out branch of the redundant arm. Only bias the
+        # initial iterate, never change a locked row or the desired wrist.
+        # The final speed certificate still starts at the true locked pose.
+        joint = scene.model.joint("right_shoulder_yaw_joint")
+        seed[joint.qposadr.item()] += 0.08
     stop = ticks + LOOKAHEAD
     guard = {}
     pose[LOOKAHEAD:stop], q, gap = _solve(
