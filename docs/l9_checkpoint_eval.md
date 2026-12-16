@@ -1,8 +1,24 @@
 # L-9 训练中同步闭环评估
 
-服务器使用 PartyMimic 的 `remote_deploy` 和 OpenLambda 的 `dev`。本地在 `speed-up` 继续开发，完成复验后再更新部署分支。两个仓库使用各自的 Python 环境。
+## 默认协议为严格 50/25
 
-## 首次部署
+服务器使用 PartyMimic 的 `remote_deploy` 和 OpenLambda 的 `dev`。按照 [Round 1 部署与训练指南](../tools/deploy/l9_round1/README.md) 更新、检查和启动。原来的仿真资源可以复用。`speed-up` 用于本地采集和恢复开发。
+
+`tools/eval/eval_l9_checkpoint.py` 默认选择 `strict25`。原 30k 基座和恢复混训检查点均使用 50 Hz 控制，每次预测 50 帧，执行 25 帧，锁定前瞻 10 帧并用 4 帧衔接。全身 IK 仅投影新下发的参考。全程由模型自主执行，无教师修复。默认按顺序分组报告验证布局 `val15`、训练布局 `train50` 和训练片段 `p1a25`。`unseen20` 用于选定检查点之后的独立复测。
+
+- `successes` 统计未摔倒且曾连续 10 拍满足放篮和苹果入篮的轨迹，`still_success_at_end` 另计末尾仍满足条件的数量。
+- 每组使用固定起点、顺序和查询种子。放篮后片段先恢复完整物理状态和跟踪器历史，指令队列从空开始。默认完整轨最多 1600 拍，片段最多 450 拍。
+- 两种协议的结果分开保存。手动运行时用新的 `--output` 目录，自动训练回调位于本轮输出目录下的 `vla_eval`。不能将两种协议的成功率直接对比。
+
+## 历史 50/15 协议
+
+以下命令仅适用于旧的两组数据和 75 个训练起点。请在独立终端先设置以下变量，或直接调用 `tools/eval/eval_l9_checkpoint_legacy.py`。退出旧实验终端或运行 `unset L9_EVAL_PROTOCOL` 即恢复默认。请勿在本轮恢复混训中设置 `legacy15`。
+
+```bash
+export L9_EVAL_PROTOCOL=legacy15
+```
+
+### 旧版首次部署
 
 以下命令从已安装好训练环境的 OpenLambda 根目录运行。将单独提供的 `l9_eval_runtime.tar.gz` 和 `l9_eval_runtime.sha256` 上传到服务器主目录。服务器需要可用的 NVIDIA 驱动、EGL 和 uv。
 
@@ -32,7 +48,7 @@ MUJOCO_GL=egl .venv/bin/python tools/eval/eval_l9_checkpoint.py \
 
 不需要下载完整 HUMANO、原始控制器 PT、整轨示范或采集搜索日志。运行包与训练数据独立于 Git。OpenLambda 的训练进程保留模型和优化器，评估会再加载一份检查点。请为推理、CUDA 上下文和渲染留出显存。本地 10k 权重测试的推理进程 PyTorch 峰值约 4.6 GiB，未包含训练进程和渲染开销。
 
-## 启动与查看
+### 旧版启动与查看
 
 ```bash
 cd "$L9_OPENLAMBDA_ROOT"
@@ -64,7 +80,7 @@ grep 'train/' "$out/vla_eval/eval.log"
 
 完整轨迹按训练布局从地面篮子开始。P1-A 用训练元数据的母布局、苹果局部偏移、切点和变体 ID。导出的 Parquet 缺少完整的物体速度、求解器状态和 Sparse5 历史，因此快照由原采集记录一次性生成。离线生成时逐值检查 46 维本体、关节速度和六关键点。评估时恢复 MuJoCo 状态和控制历史，核对桌子、苹果、篮子及机器人姿态。第一条指令完全由待评模型查询得到，动作队列从空开始。快照没有后续动作标签，首帧之后无需教师数据。
 
-## 中断与复验
+### 旧版中断与复验
 
 遇到进程异常、缺少资产或超过两小时限时，日志标记 `INCOMPLETE`，保留已完成的局并继续训练。重新从该检查点续训或手动执行下列命令会补齐缺失局。权重、控制器、起点或面板不符会拒绝混用旧结果。完整结束的检查点不会重复推理。
 
@@ -77,7 +93,7 @@ model="$PWD/outputs/l9_v2_p1a_sparse5_posttrain_freeze_vlm/ckpt-10000"
 
 手动命令附加 `--smoke` 可各跑一局，结果独立保存在 `vla_eval/smoke`。更换评估协议时请指定新 `--output`。若两仓库不是同级目录，请在训练环境中保留两个根目录环境变量。可选 `L9_PARTYMIMIC_PYTHON` 指向模拟器 Python，`L9_EVAL_DEVICE` 指向可见的推理设备。使用多 GPU 服务器时按实际 EGL 枚举设置 `MUJOCO_EGL_DEVICE_ID`。
 
-## 仅在采集机重建首帧
+### 仅在采集机重建首帧
 
 针对 2026-12-12 这一批保留了完整一维参考的变体，在 PartyMimic 根目录执行。使用其他采集批次时应重新生成并核对快照。
 

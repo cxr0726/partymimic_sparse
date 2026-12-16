@@ -1,7 +1,15 @@
-"""Synchronous L-9 closed-loop checkpoint evaluation, with resumable per-case logs."""
+"""Synchronous strict 50/25 autonomous evaluation for L9 Round 1.
+
+The original 75 training starts are fixed at seed 297, matching the legacy 50/15 panel.
+The validation and final-test groups use the module 3 manifest order and seeds.
+"""
+
+from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
+import json
 import os
 import time
 from pathlib import Path
@@ -10,122 +18,328 @@ os.environ.setdefault("MUJOCO_GL", "egl")
 
 import mujoco as mj
 
-from partymimic.evokeypoint.controller import Sparse5Controller
-from partymimic.evokeypoint.l9.checkpoint_eval import make_panel, read, run_panel, save, sha256
+from partymimic.evokeypoint.l9.strict_eval.rollout import Engine
 from partymimic.evokeypoint.l9.vla_eval import (
     Lambda0Sparse5Client,
     build_l9_scene_from_case,
     restore_p1a_start,
 )
 
-REPO = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[2]
+# Only non-Git assets may come from a previous evaluation installation.
+RUNTIME = Path(os.environ.get("L9_RUNTIME_ROOT") or ROOT).expanduser().resolve()
+DATA = RUNTIME / "data/humano_l9"
+ONNX = RUNTIME / "results/humano_a3/sparse5.onnx"
+MANIFESTS = ROOT / "manifests"
+SKILL = DATA / "skills/episode_000002.json"
 
 
-def preflight(panel, root, onnx):
-    skill = read(root / "skills/episode_000002.json")
-    # Exercise the actual renderer, model and both reset paths before a long training run.
-    for item in panel:
-        case = item["case"]
-        scene, _ = build_l9_scene_from_case(skill, case, root)
-        controller = Sparse5Controller(onnx, scene)
-        if "p1a" in case:
-            restore_p1a_start(scene, controller, case, root)
-        with mj.Renderer(scene.model, 360, 640) as renderer:
-            renderer.update_scene(scene.data, camera="ego")
-            if not renderer.render().any():
-                raise RuntimeError("Empty ego image")
-    print(f"OK: {len(panel)} train cases, Sparse5, P1-A states, EGL 640x360")
+def load(path):
+    return json.loads(path.read_text())
 
 
-def pin(path, data):
-    if path.exists() and read(path) != data:
-        raise ValueError(f"Evaluation inputs changed. Use a separate --output: {path}")
-    save(path, data)
+def save(path, value):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
+    tmp.replace(path)
 
 
-def evaluate(args, panel, stats, out, log):
-    model = args.model
-    state = read(model / "state.json")
+def sha(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def fixed_panel():
+    """Match the original two train groups and the separate Module 3 holdouts."""
+    episodes = []
+    for name, count, offset in (
+        ("train50", 50, 0),
+        ("p1a25", 25, 50),
+        ("val15", 15, 0),
+        ("unseen20", 20, 0),
+    ):
+        cases = load(MANIFESTS / f"humano_l9_module3_{name}.json")
+        if len(cases) != count:
+            raise ValueError(f"Unexpected size for {name}")
+        for i, original in enumerate(cases, 1):
+            case = dict(original)
+            if name == "train50":
+                case.pop("t0_visibility", None)
+            if (
+                case["episode"] != 2
+                or ("p1a" in case) != (name == "p1a25")
+                or Path(case["case"]).name != case["case"]
+            ):
+                raise ValueError(f"Invalid {name} case: {case}")
+            episodes.append(
+                {
+                    "case": case,
+                    "group": name,
+                    "seed_base": (i + offset) * 10000,
+                    "max_steps": 450 if name == "p1a25" else 1600,
+                }
+            )
+    if len({r["case"]["case"] for r in episodes}) != len(episodes):
+        raise ValueError("Overlapping evaluation cases")
+    return {
+        "stats": "humano_l9_ep2_sparse5_v2_p0_100.json",
+        "sha256": "ea4d42415520219a967085ff8eee637bd5e9e9218e8db561e252122f7c7c7fe6",
+        "episodes": episodes,
+    }
+
+
+def prepare(row):
+    scene, _ = build_l9_scene_from_case(load(SKILL), row["case"], DATA)
+    engine = Engine(scene, ONNX, seed=row["seed_base"])
+    trace = engine.start()
+    if row["group"] == "p1a25":
+        # Restore the complete control history *after* start() resets the tracker.
+        restore_p1a_start(scene, engine.controller, row["case"], DATA)
+    return engine, trace
+
+
+def check_bundle(path, panel):
+    stats = path / "stats" / panel["stats"]
+    if sha(stats) != panel["sha256"]:
+        raise ValueError(f"Unexpected normalization: {stats}")
+    anchor = load(stats)
+    anchor.pop("dataset_name")
+    for sibling in (path / "stats").glob("*.json"):
+        other = load(sibling)
+        other.pop("dataset_name")
+        if other != anchor:
+            raise ValueError(f"Normalization mismatch in {sibling}")
+    meta = load(path / "manifest.json")
+    originals = set(anchor["training_episodes"])
+    names = set(meta["datasets"])
+    if names not in (originals, originals | {"l9_recovery"}):
+        raise ValueError("Expected original split or the same split plus recovery")
+    training = set()
+    for ds in names:
+        if ds in originals and sorted(meta["datasets"][ds]["train"]) != sorted(
+            anchor["training_episodes"][ds]
+        ):
+            raise ValueError(f"Train split changed for {ds}")
+        rows = load(path / "train" / f"{ds}.json")["datalist"]
+        if sorted(x["episode_index"] for x in rows) != sorted(
+            meta["datasets"][ds]["train"]
+        ):
+            raise ValueError(f"Wrong index list for {ds}")
+        training.update(x["case"] for x in rows)
+    for row in panel["episodes"]:
+        case = row["case"]["case"]
+        if (case in training) != (row["group"] in ("train50", "p1a25")):
+            raise ValueError(f"Train/holdout mismatch for {case}")
+    return stats
+
+
+class AuditPolicy:
+    """Record fingerprints, not frames, to localize stochastic differences."""
+
+    def __init__(self, client):
+        self.client = client
+        self.queries = []
+
+    def predict(self, rgb, state, prompt, *, seed, ode_steps):
+        out = self.client.predict(rgb, state, prompt, seed=seed, ode_steps=ode_steps)
+        self.queries.append(
+            dict(
+                seed=int(seed),
+                **{
+                    name: hashlib.sha256(v.tobytes()).hexdigest()
+                    for name, v in zip(
+                        ("rgb", "state", "command"), (rgb, state, out[0]), strict=True
+                    )
+                },
+            )
+        )
+        return out
+
+
+def run(args):
+    panel = fixed_panel()
+    selected = args.groups.split(",")
+    if len(set(selected)) != len(selected) or not set(selected) <= {
+        r["group"] for r in panel["episodes"]
+    }:
+        raise ValueError("Expected groups from val15,train50,p1a25,unseen20")
+    rows = [row for g in selected for row in panel["episodes"] if row["group"] == g]
+    stats = check_bundle(args.check_bundle or args.model / "data_bundle", panel)
+    if args.check_bundle:
+        for i, row in enumerate(rows, 1):
+            engine, _ = prepare(row)
+            with mj.Renderer(engine.scene.model, 360, 640) as renderer:
+                renderer.update_scene(engine.scene.data, camera="ego")
+                if not renderer.render().any():
+                    raise ValueError(f"Blank image at {i}")
+            if i % 10 == 0:
+                print("Checked", i, flush=True)
+        print("Ready", len(rows), "starts, strict 50/25")
+        return
+    state = load(args.model / "state.json")
     if (
         state["rtc_max_delay"]
         or state["num_actions"] != 50
-        or model.name != f"ckpt-{state['global_step']}"
+        or args.model.name != f"ckpt-{state['global_step']}"
     ):
-        raise ValueError("Expected a completed 50-frame non-RTC checkpoint")
-    weights = sorted(model.glob("model*.safetensors"))
-    if not weights:
-        raise FileNotFoundError(f"No weights under {model}")
-    pin(out / "panel.json", {"seed": args.seed, "episodes": panel})
-    directory = out / model.name
-    directory.mkdir(exist_ok=True)
-    log(f"\n=== {model.name} train | seed={args.seed} | {len(panel)} cases | 50/15 ===")
-    pin(
-        directory / "inputs.json",
-        {
-            "weights": {p.name: sha256(p) for p in weights},
-            "skill": sha256(args.data_root / "skills/episode_000002.json"),
-            "stats": sha256(stats),
-            "onnx": sha256(args.onnx),
-            "yaml": sha256(args.onnx.with_suffix(".yaml")),
-            "starts": {p.name: sha256(p) for p in starts(panel, args.data_root)},
+        raise ValueError("Use a published, non-RTC, 50-frame checkpoint")
+    if args.smoke:
+        rows = [next(r for r in rows if r["group"] == g) for g in selected]
+        args.output = args.output / "smoke"
+    if (args.output / "panel.json").exists():
+        raise ValueError(
+            "Found a legacy 50/15 panel. Choose a separate strict 50/25 output."
+        )
+    out = args.output / args.model.name
+    out.mkdir(parents=True, exist_ok=True)
+    pinned = {
+        "protocol": "strict50/25_L10_blend4_FK_ode10",
+        "teacher": False,
+        "groups": selected,
+        "smoke": args.smoke,
+        "stats": sha(stats),
+        "panel": hashlib.sha256(json.dumps(panel, sort_keys=True).encode()).hexdigest(),
+        "model": {p.name: sha(p) for p in args.model.glob("model*.safetensors")},
+        "onnx": sha(ONNX),
+        "yaml": sha(ONNX.with_suffix(".yaml")),
+        "skill": sha(SKILL),
+        "snapshots": {
+            r["case"]["case"]: sha(DATA / "p1a_starts" / (r["case"]["case"] + ".npz"))
+            for r in rows
+            if r["group"] == "p1a25"
         },
-    )
-    if (directory / "summary.json").exists():
-        log(f"{model.name} already complete")
-        return
-    t0 = time.monotonic()
-    with Lambda0Sparse5Client(
-        openlambda_root=args.openlambda_root, model=model, stats=stats, device=args.device
-    ) as client:
-        log(f"device={client.info['device']} fla={client.info['fla_fast_path']} stats={stats.name}")
-        run_panel(panel, directory, client, args.data_root, args.onnx, log)
-    log(f"{model.name} complete in {time.monotonic() - t0:.1f}s")
+    }
+    if not pinned["model"]:
+        raise ValueError("No model.safetensors")
+    with (args.output / "eval.log").open("a", buffering=1) as log:
+        fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+        def emit(t):
+            print(t, file=log, flush=True)
+            print(t, flush=True)
 
-def starts(panel, root):
-    return [root / "p1a_starts" / (r["case"]["case"] + ".npz") for r in panel if r["group"] == "p1a"]
+        inputs = out / "inputs.json"
+        if inputs.exists() and load(inputs) != pinned:
+            raise ValueError("Evaluation inputs changed. Choose a new output.")
+        save(inputs, pinned)
+        if (out / "summary.json").exists():
+            emit(f"{out.name} already evaluated")
+            return
+        start = time.monotonic()
+        results = []
+        emit(f"{out.name} strict 50/25, autonomous only, {len(rows)} episodes")
+        with Lambda0Sparse5Client(
+            openlambda_root=args.openlambda_root,
+            model=args.model,
+            stats=stats,
+            device=args.device,
+            require_fast_linear_attention=True,
+        ) as policy:
+            if policy.info["mock"] or sha(Path(policy.info["stats"])) != sha(stats):
+                raise ValueError("Unexpected policy or stats")
+            for i, row in enumerate(rows, 1):
+                case = row["case"]["case"]
+                g = row["group"]
+                path = out / (case + ".json")
+                if path.exists():
+                    result = load(path)
+                else:
+                    engine, trace = prepare(row)
+                    with mj.Renderer(engine.scene.model, 360, 640) as renderer:
+                        audited = AuditPolicy(policy)
+                        engine.student(trace, audited, renderer, row["max_steps"])
+                    result = {
+                        "case": case,
+                        "group": g,
+                        "seed": row["seed_base"],
+                        "ticks": trace.ticks,
+                        "queries": audited.queries,
+                        "baseline": trace.monitor.summary(),
+                    }
+                    save(path, result)
+                results.append(result)
+                m = result["baseline"]
+                emit(
+                    f"{out.name} [{i}/{len(rows)}] {g} {case} success={int(m['success'])} stage={m['stage']} hold={m['hold']} fell={m['fell']}"
+                )
+        summary = {
+            "protocol": pinned["protocol"],
+            "teacher": False,
+            "elapsed_s": time.monotonic() - start,
+            "groups": {},
+        }
+        for g in selected:
+            group = [x["baseline"] for x in results if x["group"] == g]
+            wins = sum(m["success"] for m in group)
+            metrics = {
+                "successes": wins,
+                "count": len(group),
+                "rate": wins / len(group),
+                "still_success_at_end": sum(
+                    m["success"] and m["hold"] >= 10 for m in group
+                ),
+                "fell": sum(m["fell"] for m in group),
+                "basket_lifted": None
+                if g == "p1a25"
+                else sum(m["basket_lift_m"] >= 0.12 for m in group),
+                "apple_lifted": sum(m["apple_lift_m"] >= 0.03 for m in group),
+                "opposed_apple_lift": sum("M4" in m["milestones"] for m in group),
+            }
+            summary["groups"][g] = metrics
+            emit(
+                f"{out.name} {g} autonomous {wins}/{len(group)} ({wins / len(group):.2%})"
+            )
+        save(out / "summary.json", summary)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    group = p.add_mutually_exclusive_group(required=True)
-    group.add_argument("--model", type=Path)
-    group.add_argument("--check-bundle", type=Path, help="Preflight without training or loading a VLA")
-    p.add_argument("--openlambda-root", type=Path, default=REPO.parent / "openlambda")
-    p.add_argument("--output", type=Path)
-    p.add_argument("--data-root", type=Path, default=REPO / "data/humano_l9")
-    p.add_argument("--onnx", type=Path, default=REPO / "results/humano_a3/sparse5.onnx")
-    p.add_argument("--seed", type=int, default=297)
-    p.add_argument("--device", default="cuda:0")
+    sel = p.add_mutually_exclusive_group(required=True)
+    sel.add_argument("--model", type=Path)
+    sel.add_argument("--check-bundle", type=Path)
     p.add_argument(
-        "--smoke", action="store_true", help="One episode from each group in a separate directory"
+        "--groups", default=os.environ.get("L9_GROUPS", "val15,train50,p1a25")
     )
-    args = p.parse_args()
-    if args.model:
-        args.model = args.model.resolve()
-    bundle = args.check_bundle or (args.model / "data_bundle")
-    panel, stats = make_panel(bundle, REPO / "manifests/humano_l9_ep2_vla100_candidates.json", args.seed)
-    if args.check_bundle:
-        preflight(panel, args.data_root, args.onnx)
-        return
-    out = args.output or (args.model.parent / "vla_eval")
-    if args.smoke:
-        panel = [panel[0], next(item for item in panel if item["group"] == "p1a")]
-        out = out / "smoke"
-    out.mkdir(parents=True, exist_ok=True)
-    with (out / "eval.log").open("a", buffering=1, encoding="utf-8") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-        def log(line):
-            print(line, flush=True)
-            print(line, file=stream, flush=True)
-
-        try:
-            evaluate(args, panel, stats, out, log)
-        except Exception as exc:
-            log(f"ERROR {args.model.name}: {exc}")
-            raise
+    p.add_argument("--device", default=os.environ.get("L9_EVAL_DEVICE", "cuda:0"))
+    p.add_argument(
+        "--openlambda-root",
+        type=Path,
+        default=Path(
+            os.environ.get(
+                "L9_OPENLAMBDA_ROOT",
+                ROOT.parent / "openlambda",
+            )
+        ),
+    )
+    p.add_argument("--smoke", action="store_true")
+    p.add_argument("--output", type=Path)
+    opts = p.parse_args()
+    if opts.model:
+        opts.model = opts.model.resolve()
+        if not opts.output:
+            opts.output = opts.model.parent / "strict_eval"
+    # Match the launch directory of the training callback, including manual runs.
+    for key in ("check_bundle", "output", "openlambda_root"):
+        if getattr(opts, key):
+            setattr(opts, key, getattr(opts, key).resolve())
+    os.chdir(ROOT)
+    run(opts)
 
 
 if __name__ == "__main__":
-    main()
+    protocol = os.environ.get("L9_EVAL_PROTOCOL", "strict25")
+    if protocol == "strict25":
+        main()
+    elif protocol == "legacy15":
+        # Existing training callbacks always invoke this filename. Explicit
+        # opt-in also allows a two-source 30k baseline to run under strict25.
+        import runpy
+
+        runpy.run_path(
+            str(Path(__file__).with_name("eval_l9_checkpoint_legacy.py")),
+            run_name="__main__",
+        )
+    else:
+        raise SystemExit(
+            f"Unknown L9_EVAL_PROTOCOL={protocol!r}, expected strict25 or legacy15"
+        )
