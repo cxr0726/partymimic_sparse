@@ -89,16 +89,16 @@ mapfile -t dirs < <(.venv/bin/python -c 'import json,sys; print(*json.load(open(
 
 增量扩充时传 `--base-bundle` 指定上一包，只传新轨迹目录，保持原索引和媒体内容。可省略 `--fm-report`，或用 `--fm-cache "$run/frames"` 仅缓存每个新增案例计分时需要的四帧。在 FM 命令中传同一个 `--fm-cache` 及新增目录，可用 `--reference-report` 复用同一冻结策略与清单的校准。完成后清理图像缓存。
 
-在 OpenLambda 仓库根目录运行以下检查。配套使用 OpenLambda `dev` 的 `5530bd7` 或其后续兼容版本。训练配置从 30k 已合并的权重启动，重新初始化 LoRA 增量和优化器，不恢复原训练步数。冻结视觉端和 merger，保留动作头。非 RTC，学习率 3e-5，全局批量 32，计划 5,000 步。沿用原 LoRA32 30k 的有效标量等权损失，`sparse5_block_weights=false`，仅保留分组诊断。每 500 步做内置验证，每 1,000 步保存。仓库基础配置未开启额外仿真评估。[独立部署包](../tools/deploy/l9_round1/README.md) 默认每次保存后同步运行严格 50/25 的 val15、train50 和 p1a25。
+## 训练与服务器部署
+
+在 OpenLambda 的 `dev` 上直接使用仓库内唯一的 [Round 1 训练 JSON](https://github.com/cxr0726/lambda_sparse/blob/dev/configs/lambda0/posttrain/partymimic_l9/sparse5_lora32_recovery_round1.train.json)。[部署说明](../tools/deploy/l9_round1/README.md) 包括旧服务器更新、恢复数据校验和可选的仿真资产包。复用原 LoRA32 的评估资产时只需传恢复数据。同步评估使用 PartyMimic 的 `speed-up`。
+
+训练从原 30k 已合并的权重启动，保留动作头，重新初始化 LoRA 增量和优化器。冻结视觉端和 merger，沿用原 LoRA32 30k 的有效标量等权损失，`sparse5_block_weights=false`。默认非 RTC，学习率 3e-5，全局批量 32，计划 5,000 步。每 500 步内置验证，每 1,000 步保存并同步执行严格 50/25 的 val15、train50 和 p1a25。修改训练参数只需编辑上述 JSON。
 
 ```bash
 cd "$HOME/workspace/openlambda"
-cfg=configs/lambda0/posttrain/partymimic_l9/sparse5_lora32_recovery_round1.train.json
-.venv/bin/lambda0 train --config "$cfg" --check-only
-.venv/bin/python scripts/check_sparse5_recovery.py \
-  --bundle data/l9_v2_new/l9_recovery_round1 --num-workers 2 --batches 64 \
-  --reference-bundle outputs/l9_v2_p1a_sparse5_posttrain_lora32/ckpt-30000/data_bundle \
-  --out /tmp/l9_recovery_audit.json
-# 确定开始正式微调后执行下一行
-# .venv/bin/lambda0 train --config "$cfg"
+bash scripts/l9_round1/run.sh check
+bash scripts/l9_round1/run.sh smoke
+# 正式微调
+# bash scripts/l9_round1/run.sh train
 ```

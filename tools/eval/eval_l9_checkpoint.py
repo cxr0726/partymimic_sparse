@@ -26,8 +26,10 @@ from partymimic.evokeypoint.l9.vla_eval import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-DATA = ROOT / "data/humano_l9"
-ONNX = ROOT / "results/humano_a3/sparse5.onnx"
+# Only non-Git assets may come from a previous evaluation installation.
+RUNTIME = Path(os.environ.get("L9_RUNTIME_ROOT", ROOT)).expanduser().resolve()
+DATA = RUNTIME / "data/humano_l9"
+ONNX = RUNTIME / "results/humano_a3/sparse5.onnx"
 MANIFESTS = ROOT / "manifests"
 SKILL = DATA / "skills/episode_000002.json"
 
