@@ -76,7 +76,7 @@ class Lambda0Sparse5Client:
         mock_policy: bool = False,
     ):
         self.openlambda_root = Path(openlambda_root).resolve()
-        python_bin = self.openlambda_root / ".venv/bin/python"
+        python_bin = Path(os.environ.get("L9_OPENLAMBDA_PYTHON", self.openlambda_root / ".venv/bin/python"))
         worker_script = self.openlambda_root / "scripts/sparse5_eval_worker.py"
         if not python_bin.is_file() or not worker_script.is_file():
             raise FileNotFoundError(

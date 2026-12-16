@@ -89,7 +89,7 @@ mapfile -t dirs < <(.venv/bin/python -c 'import json,sys; print(*json.load(open(
 
 增量扩充时传 `--base-bundle` 指定上一包，只传新轨迹目录，保持原索引和媒体内容。可省略 `--fm-report`，或用 `--fm-cache "$run/frames"` 仅缓存每个新增案例计分时需要的四帧。在 FM 命令中传同一个 `--fm-cache` 及新增目录，可用 `--reference-report` 复用同一冻结策略与清单的校准。完成后清理图像缓存。
 
-在 OpenLambda 仓库根目录运行以下检查。本次配套提交为 `f2bcb18`。训练配置从 30k 已合并的权重启动，重新初始化 LoRA 增量和优化器，不恢复原训练步数。冻结视觉端和 merger，保留动作头。非 RTC，学习率 3e-5，全局批量 32，计划 5,000 步。启用 53 维分组加权，双腕位置 2.5、旋转 1.5、手指 8、其他 1。分组指标与验证仍用原尺度。每 500 步做内置验证，每 1,000 步保存。未开启额外仿真评估。
+在 OpenLambda 仓库根目录运行以下检查。配套使用 OpenLambda `dev` 的 `5530bd7` 或其后续兼容版本。训练配置从 30k 已合并的权重启动，重新初始化 LoRA 增量和优化器，不恢复原训练步数。冻结视觉端和 merger，保留动作头。非 RTC，学习率 3e-5，全局批量 32，计划 5,000 步。沿用原 LoRA32 30k 的有效标量等权损失，`sparse5_block_weights=false`，仅保留分组诊断。每 500 步做内置验证，每 1,000 步保存。仓库基础配置未开启额外仿真评估。[独立部署包](../tools/deploy/l9_round1/README.md) 默认每次保存后同步运行严格 50/25 的 val15、train50 和 p1a25。
 
 ```bash
 cd "$HOME/workspace/openlambda"
