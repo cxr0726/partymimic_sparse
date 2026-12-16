@@ -99,6 +99,35 @@ class ReachTest(unittest.TestCase):
         self.assertIsNone(attempt)
         self.assertFalse(audit["ok"])
 
+    def test_missing_close_attempt_keeps_the_pelvis_and_idle_hand_in_place(self):
+        engine = MagicMock()
+        engine.scene.keypoints.return_value = self.stance
+        engine.scene.anchors.return_value = self.anchors
+        node = SimpleNamespace(t=42, monitor=MagicMock())
+        node.monitor.gates.return_value = {"apple": ""}
+        with (
+            patch.object(
+                reach, "apple_grasp_span_geometry", return_value=(self.center, None)
+            ),
+            patch.object(
+                reach,
+                "_solve",
+                side_effect=lambda s, p, q, **kw: (p.copy(), None, 0.04),
+            ) as solver,
+            patch.object(reach, "_upper_audit", return_value={"ok": False}),
+        ):
+            plan, log = next(
+                reach.reach(engine, None, node, self.skill, upper_only=True)
+            )
+        self.assertIsNone(plan)
+        self.assertEqual(log["method"], "upper_reach")
+        self.assertTrue(solver.call_args.kwargs["upper_only"])
+        targets = solver.call_args.args[1]
+        for idx in (0, 2, 4, 5):
+            np.testing.assert_array_equal(
+                targets[:, idx], np.tile(self.stance[idx], (len(targets), 1))
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

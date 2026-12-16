@@ -12,7 +12,7 @@ from ...ik import rotation
 from ...skill import _interpolate, compose
 from ...walking import _yaw
 from ..placement import apple_grasp_span_geometry
-from .ik import _solve
+from .ik import _solve, _upper_audit, project_upper_queue
 from .plan import Plan, _ease, _grasp
 from .rollout import project_queue
 from .stream import LOOKAHEAD, Queue
@@ -59,7 +59,7 @@ def _path(stance, anchors, skill, center, depth, descent, lean=0.9):
     return targets, hands
 
 
-def reach(engine, trace, node, skill):
+def reach(engine, trace, node, skill, *, upper_only=False):
     """Yield one frozen candidate per attempt. Restore the same fork every time."""
     rejection = node.monitor.gates()["apple"]
     if rejection or skill["stages"]["apple_hand"] != 1:
@@ -80,14 +80,21 @@ def reach(engine, trace, node, skill):
         target, hands = _path(
             stance, scene.anchors(), skill, center, depth, descent, lean
         )
-        pose, _, gap = _solve(scene, target, None, active=3)
+        if upper_only:
+            # Preserve the real base and the free hand. Waist joints are
+            # available but the wrist cannot pull the supporting legs.
+            target[:, [0, 2]] = stance[[0, 2]]
+            pose, q, gap = _solve(scene, target, None, active=3, upper_only=True)
+            checks = _upper_audit(scene, target, pose, q, gap, 3)
+        else:
+            pose, _, gap = _solve(scene, target, None, active=3)
         errors = np.linalg.norm(pose[..., :3] - target[..., :3], axis=-1)
         wrist = float(errors[:, 3].max())
         feet = float(errors[:, 4:].max())
         audit = {
             "ok": bool(wrist <= 0.010 and feet <= 0.006 and gap >= -0.001),
             "stage": "apple",
-            "method": "skill_reach",
+            "method": "upper_reach" if upper_only else "skill_reach",
             "contact": node.t + _CLOSE,
             "duration": _DURATION,
             "depth_m": depth,
@@ -97,6 +104,8 @@ def reach(engine, trace, node, skill):
             "max_support_error_m": feet,
             "min_guard_distance_m": float(gap),
         }
+        if upper_only:
+            audit.update(checks)
         if not audit["ok"]:
             yield None, {**audit, "reason": "ik"}
             continue
@@ -105,7 +114,15 @@ def reach(engine, trace, node, skill):
         pose[:, :, :2] += (node.tail.pose[0, 4:, :2] - pose[0, 4:, :2]).mean(axis=0)
         queue = node.tail.splice(Queue(pose, hands))
         witness = None
-        if engine.certify:
+        if upper_only:
+            queue, witness, projection = project_upper_queue(
+                scene, queue, node.locked_q, _DURATION
+            )
+            audit["projection"] = projection
+            if not projection["ok"]:
+                yield None, {**audit, "ok": False, "reason": "upper_projection"}
+                continue
+        elif engine.certify:
             queue, witness = project_queue(scene, queue, node.locked_q, _DURATION)
         if not np.array_equal(queue.pose[:LOOKAHEAD], node.tail.pose[:LOOKAHEAD]):
             raise AssertionError("Apple pickup modified the committed lookahead")

@@ -34,6 +34,22 @@ def digest(file):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def stream_hash(trace):
+    """Identity of the whole committed command stream including the last preview."""
+    from partymimic.evokeypoint.l9.recovery_utils.stream import LOOKAHEAD
+
+    queue = trace.arrays()
+    h = hashlib.sha256()
+    for data in (
+        queue.pose,
+        trace.tail.pose[:LOOKAHEAD],
+        queue.hands,
+        trace.tail.hands[:LOOKAHEAD],
+    ):
+        h.update(data.tobytes())
+    return h.hexdigest()
+
+
 def baseline(engine, policy, renderer, args, folder, meta):
     name = meta["case"]
     if args.native_archive:
@@ -58,13 +74,22 @@ def baseline(engine, policy, renderer, args, folder, meta):
             "stats_sha256",
             "onnx_sha256",
             "mode",
+            "instruction",
+            "max_steps",
         ):
             if old[key] != meta[key]:
                 raise ValueError(f"Baseline and requested run differ in {key}")
+        if old.get("execute", 15) != engine.period:
+            raise ValueError("Baseline and recovery VLA periods differ")
         with np.load(path / "baseline.npz") as data:
-            return engine.archived(
+            trace = engine.archived(
                 data["labels"], native=False, steps=len(data["kp"]), expected=data["kp"]
             )
+        if old.get("stream_sha256") and old["stream_sha256"] != stream_hash(trace):
+            raise ValueError("Cached student commands or terminal preview changed")
+        if trace.monitor.summary() != old["baseline"]:
+            raise ValueError("Cached physics predicates changed")
+        return trace
     labels = []
     trace = engine.student(
         engine.start(), policy, renderer, args.max_steps, record=labels
@@ -82,7 +107,13 @@ def run_case(args, policy, case, seed):
     start = time.monotonic()
     skill = read(args.data_root / "skills" / f"episode_{case['episode']:06d}.json")
     scene, layout = build_l9_scene_from_case(skill, case, args.data_root)
-    engine = Engine(scene, args.onnx, seed=seed, certify=not args.native_archive)
+    engine = Engine(
+        scene,
+        args.onnx,
+        seed=seed,
+        certify=not args.native_archive,
+        period=args.execute,
+    )
     print("running", name, seed, flush=True)
     meta = {
         "case": name,
@@ -97,6 +128,7 @@ def run_case(args, policy, case, seed):
         "stats_sha256": digest(args.stats),
         "onnx_sha256": digest(args.onnx),
         "hz": 50,
+        "execute": args.execute,
         "mode": "native_diagnostic" if args.native_archive else "certified_stream",
         "p0_passed": False,
         "handback": False,
@@ -105,9 +137,16 @@ def run_case(args, policy, case, seed):
     with mj.Renderer(scene.model, 360, 640) as renderer:
         trace = baseline(engine, policy, renderer, args, out, meta)
         meta["baseline"] = trace.monitor.summary()
-        valid = meta["baseline"]["ok"] and trace.monitor.hold >= 10
+        if engine.certify:
+            meta["stream_sha256"] = stream_hash(trace)
+        # A task success is immutable. A transient success can still fail the
+        # separate terminal replay filter and must not be counted as a rescue.
+        valid = trace.monitor.success
+        meta["baseline_terminal_ok"] = bool(
+            meta["baseline"]["ok"] and trace.monitor.hold >= 10
+        )
         meta["outcome"] = "student_success" if valid else "unresolved"
-        if not valid:
+        if not valid and not args.baseline_only:
             rec = Recovery(
                 engine,
                 policy,
@@ -179,6 +218,12 @@ def main():
     p.add_argument(
         "--budget", type=int, default=5, help="VLA handback attempts per scene"
     )
+    p.add_argument("--execute", type=int, choices=[15, 25], default=15)
+    p.add_argument(
+        "--baseline-only",
+        action="store_true",
+        help="Record autonomous episodes without intervention",
+    )
     p.add_argument("--max-repairs", type=int, default=2)
     p.add_argument("--max-steps", type=int, default=1600)
     p.add_argument(
@@ -211,6 +256,8 @@ def main():
         or len(set(names)) != len(names)
     ):
         p.error("Unknown or duplicate case")
+    if args.native_archive and args.execute != 15:
+        p.error("The historical native archive requires 50/15")
     if args.native_archive and args.split != "test":
         p.error("Historical replay is diagnostic only")
     if args.native_archive:

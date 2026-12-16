@@ -11,7 +11,7 @@ from ...controller import Sparse5Controller
 from ...gait_metrics import interfoot_force
 from ..vla_eval import apply_chunk_handoff
 from .ik import project_reference
-from .monitor import Monitor, ladder
+from .monitor import Event, Monitor, ladder
 from .stream import EXECUTE, LOOKAHEAD, Queue, predict
 
 
@@ -46,13 +46,25 @@ class Trace:
     locked_q: np.ndarray | None = None
     before_grip: Fork | None = None
     handback: Fork | None = None
+    release_t: int | None = None
 
     def event(self):
         # A warning during a lift may be superseded by a later stable milestone.
-        return next(
+        event = next(
             (e for e in self.monitor.events[::-1] if e.stage == self.monitor.stage),
             self.monitor.timeout(len(self.rows) - 1),
         )
+        # The fruit can enter the basket, then the wrist hooks the handle.
+        # There is no "outside basket" event in that case, and by the time
+        # we reach the episode limit the useful release forks have expired.
+        if (
+            self.release_t is not None
+            and not self.monitor.success
+            and event.stage == "delivery"
+            and event.reason == "timeout"
+        ):
+            return Event(self.release_t, "delivery", "release_not_settled")
+        return event
 
     def candidates(self):
         nodes = {**self.saved, **{x.t: x for x in self.ring}}
@@ -124,7 +136,10 @@ def project_queue(scene, queue, locked_q, count):
 class Engine:
     """One live MuJoCo instance. Traces share their immutable executed prefixes."""
 
-    def __init__(self, scene, onnx, *, seed, certify=True):
+    def __init__(self, scene, onnx, *, seed, certify=True, period=EXECUTE):
+        if period not in (15, 25):
+            raise ValueError("Use 15 or 25 control ticks per VLA query")
+        self.period = period
         self.scene = scene
         self.controller = Sparse5Controller(onnx, scene)
         if self.controller.future != LOOKAHEAD:
@@ -168,6 +183,17 @@ class Engine:
         """Consume a frozen packet with enough unexecuted future for the next query."""
         if len(queue.pose) < count + LOOKAHEAD or len(queue.hands) != len(queue.pose):
             raise ValueError("Missing Sparse5 lookahead")
+        if self.certify and trace.tail is not None:
+            for prior, new in (
+                (trace.tail.pose, queue.pose),
+                (trace.tail.hands, queue.hands),
+                (trace.locked_q, witness),
+            ):
+                if prior is not None and (
+                    new is None
+                    or not np.array_equal(prior[:LOOKAHEAD], new[:LOOKAHEAD])
+                ):
+                    raise ValueError("Changed a committed Sparse5 prefix")
         if witness is not None:
             if len(witness) < count + LOOKAHEAD:
                 raise ValueError("Short FK witness")
@@ -205,6 +231,14 @@ class Engine:
                         trace.saved[t + 1] = node
                     else:
                         trace.ring.append(node)
+                if (
+                    trace.release_t is None
+                    and trace.monitor.stage == "delivery"
+                    and queue.hands[i, 1] < 0.5
+                ):
+                    trace.release_t = t
+                    if event is None:
+                        event = Event(t, "delivery", "release_not_settled")
                 if event is not None:
                     # Pin just the two periodic nodes needed after delayed detection.
                     for name, tick, _ in ladder(event, [s.t for s in trace.ring], {}):
@@ -212,7 +246,17 @@ class Engine:
             if trace.monitor.fell or trace.monitor.hold >= 30:
                 break
 
-    def student(self, trace, client, renderer, limit, *, record=None, handback=False):
+    def student(
+        self,
+        trace,
+        client,
+        renderer,
+        limit,
+        *,
+        record=None,
+        handback=False,
+        handback_audit=None,
+    ):
         """Continue from a live node. C never consumes predictions from a failed fork."""
         start = len(trace.rows)
         while (
@@ -225,11 +269,12 @@ class Engine:
                 self.scene,
                 renderer,
                 client,
-                self.seed + t // EXECUTE,
+                self.seed + t // self.period,
                 trace.tail,
                 handback=handback and t == start,
+                audit=handback_audit if handback and t == start else None,
             )
-            count = min(EXECUTE, limit - t)
+            count = min(self.period, limit - t)
             witness = None
             if self.certify:
                 queue, witness = project_queue(self.scene, queue, trace.locked_q, count)
@@ -255,14 +300,14 @@ class Engine:
                 np.r_[np.zeros(3), self.scene.data.xquat[self.scene.body_ids[0]]],
                 None if prev is None else prev.pose,
                 None if prev is None else prev.hands,
-                execute=EXECUTE,
+                execute=self.period,
                 blend=4 if native else 0,
                 ankle_z_min=0.032,
             )
             queue = Queue(pose, hands)
             if not native and trace.tail is not None:
                 queue = trace.tail.splice(queue, blend=4)
-            count = min(EXECUTE, steps - t)
+            count = min(self.period, steps - t)
             witness = None
             if not native and self.certify:
                 queue, witness = project_queue(self.scene, queue, trace.locked_q, count)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 
 import numpy as np
 
@@ -15,6 +16,7 @@ from ..vla_eval import (
 
 EXECUTE = 15
 LOOKAHEAD = 10
+HANDOVER = 8
 
 
 @dataclass(frozen=True)
@@ -45,15 +47,22 @@ class Queue:
         self.pose.flags.writeable = self.hands.flags.writeable = False
 
 
-def predict(scene, renderer, policy, seed, tail, *, handback=False):
+def predict(scene, renderer, policy, seed, tail, *, handback=False, audit=None):
     renderer.update_scene(scene.data, camera="ego")
+    rgb, proprio = renderer.render(), extract_live_proprio46(scene)
     labels, _, _ = policy.predict(
-        renderer.render(),
-        extract_live_proprio46(scene),
+        rgb,
+        proprio,
         DEFAULT_L9_INSTRUCTION,
         ode_steps=10,
         seed=seed,
     )
+    if audit is not None:
+        audit.update(
+            seed=int(seed),
+            observation_sha256=sha256(rgb.tobytes() + proprio.tobytes()).hexdigest(),
+            prediction_sha256=sha256(labels.tobytes()).hexdigest(),
+        )
     # apply_chunk_handoff expects the old queue *before* execution. Only
     # the overlap is accessed. Its first frame defines the virtual XY anchor.
     old = None if tail is None else np.concatenate((tail.pose[:1], tail.pose))
@@ -68,5 +77,5 @@ def predict(scene, renderer, policy, seed, tail, *, handback=False):
     )
     new = Queue(pose, hands)
     if tail is not None:
-        new = tail.splice(new, blend=8 if handback else 4)
+        new = tail.splice(new, blend=HANDOVER if handback else 4)
     return new, labels

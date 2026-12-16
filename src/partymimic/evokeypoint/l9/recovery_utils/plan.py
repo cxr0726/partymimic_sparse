@@ -11,7 +11,7 @@ from ...ik import rotation
 from ...skill import _interpolate, _quintic, compose, inverse
 from ...walking import _yaw
 from ..placement import apple_grasp_span_geometry
-from .ik import project_repair
+from .ik import project_repair, project_upper_queue
 from .rollout import project_queue
 from .stream import LOOKAHEAD, Queue
 
@@ -49,7 +49,7 @@ def _grasp(skill, stage):
 
 
 def changes(scene, skill, rows, stage, t0):
-    """Yield (contact, shift, delay). All displacements are in physical world XYZ."""
+    """Yield contact, shift and retiming. Optional fourth value shifts just the grip."""
     hands = np.stack([r.hands for r in rows])
     if stage in ("basket", "apple"):
         idx = int(stage == "apple")
@@ -72,12 +72,17 @@ def changes(scene, skill, rows, stage, t0):
             # gains on the measured miss rather than perturbing the object.
             for gain, z, delay in (
                 (0.82, 0.0, 0),
+                (0.50, 0.0, 0),
                 (1.0, -0.005, 4),
                 (0.60, 0.0, 0),
                 (1.15, 0.002, 6),
                 (0.9, 0.008, 2),
             ):
                 yield g, _limited(offset * gain + [0, 0, z], 0.105), delay
+            # Only shift the fingers once the wrist is already close to the fruit.
+            if np.linalg.norm(offset[:2]) < 0.055:
+                for ticks in (-6, 4):
+                    yield g, 0.45 * offset, 0, ticks
         else:
             # The middle arc of the handle runs along local Y. Align the
             # finger cavity across the handle and in height, without dragging
@@ -89,6 +94,11 @@ def changes(scene, skill, rows, stage, t0):
             local = basis.inv().apply(cavity - handle[:3])
             goal = relative[:3] + rotation(relative[3:]).apply(center)
             goal[1] = np.clip(local[1], -abs(goal[1]), abs(goal[1]))
+            # A handle can slide out while the fingers are still closing. Try a
+            # timing-only edit before moving a well-centred grasp along the arc.
+            if np.linalg.norm((goal - local)[[0, 2]]) < 0.045:
+                for ticks in (-4, 4):
+                    yield g, np.zeros(3), 0, ticks
             for depth, height in ((-0.018, 0.016), (0.0, 0.016), (-0.018, 0.0)):
                 correction = basis.apply(goal + [depth, 0, height] - local)
                 yield g, _limited(correction, 0.065), 0
@@ -105,18 +115,37 @@ def changes(scene, skill, rows, stage, t0):
                 yield g, _limited(err * gain + [0, 0, z], 0.060), delay
         return
     if stage == "delivery":
-        held = _first(hands[:, 1] >= 0.5)
-        if held is None:
+        # The node already passed M4. Ignore single-packet finger chatter
+        # before the fruit was picked up.
+        if hands[t0, 1] < 0.5:
             return
-        opening = _first((np.arange(len(rows)) > held) & (hands[:, 1] < 0.5))
+        opening = _first((np.arange(len(rows)) > t0) & (hands[:, 1] < 0.5))
         g = min(len(rows) - 1, opening if opening is not None else len(rows) - 1)
         if g - t0 < LOOKAHEAD + 8:
             return
         # Object-to-mouth correction from the measured *carried object*.
         # Preserve some horizontal approach velocity when crossing the rim.
         goal = scene.data.body("basket").xpos - rows[g - 1].apple
-        goal = goal.copy()
+        # Correct the cross-track miss first, then the distance to the mouth.
+        # The student carries horizontal velocity through its release.
+        axis = scene.data.body("basket").xmat.reshape(3, 3)[:, 0]
+        forward = axis.copy()
+        forward[2] = 0
+        forward /= max(np.linalg.norm(forward), 1e-8)
+        lateral = goal - np.dot(goal, forward) * forward
+        lateral[2] = 0.0
         goal[2] = np.clip(0.165 + goal[2], 0.0, 0.05)
+        # An apple can already be inside the rim while the wrist is about
+        # to hook the handle. In that case keep some stand-off on the near
+        # side, instead of asking the fingers to pass through the centre.
+        if np.linalg.norm(goal[:2]) < 0.15:
+            near = goal - np.copysign(0.17, goal @ forward) * forward
+            near[2] = max(near[2], 0.025)
+            for gain in (0.75, 1.0):
+                yield g, _limited(near * gain, 0.10), 22
+        shift = 0.32 * goal + 0.43 * lateral
+        yield g, _limited(shift, 0.12), 18
+        yield g, _limited(shift * 0.55, 0.08), 24
         for gain, delay in ((0.48, 36), (0.65, 40), (0.35, 30), (0.80, 44)):
             yield g, _limited(goal * gain, 0.155), delay
     elif stage == "carry":
@@ -129,9 +158,10 @@ def changes(scene, skill, rows, stage, t0):
                 yield g, _limited(toward, cap), delay
 
 
-def plan(engine, trace, node, stage, change):
+def plan(engine, trace, node, stage, change, *, upper_only=False):
     """Only edit commands beyond the last executed Sparse5 horizon."""
-    g, shift, delay = change
+    g, shift, delay = change[:3]
+    grip_shift = change[3] if len(change) == 4 else 0
     t0 = node.t
     contact = g - t0 + delay
     reach = {"apple": 48, "basket": 74, "delivery": -14, "carry": 38}[stage]
@@ -158,9 +188,18 @@ def plan(engine, trace, node, stage, change):
         return v[left] + frac * (v[right] - v[left])
 
     cmd, hands, measured = interp("pose"), interp("hands", False), interp("actual")
+    if grip_shift:
+        hands[:, side] = hands[np.clip(i - grip_shift, 0, len(i) - 1), side]
     if stage == "delivery":
-        # Defer the opening beyond the locked part of the handback.
-        hands[:contact, 1] = np.maximum(hands[:contact, 1], hands[LOOKAHEAD, 1])
+        # Even the uncommitted blend hints stay closed. Opening must come
+        # from a new post-repair student observation, never the failed clip.
+        hands[LOOKAHEAD:, 1] = np.maximum(
+            hands[LOOKAHEAD:, 1], max(0.9, hands[LOOKAHEAD, 1])
+        )
+    elif stage == "apple":
+        # Do not feed an opening pulse from a failed grasp to the handback.
+        held_start = contact + grip_shift + 3
+        hands[held_start:, 1] = np.maximum(hands[held_start:, 1], 0.94)
     elif stage == "carry":
         hands[:, 0] += (1.0 - hands[:, 0]) * _ease((i - LOOKAHEAD) / 10)
     # The previous packet is binding even when inspecting a native rollout.
@@ -178,9 +217,16 @@ def plan(engine, trace, node, stage, change):
         measured[:stop],
         delta[:stop],
         "right" if side else "left",
+        upper_only=upper_only,
     )
     audit.update(
-        stage=stage, contact=g, delay=delay, duration=n, delta_m=shift.tolist()
+        stage=stage,
+        contact=g,
+        delay=delay,
+        duration=n,
+        delta_m=shift.tolist(),
+        grip_shift=grip_shift,
+        method="upper_body" if upper_only else "whole_body",
     )
     if not audit["ok"]:
         return None, {**audit, "reason": "ik"}
@@ -198,7 +244,14 @@ def plan(engine, trace, node, stage, change):
     ).apply(offset)
     queue = Queue(result, nominal.hands)
     witness = None
-    if engine.certify:
+    if engine.certify and upper_only:
+        queue, witness, projection = project_upper_queue(
+            engine.scene, queue, node.locked_q, n
+        )
+        audit["projection"] = projection
+        if not projection["ok"]:
+            return None, {**audit, "ok": False, "reason": "upper_projection"}
+    elif engine.certify:
         queue, witness = project_queue(engine.scene, queue, node.locked_q, n)
     if not np.array_equal(queue.pose[:LOOKAHEAD], node.tail.pose[:LOOKAHEAD]):
         raise AssertionError("A repair modified an already observed future pose")

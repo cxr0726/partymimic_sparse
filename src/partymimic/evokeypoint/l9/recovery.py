@@ -9,7 +9,7 @@ import numpy as np
 
 from .recovery_utils.plan import changes, plan
 from .recovery_utils.rollout import project_queue
-from .recovery_utils.stream import LOOKAHEAD
+from .recovery_utils.stream import HANDOVER, LOOKAHEAD
 from .recovery_utils.verify import save_failure, verify, write_json
 
 
@@ -33,20 +33,31 @@ def proposals(engine, trace, skill, node, stage):
         # A slower lift cannot fix navigation stalled with an intact grip.
         yield None, {"reason": "no_local_transport_target"}
         return
+    missing_close = stage == "apple" and not any(x.hands[1] >= 0.5 for x in trace.rows)
     if stage == "apple" and (
-        node.t == node.monitor.milestones.get("M3")
-        or not any(x.hands[1] >= 0.5 for x in trace.rows)
+        node.t == node.monitor.milestones.get("M3") or missing_close
     ):
         from .recovery_utils.reach import reach
+        from .recovery_utils.restep import restep
 
+        # With no close event there is no student contact to correct. Try
+        # reaching from the current stance before borrowing the skill's lean.
+        if missing_close and engine.certify:
+            yield from reach(engine, trace, node, skill, upper_only=True)
         yield from reach(engine, trace, node, skill)
+        # Only consider moving the support after exhausting the planted
+        # solutions. An M3 fork still has the original apple and a free hand.
+        if node.t == node.monitor.milestones.get("M3") and engine.certify:
+            yield from restep(engine, trace, node, skill)
         return
     edits = list(changes(engine.scene, skill, trace.rows, stage, node.t))
     if not edits:
         yield None, {"reason": "no_local_contact_target"}
-    for edit in edits:
-        engine.restore(trace, node)
-        yield plan(engine, trace, node, stage, edit)
+    upper_first = stage == "apple" and engine.certify
+    for upper_only in (True, False) if upper_first else (False,):
+        for edit in edits:
+            engine.restore(trace, node)
+            yield plan(engine, trace, node, stage, edit, upper_only=upper_only)
 
 
 def local_ready(trace, stage):
@@ -107,6 +118,12 @@ class Recovery:
         e = self.engine
         depth = len(trace.spans)
         for tag, node, stage in trace.candidates():
+            if trace.spans and (
+                node.t - trace.spans[-1]["handback_t"] < LOOKAHEAD + HANDOVER + 1
+            ):
+                # Never count an interrupted handback with no independent
+                # student control before the next intervention.
+                continue
             base = {
                 "rung": tag,
                 "takeover_t": node.t,
@@ -127,6 +144,12 @@ class Recovery:
                 if trial is None:
                     self.log(**flags, gate=2, reason=audit["reason"])
                     continue
+                step_ticks = audit.get("restep_ticks", 0)
+                if not (
+                    0 <= step_ticks <= 150 and 50 <= trial.ticks - step_ticks <= 150
+                ):
+                    self.log(**flags, gate=2, reason="outside_local_horizon")
+                    continue
                 candidate = e.restore(trace, node)
                 e.execute(candidate, trial.queue, trial.ticks, trial.witness)
                 if not local_ready(candidate, stage):
@@ -146,7 +169,7 @@ class Recovery:
                         return None
                     branch = e.restore(candidate, hb)
                     if extra:
-                        if len(branch.rows) + extra - node.t > 150:
+                        if len(branch.rows) + extra - node.t - step_ticks > 150:
                             break
                         q, w = hb.tail, None
                         # Do not let the teacher execute a delivery by extending
@@ -174,7 +197,7 @@ class Recovery:
                         self.log(**flags, gate=3, reason="opening_already_committed")
                         break
                     handback = len(branch.rows)
-                    if handback + 15 > self.max_steps:
+                    if handback + LOOKAHEAD + HANDOVER >= self.max_steps:
                         break
                     span = {
                         "stage_id": stage,
@@ -183,7 +206,11 @@ class Recovery:
                         "rung": tag,
                         "variant": variant,
                         "extension": extra,
+                        "method": audit.get("method", stage),
+                        "independent_t": handback + LOOKAHEAD + HANDOVER,
                     }
+                    if step_ticks:
+                        span["step_end_t"] = node.t + step_ticks
                     branch.spans.append(span)
                     branch.handback = e.fork(branch) if extra else hb
                     local = branch.monitor.summary()
@@ -197,8 +224,21 @@ class Recovery:
                             stage
                         ],
                     )
-                    e.student(branch, self.policy, self.renderer, limit, handback=True)
+                    query = {}
+                    e.student(
+                        branch,
+                        self.policy,
+                        self.renderer,
+                        limit,
+                        handback=True,
+                        handback_audit=query,
+                    )
+                    if not query:
+                        raise RuntimeError("Missing fresh VLA query at handback")
+                    span["handback_query"] = query
                     status = handback_result(branch, stage, handback)
+                    if len(branch.rows) <= span["independent_t"]:
+                        status = "rollback"
                     detail = dict(
                         **flags,
                         handback_t=handback,
@@ -207,6 +247,7 @@ class Recovery:
                         local=local,
                         student=branch.monitor.summary(),
                         student_ticks=len(branch.rows) - handback,
+                        handback_query=query,
                     )
                     if status == "solved":
                         checks, pack = verify(
