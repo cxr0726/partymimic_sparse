@@ -80,6 +80,8 @@ def baseline(engine, policy, renderer, args, folder, meta):
         ):
             if old[key] != meta[key]:
                 raise ValueError(f"Baseline and requested run differ in {key}")
+        if old.get("interior_blend", False) != getattr(engine, "interior_blend", False):
+            raise ValueError("Baseline and recovery chunk blending differ")
         if old.get("execute", 15) != engine.period:
             raise ValueError("Baseline and recovery VLA periods differ")
         with np.load(path / "baseline.npz") as data:
@@ -114,6 +116,7 @@ def run_case(args, policy, case, seed):
         seed=seed,
         certify=not args.native_archive,
         period=args.execute,
+        interior_blend=getattr(args, "interior_blend", False),
     )
     print("running", name, seed, flush=True)
     meta = {
@@ -133,6 +136,7 @@ def run_case(args, policy, case, seed):
         "onnx_sha256": digest(args.onnx),
         "hz": 50,
         "execute": args.execute,
+        "interior_blend": engine.interior_blend,
         "batch_inference": getattr(args, "batch_inference", False),
         "mode": "native_diagnostic" if args.native_archive else "certified_stream",
         "p0_passed": False,
@@ -142,6 +146,7 @@ def run_case(args, policy, case, seed):
     with mj.Renderer(scene.model, 360, 640) as renderer:
         trace = baseline(engine, policy, renderer, args, out, meta)
         meta["baseline"] = trace.monitor.summary()
+        meta["baseline_delivery_contacts"] = trace.monitor.delivery_contacts.summary()
         if engine.certify:
             meta["stream_sha256"] = stream_hash(trace)
         # A task success is immutable. A transient success can still fail the
@@ -250,6 +255,11 @@ def main():
         default="teacher",
         help="Finish failed certified deliveries with WB-IK or use the legacy VLA handback",
     )
+    p.add_argument(
+        "--interior-blend",
+        action="store_true",
+        help="Sample ordinary student seams strictly inside (0,1)",
+    )
     p.add_argument("--execute", type=int, choices=[15, 25], default=15)
     p.add_argument(
         "--baseline-only",
@@ -299,6 +309,8 @@ def main():
         or len(set(names)) != len(names)
     ):
         p.error("Unknown or duplicate case")
+    if args.native_archive and args.interior_blend:
+        p.error("Native diagnostics use their original chunk blending")
     if args.native_archive and args.execute != 15:
         p.error("The historical native archive requires 50/15")
     if args.native_archive and args.split != "test":

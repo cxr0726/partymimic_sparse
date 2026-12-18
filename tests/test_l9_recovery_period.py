@@ -62,6 +62,15 @@ class CachePeriodTest(unittest.TestCase):
             path = Path(tmp) / "test"
             path.mkdir()
             (path / "metadata.json").write_text(json.dumps(meta))
+            with self.assertRaisesRegex(ValueError, "blending differ"):
+                baseline(
+                    SimpleNamespace(period=15, interior_blend=True),
+                    None,
+                    None,
+                    SimpleNamespace(cache=Path(tmp), native_archive=None),
+                    None,
+                    meta,
+                )
             with self.assertRaisesRegex(ValueError, "periods differ"):
                 baseline(
                     SimpleNamespace(period=25),
@@ -89,6 +98,24 @@ class PeriodTest(unittest.TestCase):
     def test_invalid_period(self):
         with self.assertRaisesRegex(ValueError, "15 or 25"):
             Engine(self.scene, ONNX, seed=1, period=45)
+
+    def test_interior_blend_replays_all_four_mixed_rows_and_preview(self):
+        engine = Engine(self.scene, ONNX, seed=91, period=25, interior_blend=True)
+        client = Mock()
+        incoming = self.labels.copy()
+        incoming[:, -1] = 1.0
+        incoming[:, 24] += 0.01  # right wrist X
+        client.predict.side_effect = [(self.labels, None, None), (incoming, None, None)]
+        labels = []
+        trace = engine.student(engine.start(), client, self.renderer, 50, record=labels)
+        np.testing.assert_allclose(
+            trace.arrays().hands[35:39, 1], [0.05792, 0.31744, 0.68256, 0.94208]
+        )
+        replay = engine.archived(
+            labels, native=False, steps=50, expected=[x.actual for x in trace.rows]
+        )
+        self.assertEqual(stream_hash(trace), stream_hash(replay))
+        np.testing.assert_array_equal(trace.locked_q, replay.locked_q)
 
     def test_archive_matches_every_emitted_frame_and_terminal_lookahead(self):
         for period in (15, 25):

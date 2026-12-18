@@ -7,7 +7,7 @@ from hashlib import sha256
 
 import numpy as np
 
-from ...skill import _interpolate
+from ...skill import _interpolate, _quintic
 from ..vla_eval import (
     DEFAULT_L9_INSTRUCTION,
     apply_chunk_handoff,
@@ -29,8 +29,20 @@ class Queue:
     def tail(self, n):
         return Queue(self.pose[n:], self.hands[n:])
 
-    def splice(self, incoming, blend=8, lock=LOOKAHEAD, *, pose_blend=None):
-        """Lock shared poses, then ease between moving paths (zero end slopes)."""
+    def splice(
+        self,
+        incoming,
+        blend=8,
+        lock=LOOKAHEAD,
+        *,
+        pose_blend=None,
+        interior_blend=False,
+    ):
+        """Lock shared poses, then ease between moving paths.
+
+        With interior samples the last locked row and first new-only row
+        supply u=0 and u=1. All blend rows then mix the two trajectories.
+        """
         pose_blend = blend if pose_blend is None else pose_blend
         n = lock + max(blend, pose_blend)
         if min(len(self.pose), len(incoming.pose)) < n or min(blend, pose_blend) < 2:
@@ -39,8 +51,11 @@ class Queue:
         p[:lock], h[:lock] = self.pose[:lock], self.hands[:lock]
 
         def weight(length):
-            u = np.linspace(0, 1, length)
-            return (u**3 * (10 + u * (-15 + 6 * u)))[:, None]
+            if interior_blend:
+                u = np.arange(1, length + 1) / (length + 1)
+            else:
+                u = np.linspace(0, 1, length)
+            return _quintic(u)[:, None]
 
         body = slice(lock, lock + pose_blend)
         fingers = slice(lock, lock + blend)
@@ -56,7 +71,16 @@ class Queue:
 
 
 def predict(
-    scene, renderer, policy, seed, tail, *, handback=False, audit=None, pose_blend=None
+    scene,
+    renderer,
+    policy,
+    seed,
+    tail,
+    *,
+    handback=False,
+    audit=None,
+    pose_blend=None,
+    interior_blend=False,
 ):
     renderer.update_scene(scene.data, camera="ego")
     rgb, proprio = renderer.render(), extract_live_proprio46(scene)
@@ -87,5 +111,12 @@ def predict(
     )
     new = Queue(pose, hands)
     if tail is not None:
-        new = tail.splice(new, blend=HANDOVER if handback else 4, pose_blend=pose_blend)
+        # This ablation changes student chunk switches only. Preserve the
+        # longer teacher-to-student transition, including its end points.
+        new = tail.splice(
+            new,
+            blend=HANDOVER if handback else 4,
+            pose_blend=pose_blend,
+            interior_blend=interior_blend and not handback,
+        )
     return new, labels

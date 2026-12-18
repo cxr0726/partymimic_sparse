@@ -55,7 +55,8 @@ class TerminalTest(unittest.TestCase):
             self.assertEqual(len(packet.pose), count + LOOKAHEAD)
             return packet, np.vstack([locked, np.zeros((count, 36))]), {"ok": True}
 
-        def rise(scene, q, feet):
+        def rise(scene, q, feet, *, setback):
+            self.assertEqual(setback, 0.0)
             target = np.tile(posture(), (term.RISE_TICKS, 1, 1))
             target[:, 4:] = feet
             return target

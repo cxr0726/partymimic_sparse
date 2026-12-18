@@ -5,13 +5,15 @@ refer to the causal control tick, even when the evidence arrives later. This
 module neither drives the plant nor mutates the reference sequence.
 """
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from math import cos, radians
 
 import mujoco as mj
 import numpy as np
 
 from ..scene import apple_center_inside_basket
+from .delivery_contacts import DeliveryContacts
+from .miss import EmptyGrasp
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,8 @@ class Monitor:
 
     def __init__(self, scene):
         self._tags = _digit_ids(scene.model)
+        self.delivery_contacts = DeliveryContacts()
+        self.miss = EmptyGrasp()
         self._apple = scene.initial_anchors["apple"][:3].copy()
         self._basket = scene.initial_anchors["basket"][:3].copy()
         self.stage = "basket"
@@ -135,6 +139,8 @@ class Monitor:
         other = object.__new__(type(self))
         other.__dict__ = self.__dict__.copy()
         other.milestones = self.milestones.copy()
+        other.delivery_contacts = self.delivery_contacts.clone()
+        other.miss = replace(self.miss)
         other.events = self.events.copy()
         other.detected = self.detected.copy()
         other._counts = self._counts.copy()
@@ -308,6 +314,23 @@ class Monitor:
         ):
             self.stable_m3 = t + 1
 
+        if self.stage == "apple" and "apple_table" in c:
+            self.miss.step(
+                scene,
+                t,
+                c,
+                hands,
+                supported=(
+                    grounded
+                    and not tilted
+                    and not unbalanced
+                    and placed
+                    and self.foot_peak <= 1
+                    and c["robot_table_N"] <= 1
+                ),
+                opposed=grasp_a,
+                lift=ah,
+            )
         if self.fell:
             return self._fault(t - 9, "fall")
         if foot_peak > 1.0:

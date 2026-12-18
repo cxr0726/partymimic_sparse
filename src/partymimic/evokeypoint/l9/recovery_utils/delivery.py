@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -22,7 +24,22 @@ def _quat(angles):
     return Rotation.from_euler("ZYX", angles).as_quat(scalar_first=True)
 
 
-def _around_post(path, join, duration, origin, heading, grip, basket, R, sx, sy):
+def _brake(tail):
+    """Use only the committed queue to create a short decelerating blend hint."""
+    x, h = tail.pose[:LOOKAHEAD], tail.hands[:LOOKAHEAD]
+    rate = 1 - np.arange(1, HANDOVER + 1) / HANDOVER
+    # Extrapolate the last committed translation and relative rotation,
+    # with velocity dropping linearly to zero at the join.
+    hints = _interpolate(x[-2], x[-1], 1 + np.cumsum(rate)[:, None, None])
+    return Queue(
+        np.concatenate((x, hints)),
+        np.concatenate((h, np.repeat(h[-1:], HANDOVER, axis=0))),
+    )
+
+
+def _around_post(
+    path, join, duration, origin, heading, grip, basket, R, sx, sy, *, clear_left=False
+):
     """Round the outside of a handle post in fruit space, keeping both hands clear."""
     t = np.arange(len(path))
     wrist = path[:, 3]
@@ -52,6 +69,13 @@ def _around_post(path, join, duration, origin, heading, grip, basket, R, sx, sy)
     path[:, 2, :3] += ramp(join, 72) * heading.apply(
         R @ np.array([sx * 0.045, -sy * 0.055, 0.025])
     )
+    if clear_left:
+        # The passive fingers can catch the far post *before* crossing it.
+        # Pull them back first. Fade this extra displacement out by the
+        # corner so the final two-arm IK still targets the original reach.
+        path[:, 2, :3] += (ramp(join, 34) - ramp(34, 72)) * heading.apply(
+            R @ np.array([sx * 0.035, -sy * 0.022, 0.027])
+        )
 
 
 def _candidate(
@@ -68,6 +92,7 @@ def _candidate(
     duration=92,
     y=0.025,
     around_post=False,
+    clear_left=False,
 ):
     engine.restore(trace, node)
     scene = engine.scene
@@ -121,6 +146,7 @@ def _candidate(
             R,
             sg,
             np.sign(rel[1]),
+            clear_left=clear_left,
         )
     hands = np.tile([0.0, 1.0], (len(path), 1))
     q = node.tail.splice(Queue(path, hands))
@@ -140,6 +166,7 @@ def _candidate(
         pitch=pitch,
         hip=hip,
         twist=twist,
+        clear_left=clear_left,
     )
     # Match the terminal blend hints to the solved plateau as well. The
     # unconstrained IK targets are not valid FK hints for the next query.
@@ -154,8 +181,40 @@ def delivery(engine, trace, node):
     if node.locked_q is None or len(node.tail.pose) < LOOKAHEAD + HANDOVER:
         yield None, {"reason": "missing_delivery_prefix"}
         return
+    risk = trace.monitor.delivery_contacts.event
+    if risk and risk.t - node.t < 25:
+        # The normal near fork has at least 25 ticks before the hazard.
+        # A fork just after handback can have much less time to brake.
+        # Do not follow the already hazardous uncommitted wrist motion.
+        node = replace(node, tail=_brake(node.tail))
     engine.restore(trace, node)
     x, y, _ = placement_state(engine.scene)["xyz_m"]
+    # A measured strike on the rejected branch is evidence that even an
+    # apparently wide initial X margin was unsafe. Approach the opening
+    # from the outside edge and keep room for finger extension at release.
+    # Command offsets include tracking error. Only the measured release and
+    # detach coordinates determine whether the apple is over the opening.
+    if risk and abs(y) > BASKET_INSIDE_HALF_EXTENTS[1]:
+        # If already aligned with the opening in X, try the smaller
+        # setback first. Otherwise leave more room for forward drift.
+        routes = [(0.140, 0.090), (0.175, 0.080)]
+        aligned = abs(x) <= BASKET_INSIDE_HALF_EXTENTS[0]
+        routes.insert(0 if aligned else len(routes), (0.130, 0.055))
+        for depth, margin in routes:
+            yield _candidate(
+                engine,
+                trace,
+                node,
+                depth=depth,
+                y=margin,
+                height=0.170,
+                pitch=47,
+                twist=24,
+                turn=24,
+                duration=128,
+                around_post=True,
+                clear_left=True,
+            )
     if abs(x) < 0.08 and abs(y) > BASKET_INSIDE_HALF_EXTENTS[1] + 0.04:
         yield _candidate(
             engine,

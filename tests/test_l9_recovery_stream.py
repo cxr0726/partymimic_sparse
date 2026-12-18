@@ -19,6 +19,32 @@ from partymimic.evokeypoint.l9.vla_eval import build_l9_scene_from_case
 
 
 class SeamTest(unittest.TestCase):
+    def test_four_interior_samples_keep_ten_future_poses_and_fingers(self):
+        p = np.tile([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], (50, 6, 1))
+        p[..., 0] = np.arange(50)[:, None] / 100
+        old = Queue(p[:25], np.zeros((25, 2)))
+        incoming = Queue(p.copy(), np.ones((50, 2)))
+        incoming.pose[..., 1] = 0.05
+        incoming.pose[..., 3:] = [np.cos(0.4), 0, 0, np.sin(0.4)]
+        old.seal()
+        incoming.seal()
+        for interior, weights in (
+            (False, [0, 17 / 81, 64 / 81, 1]),
+            (True, [0.05792, 0.31744, 0.68256, 0.94208]),
+        ):
+            output = old.splice(incoming, blend=4, interior_blend=interior)
+            np.testing.assert_array_equal(output.pose[:10], old.pose[:10])
+            np.testing.assert_array_equal(output.hands[:10], old.hands[:10])
+            np.testing.assert_array_equal(output.pose[14:], incoming.pose[14:])
+            np.testing.assert_array_equal(output.hands[14:], incoming.hands[14:])
+            np.testing.assert_allclose(output.pose[:, :, 0], p[:, :, 0])
+            seam = output.pose[10:14, 3]
+            np.testing.assert_allclose(seam[:, 1] / 0.05, weights)
+            np.testing.assert_allclose(
+                np.arctan2(seam[:, 6], seam[:, 3]) / 0.4, weights
+            )
+            np.testing.assert_allclose(output.hands[10:14, 0], weights)
+
     def test_overlap_and_antipodal_quaternions(self):
         p = np.tile([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], (50, 6, 1))
         p[..., 0] = np.arange(len(p))[:, None] * 0.01

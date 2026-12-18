@@ -13,6 +13,7 @@ from ...gait_metrics import interfoot_force
 from ..collector import _fk_certificate_1d
 from ..replay import sliding_windows
 from ..vla_eval import build_l9_scene_from_case, extract_live_proprio46
+from .delivery_contacts import DeliveryContacts
 from .ik import project_reference, replay_fk_certificate
 from .monitor import Monitor
 from .stream import LOOKAHEAD
@@ -29,7 +30,7 @@ def write_json(file, data):
     )
 
 
-def replay(scene, controller, poses, hands, *, finish=None):
+def replay(scene, controller, poses, hands, *, finish=None, contacts=None):
     """No calls to restore, policy, IK, or teacher. Record observations before acting."""
     window = sliding_windows(poses)
     if hands.shape != (len(poses), 2) or not np.all((hands >= 0) & (hands <= 1)):
@@ -42,6 +43,8 @@ def replay(scene, controller, poses, hands, *, finish=None):
     def substep(s, step):
         nonlocal peak
         peak = max(peak, interfoot_force(s, wrench))
+        if contacts is not None and monitor.stage == "delivery":
+            contacts.observe(s, step, t, hands[t, 1])
         if finish is not None and t >= finish[0]:
             finish[1].observe(s, step)
 
@@ -86,8 +89,14 @@ def verify(trace, case, skill, root, onnx):
         from .terminal import Safety
 
         finish = (trace.spans[-1]["takeover_t"], Safety())
+    contacts = DeliveryContacts()
     stats, pack = replay(
-        scene, Sparse5Controller(onnx, scene), poses, hands, finish=finish
+        scene,
+        Sparse5Controller(onnx, scene),
+        poses,
+        hands,
+        finish=finish,
+        contacts=contacts,
     )
     safety = {} if finish is None else finish[1].summary()
     pack["witness"] = witness
@@ -98,6 +107,7 @@ def verify(trace, case, skill, root, onnx):
     observed = replay_fk_certificate(scene, pack["qpos"], pack["measured"])
     passed = bool(
         certified_stream
+        and contacts.event is None
         and safety.get("ok", True)
         and stats["ok"]
         and stats["hold"] >= 10
@@ -108,6 +118,7 @@ def verify(trace, case, skill, root, onnx):
     )
     return {
         "p0_passed": passed,
+        "delivery_contacts": contacts.summary(),
         **({"terminal_safety": safety} if safety else {}),
         "certified_stream": certified_stream,
         "replay": stats,
@@ -138,16 +149,23 @@ def save_failure(folder, trace, node, stage):
     fault = trace.event()
     # The physical evidence may lag the causal tick (e.g. a missed lift).
     # Retain that evidence, not the long idle suffix after detection.
-    end = trace.monitor.detected.get(fault.stage, len(trace.rows) - 1) + 1
+    detected = trace.monitor.detected.get(fault.stage, len(trace.rows) - 1)
+    end = max(node.t, fault.t, detected) + 1
+    risk = trace.monitor.delivery_contacts.event
+    if risk is not None:
+        end = max(end, risk.t + 1)
+    end = min(len(trace.rows), end)
     rows = trace.rows[node.t : end]
-    future = np.concatenate(
-        (
-            np.asarray([x.pose for x in trace.rows[end : end + LOOKAHEAD]]).reshape(
-                -1, 6, 7
-            ),
-            trace.tail.pose[:LOOKAHEAD],
-        )
-    )[:LOOKAHEAD]
+    pending = trace.rows[end : end + LOOKAHEAD]
+
+    def future(field, tail):
+        parts = [getattr(x, field)[None] for x in pending]
+        return np.concatenate([*parts, tail[:LOOKAHEAD]])[:LOOKAHEAD]
+
+    proof = {}
+    if node.locked_q is not None:
+        committed = future("witness", trace.locked_q)
+        proof["witness"] = np.concatenate([*(x.witness[None] for x in rows), committed])
     p, o, prev, fresh = node.tracker
     np.savez_compressed(
         folder / "branch.npz",
@@ -163,7 +181,9 @@ def save_failure(folder, trace, node, stage):
         fresh=fresh,
         queue=node.tail.pose,
         queue_hands=node.tail.hands,
-        future=future,
+        future=future("pose", trace.tail.pose),
+        future_hands=future("hands", trace.tail.hands),
+        **proof,
     )
     write_json(
         folder / "metadata.json",

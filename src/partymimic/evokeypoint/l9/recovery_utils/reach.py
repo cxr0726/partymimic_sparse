@@ -15,7 +15,7 @@ from ..placement import apple_grasp_span_geometry
 from .ik import _solve, _upper_audit, project_upper_queue
 from .plan import Plan, _ease, _grasp
 from .rollout import project_queue
-from .stream import LOOKAHEAD, Queue
+from .stream import HANDOVER, LOOKAHEAD, Queue
 
 _CLOSE = 94
 _DURATION = 150
@@ -59,9 +59,48 @@ def _path(stance, anchors, skill, center, depth, descent, lean=0.9):
     return targets, hands
 
 
-def reach(engine, trace, node, skill, *, upper_only=False):
+def _reopen(node, targets, hands):
+    """Preserve the actual missed grasp. Only open after the protected transition.
+
+    Start with an upward clearance motion before crossing the fruit. Decay
+    the locked wrist velocity instead of splicing a measured world position
+    into a moving virtual reference. Keep the original 150-tick lift budget.
+    """
+    i = np.arange(len(hands))
+    start = LOOKAHEAD + HANDOVER
+    hands[:, 1] += (1 - _ease((i - start) / 8)) * node.tail.hands[LOOKAHEAD - 1, 1]
+    clearance = _ease((i - LOOKAHEAD) / 21) * (1 - _ease((i - 34) / 35))
+    targets[:, 3, 2] += 0.045 * clearance
+    # Bring the load a little closer as the arm rises. A vertical-only
+    # lift can drive the elbow against its extension bound after a miss.
+    pull = targets[_CLOSE, 0, :2] - targets[_CLOSE, 3, :2]
+    pull *= 0.045 / max(0.10, np.linalg.norm(pull))
+    lift = _ease((i - _CLOSE - 18) / 40)
+    targets[:, 3, :2] += lift[:, None] * pull
+    targets[:, 3, 2] -= 0.026 * lift
+
+
+def _continue_motion(node, pose):
+    """Use only committed motion to build the uncommitted approach."""
+    i = np.arange(len(pose)) - (LOOKAHEAD - 1)
+    end = node.tail.pose[LOOKAHEAD - 1]
+    delta = end[:, :3] - node.tail.pose[LOOKAHEAD - 2, :, :3]
+    start = np.broadcast_to(end, pose.shape).copy()
+    start[:, :, :3] += (6 * np.tanh(i / 6))[:, None, None] * delta
+    return _interpolate(start, pose, _ease(i / 30)[:, None, None])
+
+
+def reach(engine, trace, node, skill, *, upper_only=False, retry=False):
     """Yield one frozen candidate per attempt. Restore the same fork every time."""
     rejection = node.monitor.gates()["apple"]
+    if retry:
+        if node.t != node.monitor.miss.confirmed or not engine.certify:
+            yield None, {"ok": False, "reason": "unconfirmed_miss"}
+            return
+        # A confirmed miss deliberately has a closed hand. Its own gate
+        # requires measured empty fingers, support and a settled fruit.
+        if rejection == "basket_unsettled":
+            rejection = ""
     if rejection or skill["stages"]["apple_hand"] != 1:
         yield None, {"ok": False, "reason": rejection or "requires_right_hand"}
         return
@@ -69,23 +108,40 @@ def reach(engine, trace, node, skill, *, upper_only=False):
     center, _ = apple_grasp_span_geometry(scene, 1)
     # First keep a margin on the demo bend. Only use its full range when
     # shorter reaches fail geometry or the physical test.
-    for depth, descent, lean in (
+    variants = (
         (0.0, 0.010, 0.9),
         (0.020, 0.005, 0.9),
         (0.010, 0.005, 0.9),
         (0.010, 0.005, 1.0),
-    ):
+    )
+    if retry:
+        # Preserve finger clearance over the table. Bias the grip cavity
+        # slightly above the fruit centre, then vary the reach in its plane.
+        variants = ((0.0, -0.010, 0.90), (0.01, -0.006, 0.95))
+        if not upper_only:
+            variants += ((0.02, -0.010, 0.90), (-0.01, -0.006, 0.85), (0.0, 0.0, 0.85))
+    for depth, descent, lean in variants:
         engine.restore(trace, node)
         stance = scene.keypoints()
-        target, hands = _path(
-            stance, scene.anchors(), skill, center, depth, descent, lean
-        )
+        anchors = scene.anchors()
+        if retry:
+            # A rolling sphere's spin is unrelated to a viable grasp axis.
+            anchors["apple"][3:] = scene.initial_anchors["apple"][3:]
+        target, hands = _path(stance, anchors, skill, center, depth, descent, lean)
+        if retry:
+            _reopen(node, target, hands)
         if upper_only:
             # Preserve the real base and the free hand. Waist joints are
             # available but the wrist cannot pull the supporting legs.
             target[:, [0, 2]] = stance[[0, 2]]
             pose, q, gap = _solve(scene, target, None, active=3, upper_only=True)
             checks = _upper_audit(scene, target, pose, q, gap, 3)
+        elif retry:
+            # Use wrist orientation as a soft task while retaining the
+            # position and stance tolerances through the entire lift.
+            pose, _, gap = _solve(
+                scene, target, None, active=3, wrist_rotation_weight=0.07
+            )
         else:
             pose, _, gap = _solve(scene, target, None, active=3)
         errors = np.linalg.norm(pose[..., :3] - target[..., :3], axis=-1)
@@ -104,6 +160,10 @@ def reach(engine, trace, node, skill, *, upper_only=False):
             "max_support_error_m": feet,
             "min_guard_distance_m": float(gap),
         }
+        if retry:
+            audit.update(
+                method="retry_" + audit["method"], first_close=node.monitor.miss.close
+            )
         if upper_only:
             audit.update(checks)
         if not audit["ok"]:
@@ -112,7 +172,15 @@ def reach(engine, trace, node, skill, *, upper_only=False):
         # Put the whole IK trajectory in the committed queue's horizontal
         # frame without sending the measured vs command global offset.
         pose[:, :, :2] += (node.tail.pose[0, 4:, :2] - pose[0, 4:, :2]).mean(axis=0)
-        queue = node.tail.splice(Queue(pose, hands))
+        if retry:
+            pose = _continue_motion(node, pose)
+            # The discarded student's uncommitted future may already be
+            # headed towards the basket. Extend only the locked boundary.
+            pose[:LOOKAHEAD] = node.tail.pose[:LOOKAHEAD]
+            hands[:LOOKAHEAD] = node.tail.hands[:LOOKAHEAD]
+            queue = Queue(pose, hands)
+        else:
+            queue = node.tail.splice(Queue(pose, hands))
         witness = None
         if upper_only:
             queue, witness, projection = project_upper_queue(

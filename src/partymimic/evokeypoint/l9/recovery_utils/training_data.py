@@ -33,8 +33,9 @@ from ..vla_export import (
     ego_video_feature,
     ego_video_writer,
 )
+from .delivery_contacts import DeliveryContacts
 from .ik import replay_fk_certificate
-from .stream import LOOKAHEAD
+from .stream import HANDOVER, LOOKAHEAD
 from .terminal import Safety
 from .verify import replay, write_json
 
@@ -58,7 +59,7 @@ def timeline(md):
     if not segments or n < MIN_TEACHER:
         raise ValueError("Missing repair or live trajectory")
     terminal = segments[-1].get("terminal", False)
-    spans = []
+    spans, physical_spans = [], []
     starts = []
     # 0 = rejected prefix / intermediate C, 1 = teacher, 2 = final C, 3 = preview.
     roles = np.zeros(md["length"], dtype=np.int8)
@@ -89,6 +90,28 @@ def timeline(md):
                 raise ValueError("Missing independent student execution")
         if type(a) is not int or not earliest <= a <= b - MIN_TEACHER:
             raise ValueError("Invalid, short or overlapping repairs")
+        physical_spans.append([a, b])
+        if s.get("rung") == "post_miss":
+            # Keep the true fork for physics. The first committed poses
+            # and extrapolation are history, not positive regrasp labels.
+            fork = s.get("fork_t", a)
+            if (
+                s["stage_id"] != "apple"
+                or type(fork) is not int
+                or fork < earliest
+                or s.get("supervision_t") != fork + LOOKAHEAD + HANDOVER
+                or a not in (fork, s["supervision_t"])
+                or not 0
+                <= s["first_close_t"]
+                < fork
+                < s["supervision_t"]
+                < s["reclose_t"]
+                < b
+                or not fork <= s["reopen_t"] <= s["reclose_t"] - 5
+                or b - s["supervision_t"] < MIN_TEACHER
+            ):
+                raise ValueError("Invalid post-miss supervision boundaries")
+            a = s["supervision_t"]
         spans.append([a, b])
         roles[a:b] = 1
         starts.extend(range(a, b - MIN_TEACHER + 1))
@@ -97,7 +120,7 @@ def timeline(md):
     if not terminal:
         roles[b:n] = 2
         starts.extend(range(b, n))
-    if spans != md["repair_spans"] or md.get("terminal", False) != terminal:
+    if physical_spans != md["repair_spans"] or md.get("terminal", False) != terminal:
         raise ValueError("Repair metadata does not match live segments")
     return roles, {
         "training_length": n,
@@ -105,6 +128,16 @@ def timeline(md):
         "repair_spans": spans,
         "valid_sample_indices": starts,
     }
+
+
+def training_segments(md, fields):
+    """Match the OpenLambda reader's takeover_t to the supervised interval."""
+    segments = [dict(s) for s in md["segments"]]
+    for segment, (start, _) in zip(segments, fields["repair_spans"], strict=True):
+        if start != segment["takeover_t"]:
+            segment["fork_t"] = segment["takeover_t"]
+            segment["takeover_t"] = start
+    return segments
 
 
 def check_candidate(md, case, stats_sha, onnx_sha, instruction):
@@ -140,9 +173,19 @@ def check_replay(scene, onnx, md, z):
     checker = (
         (md["segments"][-1]["takeover_t"], Safety()) if md.get("terminal") else None
     )
+    audit = DeliveryContacts()
     report, physical = replay(
-        scene, Sparse5Controller(onnx, scene), z["cmd"], z["hands"], finish=checker
+        scene,
+        Sparse5Controller(onnx, scene),
+        z["cmd"],
+        z["hands"],
+        finish=checker,
+        contacts=audit,
     )
+    if audit.event or (
+        "delivery_contacts" in md and md["delivery_contacts"] != audit.summary()
+    ):
+        raise ValueError("Unsafe or inconsistent delivery contacts in training replay")
     if report != md["replay"] or (checker and not checker[1].summary()["ok"]):
         raise ValueError("Independent physical replay failed")
     for k, v in physical.items():
@@ -378,6 +421,7 @@ def _export_episode(
             ticks=starts,
             frames=np.stack([rgb[t] for t in starts]),
         )
+    segments = training_segments(md, fields)
     item = {
         "episode_index": index,
         "length": len(roles),
@@ -394,14 +438,14 @@ def _export_episode(
         "p0_passed": True,
         "table_peak_N": md["replay"]["table_peak"],
         "stage_id": md["segments"][0]["stage_id"],
-        "segments": md["segments"],
+        "segments": segments,
         **fields,
         **fm_annotation(
             score, meta_sha, file_sha, rgb, rerendered=not (source / "rgb.npy").exists()
         ),
     }
     if len(md["segments"]) == 1:
-        item.update(takeover_t=md["takeover_t"], handback_t=md["handback_t"])
+        item.update(takeover_t=segments[0]["takeover_t"], handback_t=md["handback_t"])
     return item
 
 

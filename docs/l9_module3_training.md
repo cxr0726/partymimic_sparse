@@ -1,5 +1,7 @@
 # L-9 模块三恢复数据与 Round 1 混训
 
+2026-12-18 更新见[模块三 P0 复验](l9_module3_p0_retest.md)。新增的 `post_miss` 段保留首次抓空的状态历史。原记录 `takeover_t` 是实际接管拍，`supervision_t` 为接管后 18 拍。训练索引在 `fork_t` 中保留物理分叉点，以 `supervision_t` 写入该段的 `takeover_t` 与 `repair_spans` 起点。失败动作、已承诺的 10 拍和随后 8 拍均不作为重抓目标。FM 起点和 OpenLambda 读取边界同步。新导出会复验 M4 后的手篮和持果碰篮，旧包未重写。
+
 本轮在 [局部修复流程](l9_module3_recovery.md) 后加入 [导出器](../tools/data/export_l9_recovery.py) 和 [分段规则](../src/partymimic/evokeypoint/l9/recovery_utils/training_data.py)。沿用 [设计稿 §5.1](../EvoKeypoint_VLA_module3.md) 的完整落盘、选择性监督和固定基座。按本次决定，**FM 只供复核，不删样、不改变采样概率、不乘到损失上**。本轮完成数据与训练管线实测，未运行 5,000 步微调或 WiSE-FT。
 
 ## 训练池与归一化

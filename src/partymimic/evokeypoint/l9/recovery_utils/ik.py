@@ -176,7 +176,16 @@ def _fit_upper(ik, targets, active, guard):
     return poses, witness, gap
 
 
-def _solve(scene, targets, start_qpos, active=None, *, upper_only=False, guard=None):
+def _solve(
+    scene,
+    targets,
+    start_qpos,
+    active=None,
+    *,
+    upper_only=False,
+    guard=None,
+    wrist_rotation_weight=0.2,
+):
     """Warm-started bounded differential IK with one witness per 50 Hz frame.
 
     A nonzero root weight keeps the commanded navigation path. The torso
@@ -214,7 +223,7 @@ def _solve(scene, targets, start_qpos, active=None, *, upper_only=False, guard=N
         [[3.0, 0.5], [0.0, 0.23], [1.0, 0.2], [1.0, 0.2], [4.0, 0.35], [4.0, 0.35]]
     )
     if active is not None:
-        weights[active, 0] = 2.0
+        weights[active] = (2.0, wrist_rotation_weight)
         weights[1, 1] = 0.11
     damping = (5e-4 if active is None else 4e-5) * ik.identity
     weights = np.repeat(weights.flatten(), 3)

@@ -122,6 +122,37 @@ class ReferenceModesTest(unittest.TestCase):
         np.testing.assert_array_equal(q.pose, expected.pose)
         np.testing.assert_array_equal(q.hands, expected.hands)
 
+    def test_interior_blend_only_changes_student_switches(self):
+        scene = SimpleNamespace(
+            data=SimpleNamespace(xquat=self.imu[None, 3:]), body_ids=[0]
+        )
+        client = Mock()
+        client.predict.return_value = self.y, 0.0, 0.0
+        with patch(
+            "partymimic.evokeypoint.l9.recovery_utils.stream.extract_live_proprio46",
+            return_value=np.zeros(46),
+        ):
+            tail = self.prev.tail(25)
+            student, _ = predict(scene, Mock(), client, 1, tail, interior_blend=True)
+            np.testing.assert_allclose(
+                student.hands[10:14, 0], [0.05792, 0.31744, 0.68256, 0.94208]
+            )
+            original, _ = predict(
+                scene, Mock(), client, 1, tail, handback=True, pose_blend=12
+            )
+            option, _ = predict(
+                scene,
+                Mock(),
+                client,
+                1,
+                tail,
+                handback=True,
+                pose_blend=12,
+                interior_blend=True,
+            )
+            np.testing.assert_array_equal(option.pose, original.pose)
+            np.testing.assert_array_equal(option.hands, original.hands)
+
     def test_projection_only_starts_from_last_executed_row(self):
         scene = SimpleNamespace(
             data=SimpleNamespace(qpos=np.zeros(36)),

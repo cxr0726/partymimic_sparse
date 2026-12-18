@@ -36,6 +36,18 @@ def recovery_rungs(trace):
         for tag, node, phase in trace.candidates()
         if node.t >= lower and tag != "handback"
     }
+    # The last repair may have handed back just before a collision. Keep
+    # at least one independent tick, the committed horizon, the cross-fade
+    # and one braking tick. The entire candidate must pass contact replay.
+    if (
+        trace.spans
+        and trace.event().stage == "delivery"
+        and lower in trace.saved
+        and trace.event().t - lower >= LOOKAHEAD + HANDOVER + 1
+        and "M4" in trace.saved[lower].monitor.milestones
+        and not any(stage == "delivery" for _, stage in options.values())
+    ):
+        options["after_handover"] = (trace.saved[lower], "delivery")
     grip = trace.before_grip
     if "M1" in options and grip is not None and grip.t >= lower:
         m1, _ = options["M1"]
@@ -55,7 +67,7 @@ def recovery_rungs(trace):
         options.pop("pregrip", None)
     selected = []
     seen = set()
-    for tag in ("near", "mid", "M4", "M3", "M2", "M1", "pregrip"):
+    for tag in ("near", "mid", "after_handover", "M4", "M3", "M2", "M1", "pregrip"):
         if tag not in options:
             continue
         node, stage = options[tag]
@@ -63,6 +75,17 @@ def recovery_rungs(trace):
             continue
         seen.add((node.t, stage))
         selected.append((tag, node, stage))
+    # The four causal rollback rungs are unchanged. A failed grasp can also
+    # be retried *after* the miss without deleting the failed observation.
+    miss = getattr(getattr(trace, "monitor", None), "miss", None)
+    if miss and trace.monitor.stage == "apple" and miss.confirmed in trace.saved:
+        node = trace.saved[miss.confirmed]
+        if (
+            node.t >= lower
+            and node.locked_q is not None
+            and node.monitor.gates()["apple"] in ("basket_unsettled", "")
+        ):
+            selected.insert(0, ("post_miss", node, "apple"))
     return selected
 
 
@@ -82,6 +105,12 @@ def handback_result(trace, stage, handback_t):
 
 def proposals(engine, trace, skill, node, stage):
     engine.restore(trace, node)
+    if stage == "apple" and node.t == node.monitor.miss.confirmed:
+        from .recovery_utils.reach import reach
+
+        for upper in (True, False):
+            yield from reach(engine, trace, node, skill, retry=True, upper_only=upper)
+        return
     if stage == "carry" and trace.event().reason == "timeout":
         # A slower lift cannot fix navigation stalled with an intact grip.
         yield None, {"reason": "no_local_transport_target"}
@@ -211,6 +240,14 @@ class Recovery:
                     finish_observer=approach.observe,
                 )
                 flags["approach"] = approach.summary(require_upright=False)
+                if candidate.monitor.delivery_contacts.event:
+                    self.log(
+                        **flags,
+                        gate=3,
+                        reason="delivery_contact",
+                        contacts=candidate.monitor.delivery_contacts.summary(),
+                    )
+                    continue
                 if approach.basket > 0.05 or approach.table > 1:
                     self.log(**flags, gate=3, reason="approach_collision")
                     continue
@@ -228,12 +265,16 @@ class Recovery:
                     self.log(**flags, gate=3, reason="not_over_opening")
                     continue
                 held = engine.fork(candidate)
+                table_risk = False
                 for path in (
                     {},
+                    {"setback": 0.025},
                     {"early_left": False},
                     {"outward": 0.155, "back": 0.055, "lift": 0.0},
                     {"outward": 0.075, "back": 0.085, "lift": -0.04},
                 ):
+                    if "setback" in path and not table_risk:
+                        continue
                     engine.restore(candidate, held)
                     motion, info = finish_plan(engine.scene, held, **path)
                     options = dict(**flags, motion=info)
@@ -252,6 +293,7 @@ class Recovery:
                         # Changing the withdrawal cannot fix an earlier missed release.
                         if not outcome["release"]["ok"]:
                             break
+                        table_risk = outcome["safety"]["peak_table_N"] > 1
                         continue
                     span = dict(
                         stage_id=stage,
@@ -263,6 +305,7 @@ class Recovery:
                         method=audit["method"],
                         placement=placement,
                         withdraw_delta_m=info["withdraw_delta_m"],
+                        setback_m=info["setback_m"],
                         **outcome,
                     )
                     branch.spans.append(span)
@@ -302,6 +345,10 @@ class Recovery:
             # single locally plausible but unsuccessful edit must not
             # consume the entire search before causal alternatives run.
             reserve = sum(not n.monitor.gates()[s] for _, n, s in rungs[index + 1 :])
+            if tag == "post_miss":
+                # Give a confirmed grasp a second handback opportunity while
+                # keeping at least one earlier correction in reserve.
+                reserve = min(reserve, max(1, ceiling - self.calls - 2))
             call_limit = max(self.calls + 1, ceiling - reserve)
             if self.calls >= ceiling:
                 return None
@@ -313,7 +360,7 @@ class Recovery:
                 "event": asdict(trace.event()),
             }
             reason = node.monitor.gates()[stage]
-            if reason:
+            if reason and tag != "post_miss":
                 self.log(**base, reason=reason, gate=1)
                 continue
             for variant, (trial, audit) in enumerate(
@@ -336,6 +383,17 @@ class Recovery:
                     continue
                 candidate = e.restore(trace, node)
                 e.execute(candidate, trial.queue, trial.ticks, trial.witness)
+                if tag == "post_miss" and (
+                    not candidate.monitor.miss.regrasped(candidate.monitor.milestones)
+                    or candidate.monitor.miss.table_peak > 1.0
+                ):
+                    self.log(
+                        **flags,
+                        gate=3,
+                        reason="retry_not_clean",
+                        retry=asdict(candidate.monitor.miss),
+                    )
+                    continue
                 if not local_ready(candidate, stage):
                     self.log(
                         **flags,
@@ -348,11 +406,22 @@ class Recovery:
                 hb = e.fork(candidate)
                 # Retry from the exact post-IK node. The short extension
                 # consumes the remaining planned motion, never a failed C.
-                for extra in (0, 18):
+                resumes = [(hb, 0)]
+                if tag == "post_miss":
+                    # A rejected delivery may have collided almost immediately
+                    # after handback. Try a fresh query at the first confirmed
+                    # lift, before reverting to a pre-grasp correction. This
+                    # still preserves all ten previously consumed poses.
+                    lift = candidate.saved[candidate.monitor.milestones["M4"]]
+                    if lift.t < hb.t and not lift.monitor.gates()["delivery"]:
+                        resumes.append((lift, lift.t - hb.t))
+                else:
+                    resumes.append((hb, 18))
+                for resume, extra in resumes:
                     if self.calls >= call_limit:
                         break
-                    branch = e.restore(candidate, hb)
-                    if extra:
+                    branch = e.restore(candidate, resume)
+                    if extra > 0:
                         if len(branch.rows) + extra - node.t - step_ticks > 150:
                             break
                         q, w = hb.tail, None
@@ -408,10 +477,17 @@ class Recovery:
                         "pose_blend": blend,
                         "independent_t": handback + LOOKAHEAD + blend,
                     }
+                    if tag == "post_miss":
+                        span.update(
+                            first_close_t=node.monitor.miss.close,
+                            supervision_t=node.t + LOOKAHEAD + HANDOVER,
+                            reclose_t=candidate.monitor.miss.reclose,
+                            reopen_t=candidate.monitor.miss.reopen,
+                        )
                     if step_ticks:
                         span["step_end_t"] = node.t + step_ticks
                     branch.spans.append(span)
-                    branch.handback = e.fork(branch) if extra else hb
+                    branch.handback = e.fork(branch) if extra > 0 else resume
                     local = branch.monitor.summary()
                     self.calls += 1
                     # Keep a short timeout for a stalled continuation. Longer
@@ -471,8 +547,13 @@ class Recovery:
                         if not (
                             self.terminal_delivery
                             and branch.monitor.stage == "delivery"
-                            and branch.release_t is not None
-                            and checks["replay"]["hold"] < 10
+                            and (
+                                not checks.get("delivery_contacts", {}).get("ok", True)
+                                or (
+                                    branch.release_t is not None
+                                    and checks["replay"]["hold"] < 10
+                                )
+                            )
                         ):
                             continue
                         branch.release_rejected = True

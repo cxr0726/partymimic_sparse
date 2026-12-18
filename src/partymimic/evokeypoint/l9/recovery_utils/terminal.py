@@ -26,12 +26,16 @@ DWELL = 17
 FINISH_TICKS = RISE + RISE_TICKS + DWELL
 
 
-def _upright(scene, start, feet):
+def _upright(scene, start, feet, *, setback=0.0):
     """Neutral joint-space guide, then re-solve both legs at the planted feet."""
     goal = start.copy()
     goal[:2] = feet[:, :2].mean(0)
+    # Keep the feet anchored while allowing a small rearward hip bias
+    # when the thighs would sweep through the table edge on the way up.
+    yaw = _yaw(start[:7])
+    goal[:2] -= setback * np.array([np.cos(yaw), np.sin(yaw)])
     goal[2] = 0.765
-    goal[3:7] = Rotation.from_euler("z", _yaw(start[:7])).as_quat(scalar_first=True)
+    goal[3:7] = Rotation.from_euler("z", yaw).as_quat(scalar_first=True)
     # G1 witness order is free root, 12 leg, 3 waist, 7 left and 7 right arm.
     goal[19:22] = 0
     for i, side in ((22, 1), (29, -1)):
@@ -46,7 +50,7 @@ def _upright(scene, start, feet):
 
 
 def finish_plan(
-    scene, node, *, outward=0.115, back=0.085, lift=-0.015, early_left=True
+    scene, node, *, outward=0.115, back=0.085, lift=-0.015, early_left=True, setback=0.0
 ):
     """Open at rest, slide clear of the handle, then stand with fixed supports."""
     initial = node.tail.pose[LOOKAHEAD - 1]
@@ -79,6 +83,7 @@ def finish_plan(
     )
     info = {
         "left_start": left_start,
+        "setback_m": setback,
         "withdraw_delta_m": delta.tolist(),
         "withdraw": audit,
     }
@@ -86,7 +91,7 @@ def finish_plan(
         return None, {**info, "reason": "withdraw_" + audit["reason"]}
 
     # Include the committed stationary overlap in the second speed audit.
-    target = _upright(scene, w[-1], initial[4:])
+    target = _upright(scene, w[-1], initial[4:], setback=setback)
     p = np.concatenate([packet.pose[-LOOKAHEAD:], target])
     stand, q, audit = project_upper_queue(
         scene, Queue(p, np.zeros((len(p), 2))), w[-LOOKAHEAD:], RISE_TICKS

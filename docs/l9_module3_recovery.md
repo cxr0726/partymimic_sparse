@@ -1,5 +1,7 @@
 # L-9 模块 3 局部修复与交还
 
+2026-12-18 新增[抓空后重试、投递提前避碰和换块实验](l9_module3_p0_retest.md)。下文早期成功率按当时的验收规则统计。
+
 当前推荐在 LoRA32 30k 上用严格一维 50/25 生成失败现场。默认由教师收尾失败投递，提篮、搬篮、抓果仍交还学生。见下文 20 个新增未见布局的配对测试。训练 50 布局和历史验证 15 布局原表采用旧版投递交还。[全量微调 20k 的消融](l9_stream_ablation.md)使用另一组权重。下文 12 月 15 日的四条自主成功属于初次在九个历史失败布局上的观察，不能直接与原六条成功相加。
 
 这套工具覆盖 [设计稿](../EvoKeypoint_VLA_module3.md) 的 Step 1–4。入口在 [recover_l9_vla.py](../tools/eval/recover_l9_vla.py) 和 [l9_recovery_fm.py](../tools/eval/l9_recovery_fm.py)。[搜索入口](../src/partymimic/evokeypoint/l9/recovery.py) 调用 [recovery_utils 子包](../src/partymimic/evokeypoint/l9/recovery_utils) 中的辅助模块，独立于原采集器、原评估器和 OpenLambda 训练代码。它读取已有技能、场景、全身 IK、Sparse5 和机器人相机。一次只修当前子任务。

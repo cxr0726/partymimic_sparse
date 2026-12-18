@@ -56,6 +56,14 @@ class Trace:
             (e for e in self.monitor.events[::-1] if e.stage == self.monitor.stage),
             self.monitor.timeout(len(self.rows) - 1),
         )
+        contacts = getattr(self.monitor, "delivery_contacts", None)
+        if (
+            event.stage == "delivery"
+            and contacts
+            and contacts.event
+            and contacts.event.t <= event.t
+        ):
+            return contacts.event
         # The fruit can enter the basket, then the wrist hooks the handle.
         # There is no "outside basket" event in that case, and by the time
         # we reach the episode limit the useful release forks have expired.
@@ -149,10 +157,13 @@ def project_queue(scene, queue, locked_q, count):
 class Engine:
     """One live MuJoCo instance. Traces share their immutable executed prefixes."""
 
-    def __init__(self, scene, onnx, *, seed, certify=True, period=EXECUTE):
+    def __init__(
+        self, scene, onnx, *, seed, certify=True, period=EXECUTE, interior_blend=False
+    ):
         if period not in (15, 25):
             raise ValueError("Use 15 or 25 control ticks per VLA query")
         self.period = period
+        self.interior_blend = interior_blend
         self.scene = scene
         self.controller = Sparse5Controller(onnx, scene)
         if self.controller.future != LOOKAHEAD:
@@ -229,14 +240,18 @@ class Engine:
 
         def observe(scene, step):
             self.foot(scene, step)
-            finish_observer(scene, step)
+            if finish_observer is not None:
+                finish_observer(scene, step)
+            if trace.monitor.stage == "delivery":
+                trace.monitor.delivery_contacts.observe(
+                    scene, step, t, queue.hands[i, 1]
+                )
 
-        substep = self.foot if finish_observer is None else observe
         for i in range(count):
             t = len(trace.rows)
             self.peak = 0.0
             act = self.controller.act(queue.pose[i : i + LOOKAHEAD + 1])
-            self.scene.step(act, queue.hands[i], substep_observer=substep)
+            self.scene.step(act, queue.hands[i], substep_observer=observe)
             event = trace.monitor.step(
                 self.scene, t, queue.hands[i], self.peak, m3_floor=m3_floor
             )
@@ -270,6 +285,8 @@ class Engine:
                 milestone = (
                     t + 1 in trace.monitor.milestones.values()
                     or t + 1 == trace.monitor.stable_m3
+                    or t + 1 == trace.monitor.miss.confirmed
+                    or (t + 1 == m3_floor and trace.monitor.stage == "delivery")
                 )
                 if (t + 1) % 10 == 0 or milestone:
                     node = self.fork(trace)
@@ -285,6 +302,9 @@ class Engine:
                     trace.release_t = t
                     if event is None:
                         event = Event(t, "delivery", "release_not_settled")
+                risk = trace.monitor.delivery_contacts.event
+                if risk and risk.t == t:
+                    event = risk
                 if event is not None:
                     # Pin just the two periodic nodes needed after delayed detection.
                     for name, tick, _ in ladder(event, [s.t for s in trace.ring], {}):
@@ -325,6 +345,7 @@ class Engine:
                 pose_blend=trace.spans[-1].get("pose_blend")
                 if handback and t == start and trace.spans
                 else None,
+                interior_blend=self.interior_blend,
                 audit=handback_audit if handback and t == start else None,
             )
             count = min(self.period, limit - t)
@@ -359,7 +380,9 @@ class Engine:
             )
             queue = Queue(pose, hands)
             if not native and trace.tail is not None:
-                queue = trace.tail.splice(queue, blend=4)
+                queue = trace.tail.splice(
+                    queue, blend=4, interior_blend=self.interior_blend
+                )
             count = min(self.period, steps - t)
             witness = None
             if not native and self.certify:

@@ -135,7 +135,7 @@ def recovery_starts(length: int, segments: list[dict], *, certified=False) -> li
                 resume = prior.get("independent_t", prior.get("handback_t"))
                 if type(resume) is not int or resume >= next_span["takeover_t"]:
                     raise ValueError("missing student continuation before next repair")
-        spans.append((segment["takeover_t"], end))
+        spans.append((segment.get("supervision_t", segment["takeover_t"]), end))
     return block_starts(usable, spans)
 
 
