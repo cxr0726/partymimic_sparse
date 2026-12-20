@@ -34,6 +34,8 @@ with videos, the data-diversity analysis, the recipe ablation, the SuperMimic fu
 
 The [module 1 handoff](docs/module1_handoff.md) includes a reproducible A-3 rollout, validation results, videos and open issues. The [A-3 implementation guide](docs/humano_a3.md) describes object-centric demonstration collection with the G1 sparse5 policy and articulated Dex3 hands.
 
+The [HuScale T2 guide](docs/huscale_t2.md) covers retargeting a pick-and-place demonstration to Sparse5, checking physical replay and exporting synchronized OpenLambda data.
+
 ## Results on held-out motions
 
 Body position error (mm, lower is better), scored by the

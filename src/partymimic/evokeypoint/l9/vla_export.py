@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import gc
 import json
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import mujoco as mj
 import numpy as np
@@ -160,12 +161,15 @@ def compute_impel_engagement(
     e_wrists = max(wrist_kin, wrist_f)
 
     # 3: Hands (object-hand contact force + active closure / opening velocity)
-    obj_hand_N = (
-        float(contacts["basket_left"])
-        + float(contacts["basket_right"])
-        + float(contacts["apple_left"])
-        + float(contacts["apple_right"])
-    )
+    if "object_hand_N" in contacts:
+        obj_hand_N = float(contacts["object_hand_N"])
+    else:
+        obj_hand_N = (
+            float(contacts["basket_left"])
+            + float(contacts["basket_right"])
+            + float(contacts["apple_left"])
+            + float(contacts["apple_right"])
+        )
     hand_f = np.clip(max(obj_hand_N, forces[3]) / 2.0, 0.0, 1.0)
     hand_rate = (
         float(np.max(np.abs(cur_hand - prev_hand)) / dt) if prev_hand is not None else 0.0
@@ -451,8 +455,7 @@ def export_l9_episode(
             d = scene.data
             kp = scene.keypoints()
             sync_err = float(np.max(np.abs(kp[0] - archived_pelvis[f])))
-            if sync_err > max_pelvis_sync_err:
-                max_pelvis_sync_err = sync_err
+            max_pelvis_sync_err = max(max_pelvis_sync_err, sync_err)
             if sync_err > 1e-5:
                 raise RuntimeError(
                     f"Determinism drift at frame {f} for {run_dir.name}: "
@@ -616,9 +619,6 @@ def export_l9_dataset(
 ) -> dict[str, Any]:
     """Export validated L-9 runs into a LeRobot/OpenLambda Parquet+MP4 dataset."""
     out_root = Path(out_root)
-    meta_dir = out_root / "meta"
-    meta_dir.mkdir(parents=True, exist_ok=True)
-
     task_to_id: dict[str, int] = {}
     jobs: list[dict[str, Any]] = []
     for ep_idx, run_dir in enumerate(run_dirs):
@@ -661,15 +661,30 @@ def export_l9_dataset(
                 )
 
     episodes_meta = [episodes_by_idx[i] for i in range(len(jobs))]
+    return write_sparse5_metadata(out_root, dataset_name, episodes_meta, task_to_id)
+
+
+def write_sparse5_metadata(
+    out_root: Path,
+    dataset_name: str,
+    episodes_meta: Sequence[dict[str, Any]],
+    task_to_id: dict[str, int],
+    *,
+    task: str = TASK,
+    stage_names: Sequence[str] = STAGE_NAMES,
+) -> dict[str, Any]:
+    """Share one Parquet, normalization and OpenLambda contract across Sparse5 tasks."""
+    meta_dir = out_root / "meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
     total_frames = sum(int(ep["length"]) for ep in episodes_meta)
 
     # Stream written Parquet files to compute exact q01/q99 over ALL valid anchored 53D rows
     # (strictly excluding repeated tail-padding rows per Blueprint v2.4 §1.2(2)).
-    total_valid_rows = sum(
-        int(ep["length"]) * CHUNK_FRAMES
-        - (min(int(ep["length"]), CHUNK_FRAMES) * (min(int(ep["length"]), CHUNK_FRAMES) - 1)) // 2
-        for ep in episodes_meta
-    )
+    total_valid_rows = 0
+    for ep in episodes_meta:
+        length = int(ep["length"])
+        width = min(length, CHUNK_FRAMES)
+        total_valid_rows += length * width - width * (width - 1) // 2
     proprio_cat = np.empty((total_frames, PROPRIO_DIM), dtype=np.float32)
     actions_cat = np.empty((total_valid_rows, ACTION_DIM), dtype=np.float32)
     p_cursor = 0
@@ -701,8 +716,8 @@ def export_l9_dataset(
         "normalization_contract": NORMALIZATION_CONTRACT,
         "action_dim": ACTION_DIM,
         "proprio_dim": PROPRIO_DIM,
-        "valid_action_rows": int(len(actions_cat)),
-        "valid_proprio_rows": int(len(proprio_cat)),
+        "valid_action_rows": len(actions_cat),
+        "valid_proprio_rows": len(proprio_cat),
         "action": _quantile_stats(actions_cat),
         "proprio": _quantile_stats(proprio_cat),
     }
@@ -724,7 +739,7 @@ def export_l9_dataset(
     info_payload = {
         "codebase_version": "v2.1",
         "robot_type": "unitree_g1_dex3",
-        "task": TASK,
+        "task": task,
         "fps": CONTROL_HZ,
         "total_episodes": len(episodes_meta),
         "total_frames": total_frames,
@@ -753,7 +768,7 @@ def export_l9_dataset(
                 "shape": [IMPEL_DIM],
                 "names": list(IMPEL_CHANNEL_NAMES),
             },
-            "meta.stage_id": {"dtype": "int32", "shape": [1], "names": list(STAGE_NAMES)},
+            "meta.stage_id": {"dtype": "int32", "shape": [1], "names": list(stage_names)},
         },
     }
     (meta_dir / "info.json").write_text(
@@ -816,6 +831,6 @@ def export_l9_dataset(
         "out_root": str(out_root),
         "total_episodes": len(episodes_meta),
         "total_frames": total_frames,
-        "valid_action_rows": int(len(actions_cat)),
+        "valid_action_rows": len(actions_cat),
         "episodes": episodes_meta,
     }
