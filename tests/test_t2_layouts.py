@@ -50,3 +50,39 @@ class T2LayoutTest(unittest.TestCase):
         for seed, index in [(0, -1), (-1, 0)]:
             with self.assertRaises(ValueError):
                 sample(seed, index)
+
+    def test_extended_balances_successes_including_retries(self):
+        strips = []
+        starts = []
+        for i in range(120):
+            a, pose, row = moderate_layout(
+                self.skill, 2026122301, i, profile="extended"
+            )
+            _, _, retry = moderate_layout(
+                self.skill, 2026122301, i + 120, profile="extended"
+            )
+            strip = row["lateral_strip"]
+            strips.append(strip)
+            self.assertEqual(strip // 20, i % 6)
+            self.assertEqual(retry["lateral_strip"], strip)
+            self.assertEqual(retry["slot"], i)
+            self.assertNotEqual(
+                row["spawn_table_delta_xy_m"], retry["spawn_table_delta_xy_m"]
+            )
+            for sample in (row, retry):
+                x, y = sample["bottle_table_xy_m"]
+                self.assertTrue(-0.21 <= x <= -0.145)
+                self.assertEqual(int((y + 0.36) / 0.006), strip)
+            dx, dy = row["spawn_table_delta_xy_m"]
+            angle = row["spawn_delta_yaw_deg"]
+            starts.append((dx, dy, angle))
+            np.testing.assert_allclose(pose[:2], [1 - dy, -2 + dx])
+            self.assertAlmostEqual(np.rad2deg(_yaw(pose)), angle)
+            np.testing.assert_array_equal(a["box"], self.skill["anchors"]["box"])
+        self.assertEqual(sorted(strips), list(range(120)))
+        self.assertTrue(np.all(np.min(starts, axis=0) >= [-0.40, -0.14, -12]))
+        self.assertTrue(np.all(np.max(starts, axis=0) <= [0.10, 0.14, 12]))
+        self.assertLess(np.min(starts, axis=0)[0], -0.35)
+        self.assertGreater(np.max(starts, axis=0)[2], 10)
+        with self.assertRaises(ValueError):
+            moderate_layout(self.skill, 0, 0, profile="unknown")

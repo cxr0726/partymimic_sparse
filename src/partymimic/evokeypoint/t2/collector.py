@@ -13,7 +13,7 @@ from ..skill import FPS
 from ..walking import _yaw
 from . import DEFAULT_ONNX
 from .demo import DEFAULT_SKILL, TASK, load_skill
-from .layouts import moderate_layout
+from .layouts import PROFILES, moderate_layout
 from .metrics import evaluate
 from .plan import (
     CARRY_WALK_XY,
@@ -145,8 +145,17 @@ def _validate_candidate(scene, controller, initial, trajectory, max_extra, min_e
 
 
 def collect(
-    skill, out, *, onnx=DEFAULT_ONNX, seed=None, layout_index=None, refine_rounds=None
+    skill,
+    out,
+    *,
+    onnx=DEFAULT_ONNX,
+    seed=None,
+    layout_index=None,
+    refine_rounds=None,
+    layout_profile="moderate",
 ):
+    if layout_index is None and layout_profile != "moderate":
+        raise ValueError("A layout profile requires a layout index")
     if refine_rounds is None:
         refine_rounds = 2 if layout_index is not None else 0
     if refine_rounds < 0:
@@ -160,7 +169,9 @@ def collect(
     else:
         if seed is None:
             raise ValueError("A layout index requires a master seed")
-        anchors, spawn, params = moderate_layout(skill, seed, layout_index)
+        anchors, spawn, params = moderate_layout(
+            skill, seed, layout_index, profile=layout_profile
+        )
     scene = T2Scene(anchors=anchors)
     reset_robot(scene, spawn)
     controller = Sparse5Controller(onnx, scene)
@@ -270,6 +281,12 @@ def main():
         help="Stratify bottle positions across six bins with --seed",
     )
     parser.add_argument(
+        "--layout-profile",
+        choices=PROFILES,
+        default="moderate",
+        help="Use extended for a wider spawn and 120 stratified lateral positions",
+    )
+    parser.add_argument(
         "--refine-rounds",
         type=int,
         help="Correction rounds per stage (default: 2 for indexed layouts, 0 otherwise)",
@@ -279,6 +296,8 @@ def main():
         parser.error("--refine-rounds requires --out and a nonnegative value")
     if args.layout_index is not None and (args.seed is None or args.verify):
         parser.error("--layout-index requires --seed and --out")
+    if args.layout_profile != "moderate" and args.layout_index is None:
+        parser.error("--layout-profile requires --layout-index")
     if args.verify:
         report = verify(args.verify, args.onnx)
     else:
@@ -288,6 +307,7 @@ def main():
             onnx=args.onnx,
             seed=args.seed,
             layout_index=args.layout_index,
+            layout_profile=args.layout_profile,
             refine_rounds=args.refine_rounds,
         )
     print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))

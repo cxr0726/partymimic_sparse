@@ -3,3 +3,4 @@
 from pathlib import Path
 
 DEFAULT_ONNX = Path("results/humano_a3/sparse5.onnx")
+EXTENDED_SLOTS = 120
