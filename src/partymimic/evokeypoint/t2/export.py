@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import gc
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -163,6 +165,124 @@ def _episode(run, report, root, index, task_id, onnx):
     }
 
 
+def _report(run):
+    report = json.loads((run / "report.json").read_text(encoding="utf-8"))
+    require_accepted(report)
+    if not report["instruction"].strip():
+        raise ValueError(f"Missing T2 instruction in {run}")
+    return report
+
+
+def _sha(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _source(run, model_hash):
+    return {
+        "case": run.name,
+        "report": _sha(run / "report.json"),
+        "reference": _sha(run / "reference_1d.npz"),
+        "model": model_hash,
+    }
+
+
+def _read_slot(root, index, source):
+    entry = json.loads((root / ".t2" / f"{index}.json").read_text())
+    episode = entry["episode"]
+    if entry["source"] != source or episode["episode_index"] != index:
+        raise ValueError(f"Different T2 source for slot {index}")
+    for key in ("video", "parquet"):
+        path = root / episode[key]
+        if _sha(path) != entry[key]:
+            raise ValueError(f"Changed T2 export file: {path}")
+    return episode
+
+
+def export_one(run, out, index, *, onnx=DEFAULT_ONNX):
+    """Render one slot of a single-instruction dataset. Use one worker per slot.
+
+    The JSON receipt is committed last, so an interrupted pair can be retried.
+    Existing receipts bind the slot to its original source and both output files.
+    """
+    if index < 0:
+        raise ValueError("Negative T2 export index")
+    run, out = Path(run), Path(out)
+    report = _report(run)
+    source = _source(run, _sha(Path(onnx)))
+    journal = out / ".t2"
+    receipt = journal / f"{index}.json"
+    if receipt.exists():
+        return _read_slot(out, index, source)
+    if (out / "meta").exists() or (
+        out.exists() and any(out.iterdir()) and not journal.is_dir()
+    ):
+        raise FileExistsError(f"Expected an unpublished T2 dataset: {out}")
+    journal.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=journal) as staging:
+        root = Path(staging)
+        episode = _episode(run, report, root, index, 0, onnx)
+        # Release native MuJoCo and ONNX resources in persistent workers.
+        gc.collect()
+        entry = {"episode": episode, "source": source}
+        for key in ("video", "parquet"):
+            path = root / episode[key]
+            entry[key] = _sha(path)
+            dst = out / episode[key]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            path.replace(dst)
+        marker = root / "receipt.json"
+        marker.write_text(json.dumps(entry, allow_nan=False) + "\n")
+        marker.replace(receipt)
+    return episode
+
+
+def finalize(runs, out, *, onnx=DEFAULT_ONNX, dataset_name="huscale_t2_sparse5"):
+    """Check every slot in order and atomically publish the training metadata."""
+    runs, out = list(map(Path, runs)), Path(out)
+    if not runs or len({r.resolve() for r in runs}) != len(runs):
+        raise ValueError("Expected a nonempty sequence of distinct T2 runs")
+    expected = {f"{i}.json" for i in range(len(runs))}
+    if {p.name for p in (out / ".t2").glob("*.json")} != expected:
+        raise ValueError("Incomplete or extra T2 export slots")
+    model_hash = _sha(Path(onnx))
+    episodes, prompts = [], set()
+    for i, run in enumerate(runs):
+        prompt = _report(run)["instruction"].strip()
+        prompts.add(prompt)
+        episode = _read_slot(out, i, _source(run, model_hash))
+        if episode["tasks"] != [prompt] or len(prompts) != 1:
+            raise ValueError("Incremental T2 export requires a single instruction")
+        episodes.append(episode)
+    # The metadata writer derives prepare_metadata.root_path from root.name.
+    # Keep that name and link existing data only for computing the global stats.
+    with TemporaryDirectory(dir=out / ".t2") as staging:
+        root = Path(staging) / out.name
+        root.mkdir()
+        (root / "data").symlink_to((out / "data").resolve(), target_is_directory=True)
+        result = write_sparse5_metadata(
+            root,
+            dataset_name,
+            episodes,
+            {prompt: 0},
+            task=TASK,
+            stage_names=STAGE_NAMES,
+        )
+        meta = out / "meta"
+        if meta.exists():
+            if any(
+                (meta / p.name).read_bytes() != p.read_bytes()
+                for p in (root / "meta").iterdir()
+            ):
+                raise FileExistsError(f"Different metadata already present: {meta}")
+        else:
+            (root / "meta").rename(meta)
+    return {**result, "out_root": str(out)}
+
+
 def export_t2_dataset(
     run_dirs, *, out_root, onnx=DEFAULT_ONNX, dataset_name="huscale_t2_sparse5"
 ):
@@ -175,11 +295,8 @@ def export_t2_dataset(
         root = Path(staging) / out.name
         tasks, episodes = {}, []
         for index, run in enumerate(map(Path, run_dirs)):
-            report = json.loads((run / "report.json").read_text(encoding="utf-8"))
-            require_accepted(report)
+            report = _report(run)
             prompt = report["instruction"].strip()
-            if not prompt:
-                raise ValueError(f"Missing T2 instruction in {run}")
             task_id = tasks.setdefault(prompt, len(tasks))
             episodes.append(_episode(run, report, root, index, task_id, onnx))
         if not episodes:
