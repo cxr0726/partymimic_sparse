@@ -158,12 +158,7 @@ def _grip_sample(scene, palm, cylinders, finger_bodies):
     return gap, len(loaded)
 
 
-def evaluate(scene, controller, steps, *, record=None):
-    """Stream live windows, observe every physics step and record post-step qpos."""
-    if scene.model.opt.cone != mj.mjtCone.mjCONE_ELLIPTIC:
-        raise ValueError("T2 force measurements require elliptic contacts")
-    pairs = _channels(scene)
-    substeps = np.empty((4, 8))
+def grip_geometry(scene):
     m = scene.model
     palm = m.geom("right_dex3_palm_collision").id
     cylinders = set(
@@ -173,6 +168,16 @@ def evaluate(scene, controller, steps, *, record=None):
         )
     )
     fingers = {m.jnt_bodyid[j] for j in m.actuator_trnid[scene.hand_act[1], 0]}
+    return palm, cylinders, fingers
+
+
+def evaluate(scene, controller, steps, *, record=None):
+    """Stream live windows, observe every physics step and record post-step qpos."""
+    if scene.model.opt.cone != mj.mjtCone.mjCONE_ELLIPTIC:
+        raise ValueError("T2 force measurements require elliptic contacts")
+    pairs = _channels(scene)
+    substeps = np.empty((4, 8))
+    palm, cylinders, fingers = grip_geometry(scene)
 
     def observe(current, substep):
         substeps[substep] = _loads(current, pairs)

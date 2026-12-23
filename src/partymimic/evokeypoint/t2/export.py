@@ -149,7 +149,9 @@ def _episode(run, report, root, index, task_id, onnx):
     return {
         "episode_index": index,
         "case": run.name,
-        "source_episode_index": report.get("episode_index", index),
+        "source_episode_index": report.get(
+            "episode_index", report.get("randomization", {}).get("index", index)
+        ),
         "seed": report.get("seed", report.get("randomization", {}).get("seed")),
         "length": n,
         "tasks": [report["instruction"].strip()],

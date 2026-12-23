@@ -222,6 +222,9 @@ class Planner:
         approach = self.approach()
         grasp = self.grasp(approach)
         carry = self.carry(grasp)
+        return self.finish(approach, grasp, carry)
+
+    def finish(self, approach, grasp, carry):
         place = self.place(carry)
         parts = (approach, grasp, carry, place)
         lengths = [len(part.cmd) for part in parts]

@@ -6,6 +6,7 @@ import mujoco as mj
 import numpy as np
 
 from partymimic.evokeypoint.scene import HAND_CLOSED
+from partymimic.evokeypoint.t2.render import ORANGE, _overlay_reference
 from partymimic.evokeypoint.t2.scene import (
     ASSET_DIR,
     BOX_BOTTOM,
@@ -95,6 +96,41 @@ class T2SceneTest(unittest.TestCase):
         for invalid in (np.nan, -0.01, 1.01):
             with self.assertRaises(ValueError):
                 s.step(np.zeros(29), [0, invalid])
+
+    def test_world_reference_overlay_adds_only_robot_and_preserves_state(self):
+        s = self.scene
+        visual = mj.MjvScene(s.model, maxgeom=512)
+        mj.mjv_addGeoms(
+            s.model,
+            s.data,
+            mj.MjvOption(),
+            mj.MjvPerturb(),
+            mj.mjtCatBit.mjCAT_ALL,
+            visual,
+        )
+        n = visual.ngeom
+        ids = [
+            g.objid
+            for g in visual.geoms[:n]
+            if g.objtype == mj.mjtObj.mjOBJ_GEOM and s.geom_part[g.objid][0] >= 0
+        ]
+        self.assertTrue(0 < len(ids) < n)
+        initial = s.snapshot()
+        reference = mj.MjData(s.model)
+        witness = np.r_[self.root, s.default_q]
+        witness[0] += 0.2
+        _overlay_reference(s, visual, reference, witness, [0, 0.88])
+        self.assertEqual(visual.ngeom, n + len(ids))
+        np.testing.assert_array_equal(s.snapshot(), initial)
+        np.testing.assert_allclose(reference.qpos[s.hand_q], s._fingers([0, 0.88]))
+        self.assertTrue(0 < ORANGE[3] < 1)
+        for i, idx in enumerate(ids, n):
+            ghost = visual.geoms[i]
+            np.testing.assert_array_equal(ghost.rgba, ORANGE)
+            np.testing.assert_allclose(ghost.pos, reference.geom_xpos[idx], atol=1e-6)
+        np.testing.assert_allclose(
+            visual.geoms[n].pos - s.data.geom_xpos[ids[0]], [0.2, 0, 0], atol=1e-6
+        )
 
     def test_snapshot_and_substep_replay(self):
         s = self.scene

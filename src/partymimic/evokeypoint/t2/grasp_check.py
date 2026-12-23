@@ -24,6 +24,13 @@ AXES = {
 }
 
 
+DIAGONALS = {
+    f"{x_name}_{y_name}": np.array([x, y, 0]) / np.sqrt(2.0)
+    for x_name, x in (("front", 1), ("back", -1))
+    for y_name, y in (("left", 1), ("right", -1))
+}
+
+
 def perturb(cmd, yaw, close, delta):
     """Ramp the bias in the archived pelvis heading frame before closure."""
     ramp = _quintic(np.clip((np.arange(len(cmd)) - (close - 25)) / 20, 0, 1))
@@ -54,7 +61,7 @@ def _result(loads, height, upright):
     }
 
 
-def check(run, onnx=DEFAULT_ONNX):
+def check(run, onnx=DEFAULT_ONNX, *, diagonal=False):
     """Only perturb the pickup and early carry. Never export these as IK labels."""
     report = json.loads((run / "report.json").read_text())
     require_accepted(report)
@@ -105,7 +112,7 @@ def check(run, onnx=DEFAULT_ONNX):
     trials = {
         f"{axis}_{cm}cm": trial(np.array(vector) * 0.01 * cm)
         for cm in (1, 2)
-        for axis, vector in AXES.items()
+        for axis, vector in (DIAGONALS if diagonal else AXES).items()
     }
     return {
         "baseline": baseline,
@@ -119,5 +126,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--onnx", type=Path, default=DEFAULT_ONNX)
+    parser.add_argument(
+        "--diagonal", action="store_true", help="Use four held-out XY diagonals"
+    )
     args = parser.parse_args()
-    print(json.dumps(check(args.run, args.onnx), indent=2, allow_nan=False))
+    print(
+        json.dumps(
+            check(args.run, args.onnx, diagonal=args.diagonal),
+            indent=2,
+            allow_nan=False,
+        )
+    )

@@ -2,13 +2,11 @@
 
 import mujoco as mj
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from ..ik import rotation
+from ..refinement import wrist_event_offsets
 from ..scene import HAND_CLOSED, SIDES
 from ..skill import _quintic
-from ..walking import _angle_difference, _yaw
-
 
 APPLE_GRASP_CENTERING_METHOD = "apple_relative_approach_v1"
 APPLE_GRASP_CONTACT_WINDOW = (5, 31)
@@ -63,23 +61,9 @@ def apple_grasp_span_error(rows, grasp, side, geometry):
 
 
 def _apple_wrist_offset(command, rows, grasp, release, earliest, side, xy):
-    start = max(earliest, grasp - 38)
-    ready = grasp - 8
-    leave = min(grasp + 45, release - 8)
-    hold = min(grasp + 16, leave - 1)
-    if start >= ready or hold < grasp:
-        return None, {"reason": "insufficient_pregrasp_window"}
-
-    # The tracker's planar reference can carry a separate origin. Rotate the
-    # measured correction into its heading, without using the world XY gap.
-    yaw = _angle_difference(_yaw(command[grasp - 1, 0]), _yaw(rows[grasp - 1]["actual"][0]))
-    shift = Rotation.from_euler("z", yaw).apply(np.r_[xy, 0.0])
-    ticks = np.arange(len(command))
-    rise = _quintic(np.clip((ticks - start) / (ready - start), 0.0, 1.0))
-    fall = 1 - _quintic(np.clip((ticks - hold) / (leave - hold), 0.0, 1.0))
-    offsets = np.zeros((len(command), 2, 3))
-    offsets[:, side] = (rise * fall)[:, None] * shift
-    return offsets, {"requested_wrist_shift_m": shift.tolist(), "start_frame": start}
+    return wrist_event_offsets(
+        command, rows, grasp, release, earliest, side, np.r_[xy, 0.0]
+    )
 
 
 def apple_centering_offsets(command, rows, grasp, release, earliest, side, geometry):
