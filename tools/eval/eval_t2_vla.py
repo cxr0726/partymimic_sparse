@@ -220,8 +220,11 @@ def main():
         type=Path,
         default=os.getenv("T2_OPENLAMBDA_ROOT", ROOT.parent / "openlambda"),
     )
+    packaged = ROOT.parent / "t2_v1_server/runtime"
     parser.add_argument(
-        "--runtime-root", type=Path, default=os.getenv("T2_RUNTIME_ROOT", ROOT)
+        "--runtime-root",
+        type=Path,
+        default=os.getenv("T2_RUNTIME_ROOT", packaged if packaged.is_dir() else ROOT),
     )
     parser.add_argument(
         "--manifest", type=Path, default=os.getenv("T2_MANIFEST", DEFAULT_MANIFEST)

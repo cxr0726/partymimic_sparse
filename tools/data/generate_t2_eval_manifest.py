@@ -10,7 +10,7 @@ from partymimic.evokeypoint.t2.eval_layouts import DEFAULT_MANIFEST, build_manif
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bundle", type=Path, default=Path("data_vla/t2_120_bundle"))
+    parser.add_argument("--bundle", type=Path, default=Path("data_vla/t2_v1/t2_120_bundle"))
     parser.add_argument("--skill", type=Path, default=DEFAULT_SKILL)
     parser.add_argument("--out", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--val-seed", type=int, default=2026122302)

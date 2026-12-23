@@ -2,16 +2,24 @@
 
 服务器使用 PartyMimic 的 `remote_deploy` 与 OpenLambda 的 `dev`。采集代码留在本机的 `huscale-task`。沿用原有两个虚拟环境、GPU 推理程序和 `lambda0-midtrain-100k` 原始权重。T2 使用自己的数据、归一化、场景、任务指令和物理判定。
 
-## 从本次离线包安装
+## 数据目录
 
-默认服务器路径沿用 VLA 测试 (3)。把 `t2_120_server.tar` 及同名 `.sha256` 文件放到服务器的家目录。以下命令适用于已有 L9 Run 7 环境，两个仓库至少已有 PartyMimic `a65887f`、OpenLambda `ae4d86e`。增量 Git 包只允许快进更新。若已经通过 Git 更新到相同提交，可省略两条 pull。代码、数据与运行资源分开，保留原 L9 的数据和输出。
+训练数据统一保留两个同级目录，`t2_120/` 存放导出的视频、Parquet 和元数据，`t2_120_bundle/` 存放切分清单及训练集归一化统计。bundle 用相对路径 `t2_120` 定位数据。移动共同的父目录即可，不能单独改名。
+
+- 本机正式数据在 `~/workspace/PartyMimic/data_vla/t2_v1/`，`~/workspace/openlambda/data/t2_v1` 通过软链接引用。试采产物在 `results/huscale_t2/test_exports/`。
+- 服务器正式数据在 `~/Workspace/lambda_sparse/data/t2_v1/`。场景与控制器在 `~/Workspace/t2_v1_server/runtime/`。配置已指向新目录，不需要传入额外的数据路径。
+
+## 安装新版部署包
+
+把 `t2_v1_server.tar` 和 `t2_v1_server.tar.sha256` 放在服务器的家目录。原来的 L9 Run 7 环境已有两个虚拟环境与 `lambda_sparse/lambda0-midtrain-100k/`。离线 Git 增量包需要 PartyMimic `a65887f` 和 OpenLambda `ae4d86e` 的历史，支持从上一个 T2 版本快进。使用已有的 `partymimic_sparse` 和 `lambda_sparse` 两个仓库。以下命令适用于首次安装和旧版升级。
 
 ```bash
 cd "$HOME"
-sha256sum -c t2_120_server.tar.sha256
+sha256sum -c t2_v1_server.tar.sha256
 cd "$HOME/Workspace"
-tar -xf "$HOME/t2_120_server.tar"
-pkg="$PWD/t2_120_server"
+tar --skip-old-files -xf "$HOME/t2_v1_server.tar"
+pkg="$PWD/t2_v1_server"
+sha256sum --quiet -c "$pkg/files.sha256"
 
 git -C partymimic_sparse switch remote_deploy
 git -C partymimic_sparse pull --ff-only "$pkg/partymimic.bundle" remote_deploy
@@ -19,30 +27,60 @@ git -C lambda_sparse switch dev
 git -C lambda_sparse pull --ff-only "$pkg/openlambda.bundle" dev
 ```
 
-## 训练
+任一校验失败时先排查同名文件，再执行后续命令。`tar` 保留已存在文件，`files.sha256` 在 `~/Workspace` 下逐文件检查数据、资源和代码包。无需手动移动数据或重新生成 bundle。旧版安装的 `t2_120_server/` 不再参与训练或评测。
 
-每个新终端执行以下环境设置。若目录名不同，调整两个仓库路径。若实际没有单独的评测卡，保持原先选择的可见 GPU 即可。模型和评测进程共用这张卡，需要同时容纳训练常驻权重、优化器和推理模型。另有可见空闲卡时可设 `T2_EVAL_DEVICE=cuda:1` 并将两张卡都加入可见列表。
+## 启动环境
+
+训练、续训或手动评测时，在相应终端先执行以下命令。沿用原有 EGL 设备设置。标准目录下程序能自动定位两个仓库和运行资源，以下命令显式指定路径，避免继承旧环境。
 
 ```bash
 cd "$HOME/Workspace/lambda_sparse"
-export CUDA_VISIBLE_DEVICES=0
-export MUJOCO_GL=egl
+export CUDA_VISIBLE_DEVICES=0 MUJOCO_GL=egl PYTHONHASHSEED=297
+export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export T2_PARTYMIMIC_ROOT="$HOME/Workspace/partymimic_sparse"
-export T2_DATA_ROOT="$HOME/Workspace/t2_120_server/data"
-export T2_RUNTIME_ROOT="$HOME/Workspace/t2_120_server/runtime"
+export T2_RUNTIME_ROOT="$HOME/Workspace/t2_v1_server/runtime"
+export T2_OPENLAMBDA_ROOT="$PWD"
+export T2_PARTYMIMIC_PYTHON="$T2_PARTYMIMIC_ROOT/.venv/bin/python"
+pm="$T2_PARTYMIMIC_ROOT"
+root="$PWD/data/t2_v1"
+cfg=configs/lambda0/posttrain/partymimic_t2/sparse5_midtrain100k_lora_r32.train.json
 out="$PWD/outputs/t2_120_sparse5_lora32_30k_fp32"
-
-bash scripts/t2/run.sh check
-bash scripts/t2/run.sh train
 ```
 
-`check` 先运行 OpenLambda 训练预检，再检查 120 对视频与 Parquet 的文件存在性、视频非空、Parquet 行数、归一化归属、固定评测清单和 24 个起点的相机、本体及控制器初始化。它不会启动 30K 训练，也不会解码完整视频。部署包包含已准备的 `t2_120_bundle`。若另行只复制了 `t2_120`，先执行 `bash scripts/t2/run.sh prepare` 生成 bundle。
+## 预检
 
-训练超参数位于 OpenLambda 的 `configs/lambda0/posttrain/partymimic_t2/sparse5_midtrain100k_lora_r32.train.json`。脚本只处理路径、启动和续训模式。首次训练拒绝覆盖非空输出目录。若要使用其他输出位置，启动前导出 `T2_OUTPUT` 并同步修改下方的 `out`。续训和日志命令分别为
+第一条校验训练配置、bundle 和回调路径。第二条启动 MuJoCo 检查 24 个评测布局、相机与控制器，能在训练前发现缺失的场景资产。
 
 ```bash
-bash scripts/t2/run.sh resume
-tail -F "$out/vla_eval/eval.log"
+.venv/bin/python -m lambda0 train --config "$cfg" --resume none --check-only
+
+PYTHONPATH="$pm/src" "$pm/.venv/bin/python" -u "$pm/tools/eval/eval_t2_vla.py" \
+    --openlambda-root "$PWD" --check-bundle "$root/t2_120_bundle"
+```
+
+可选的真实模型前向测试会从训练目录读取样本，执行 10 步 ODE，不更新权重。
+
+```bash
+.venv/bin/python scripts/smoke_test_sparse5_posttrain.py --config "$cfg" --batch-size 1 --ode-steps 10
+```
+
+## 从 Midtrain 100K 开始训练
+
+```bash
+.venv/bin/python -m lambda0 train --config "$cfg" --resume none
+```
+
+首次训练拒绝写入已有内容的输出目录。中断后在相同环境下续训，使用原输出目录。
+
+```bash
+.venv/bin/python -m lambda0 train --config "$cfg" --resume auto
+```
+
+另开终端查看闭环评测日志。
+
+```bash
+tail -F "$HOME/Workspace/lambda_sparse/outputs/t2_120_sparse5_lora32_30k_fp32/vla_eval/eval.log"
 ```
 
 - 使用 midtrain 100K 的原始权重，新建 rank 32、alpha 64 的语言 LoRA。冻结视觉塔，训练 merger、动作专家、条件模块与 Sparse5 动作头。语言 LoRA 学习率 3e-5，merger 1e-5，动作专家 1e-4。可训练参数使用 FP32，混合精度 BF16。
@@ -52,32 +90,25 @@ tail -F "$out/vla_eval/eval.log"
 
 ## 评测与选模
 
-训练每次固定评测 12 个独立验证布局和 12 个训练内布局，每组在桌面六个横向分区各有两例。验证集用于选模，训练内组只诊断拟合程度。选定检查点后再对 30 个未见布局各跑一次，每个分区五例。所有组的起点固定在 [清单](../manifests/huscale_t2_eval.json) 中，保留原批次重试后的布局编号。示例如下，数字 20000 仅作占位，实际使用验证集选定的步数。
+训练每次固定评测 12 个独立验证布局和 12 个训练内布局，每组在桌面六个横向分区各有两例。验证集用于选模，训练内组只诊断拟合程度。选定检查点后再对 30 个未见布局各跑一次，每个分区五例。所有组的起点固定在 [清单](../manifests/huscale_t2_eval.json) 中，保留原批次重试后的布局编号。下例使用第 20,000 步演示命令，实际根据验证结果选择检查点。训练器和评测推理使用 CUDA。若需要单独补评，运行以下命令，已完成的布局会复用。
 
 ```bash
-# 手动补评。已有完整结果将复用，部分结果会从缺失布局开始。
-bash scripts/t2/run.sh eval "$out/ckpt-20000"
+PYTHONPATH="$pm/src" "$pm/.venv/bin/python" -u "$pm/tools/eval/eval_t2_vla.py" \
+    --openlambda-root "$PWD" --model "$out/ckpt-20000" --device cuda:0 \
+    --groups val,train --limit 12 --output "$out/vla_eval"
 cat "$out/vla_eval/ckpt-20000/summary.json"
-
-# 最终未见测试
-bash scripts/t2/run.sh test "$out/ckpt-20000"
-cat "$out/vla_test/ckpt-20000/summary.json"
-
-# 独立重复评测，使用新目录
-bash scripts/t2/run.sh eval "$out/ckpt-20000" --output "$out/repeat_$(date +%Y%m%d_%H%M%S)"
-
-# 如需与旧 L9 非锁定的 50/15 做对照
-bash scripts/t2/run.sh eval "$out/ckpt-20000" --protocol legacy15 --output "$out/legacy15"
 ```
 
-若想在训练结束后集中评测，可在首次训练或续训命令后加 `--no-t2-checkpoint-eval`，离线验证仍会执行。随后手动评测已发布的六个检查点。
+选定权重后运行未见测试。
 
 ```bash
-for step in 5000 10000 15000 20000 25000 30000
-do
-    bash scripts/t2/run.sh eval "$out/ckpt-$step"
-done
+PYTHONPATH="$pm/src" "$pm/.venv/bin/python" -u "$pm/tools/eval/eval_t2_vla.py" \
+    --openlambda-root "$PWD" --model "$out/ckpt-20000" --device cuda:0 \
+    --groups unseen --limit 0 --output "$out/vla_test"
+cat "$out/vla_test/ckpt-20000/summary.json"
 ```
+
+若需独立复跑，请使用新的 `--output` 目录。对照历史 L9 非锁定的 50/15 时添加 `--protocol legacy15`，另选输出目录。仅在需要训练后集中评测时，为训练命令添加 `--no-t2-checkpoint-eval`，离线验证仍会执行。
 
 ## 评测协议
 
@@ -89,4 +120,4 @@ done
 
 ## 资源边界
 
-`T2_RUNTIME_ROOT` 指向独立资源目录，下含 `data/huscale/release-08b3c35`、`data/humano_l9/resources/robots/g1_sonic` 和 `results/humano_a3/sparse5.{onnx,yaml}`。默认查找 PartyMimic 根目录。运行评测不需要原始 HuScale 示范或本机采集结果。打包清单见 [package_t2_assets.py](../tools/eval/package_t2_assets.py)，上游许可随资源保存。部署包不含训练环境、midtrain 100K 基座或 L9 检查点。
+`T2_RUNTIME_ROOT` 指向独立资源目录，下含 `data/huscale/release-08b3c35`、`data/humano_l9/resources/robots/g1_sonic` 和 `results/humano_a3/sparse5.{onnx,yaml}`。未显式指定时先检查同级的 `t2_v1_server/runtime`，找不到时使用 PartyMimic 根目录。运行评测不需要原始 HuScale 示范或本机采集结果。打包清单见 [package_t2_assets.py](../tools/eval/package_t2_assets.py)，上游许可随资源保存。部署包不含训练环境、midtrain 100K 基座或 L9 检查点。
