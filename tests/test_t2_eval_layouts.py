@@ -1,10 +1,12 @@
 """Check T2 closed-loop panel membership independently of local training files."""
 
 import json
+import os
 import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 from partymimic.evokeypoint.t2.eval_layouts import (
     DATASET,
@@ -14,6 +16,7 @@ from partymimic.evokeypoint.t2.eval_layouts import (
     build_manifest,
     load_eval_cases,
 )
+from tools.eval import eval_t2_vla
 
 
 class T2EvalLayoutsTest(unittest.TestCase):
@@ -22,6 +25,27 @@ class T2EvalLayoutsTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.panel = json.loads(DEFAULT_MANIFEST.read_text())
+
+    def test_eval_defaults_to_repo_even_with_old_deployment(self):
+        pm = self.root / "partymimic_sparse"
+        pm.mkdir()
+        project = self.root / "lambda_sparse"
+        project.mkdir()
+        legacy = self.root / "t2_v1_server/runtime"
+        legacy.mkdir(parents=True)
+        with (
+            patch.object(eval_t2_vla, "ROOT", pm),
+            patch.object(eval_t2_vla, "run") as run,
+            patch("sys.argv", ["eval_t2_vla", "--check-bundle", "bundle"]),
+            patch.dict(os.environ, L9_RUNTIME_ROOT=str(legacy), clear=True),
+        ):
+            eval_t2_vla.main()
+            args = run.call_args.args[0]
+            self.assertEqual(args.runtime_root, pm)
+            self.assertEqual(args.openlambda_root, project)
+            os.environ["T2_RUNTIME_ROOT"] = str(legacy)
+            eval_t2_vla.main()
+            self.assertEqual(run.call_args.args[0].runtime_root, legacy)
 
     def save(self, path, value):
         path = self.root / path

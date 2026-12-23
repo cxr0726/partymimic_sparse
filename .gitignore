@@ -22,3 +22,5 @@ results/
 # virtual environment
 .venv/
 data_vla/
+# Generated offline deployment bundles and checksums
+/tools/deploy/t2_v1/

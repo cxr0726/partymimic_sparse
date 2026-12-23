@@ -109,12 +109,15 @@ def run(args):
         "quantile_q01_q99_v1",
     ):
         raise ValueError("Unexpected T2 normalization contract")
-    runtime = args.runtime_root.resolve()
+    runtime = args.runtime_root.expanduser().resolve()
+    huscale = runtime / "data/huscale/release-08b3c35"
+    humano = runtime / "data/humano_l9"
     onnx = runtime / DEFAULT_ONNX
+    print(f"T2 assets: scene={huscale} hands={humano} controller={onnx}", flush=True)
     scene = T2Scene(
         anchors=cases[0]["anchors"],
-        asset_dir=runtime / "data/humano_l9",
-        huscale_dir=runtime / "data/huscale/release-08b3c35",
+        asset_dir=humano,
+        huscale_dir=huscale,
     )
     controller = Sparse5Controller(onnx, scene)
     with mj.Renderer(scene.model, EGO_HEIGHT, EGO_WIDTH) as renderer:
@@ -215,16 +218,18 @@ def main():
     source.add_argument("--model", type=Path)
     source.add_argument("--check-bundle", type=Path)
     parser.add_argument("--output", type=Path)
+    project = ROOT.parent / "lambda_sparse"
     parser.add_argument(
         "--openlambda-root",
         type=Path,
-        default=os.getenv("T2_OPENLAMBDA_ROOT", ROOT.parent / "openlambda"),
+        default=os.getenv("T2_OPENLAMBDA_ROOT")
+        or (project if project.is_dir() else ROOT.parent / "openlambda"),
     )
-    packaged = ROOT.parent / "t2_v1_server/runtime"
     parser.add_argument(
         "--runtime-root",
         type=Path,
-        default=os.getenv("T2_RUNTIME_ROOT", packaged if packaged.is_dir() else ROOT),
+        default=os.getenv("T2_RUNTIME_ROOT") or ROOT,
+        help="Root containing data/ and results/ (default: this PartyMimic checkout)",
     )
     parser.add_argument(
         "--manifest", type=Path, default=os.getenv("T2_MANIFEST", DEFAULT_MANIFEST)

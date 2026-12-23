@@ -6,43 +6,62 @@
 
 训练数据统一保留两个同级目录，`t2_120/` 存放导出的视频、Parquet 和元数据，`t2_120_bundle/` 存放切分清单及训练集归一化统计。bundle 用相对路径 `t2_120` 定位数据。移动共同的父目录即可，不能单独改名。
 
-- 本机正式数据在 `~/workspace/PartyMimic/data_vla/t2_v1/`，`~/workspace/openlambda/data/t2_v1` 通过软链接引用。试采产物在 `results/huscale_t2/test_exports/`。
-- 服务器正式数据在 `~/Workspace/lambda_sparse/data/t2_v1/`。场景与控制器在 `~/Workspace/t2_v1_server/runtime/`。配置已指向新目录，不需要传入额外的数据路径。
+- 本机正式数据在 `~/workspace/PartyMimic/data_vla/t2_v1/`，`~/workspace/openlambda/data/t2_v1` 通过软链接引用。本机 `t2_120/.t2/` 记录逐条导出的来源和校验值，供断点恢复与发布前复核使用，不随训练数据部署。试采产物在 `results/huscale_t2/test_exports/`。
+- 服务器沿用 L9 的两个仓库。在 `~/Workspace` 解包后，新增或复用的文件位置如下。
+
+```text
+~/Workspace/
+├── lambda_sparse/data/t2_v1/
+│   ├── t2_120/
+│   └── t2_120_bundle/
+└── partymimic_sparse/
+    ├── data/huscale/release-08b3c35/
+    ├── data/humano_l9/resources/robots/g1_sonic/
+    ├── results/humano_a3/sparse5.onnx
+    ├── results/humano_a3/sparse5.yaml
+    └── tools/deploy/t2_v1/
+        ├── openlambda.bundle
+        ├── partymimic.bundle
+        ├── files.sha256
+        └── README.md
+```
+
+沿用 L9 的手模型 XML、16 个手部网格和 Sparse5 的 ONNX 与 YAML。部署包带齐这 19 个文件，已有内容一致的文件直接复用。T2 额外使用 HuScale 目录下的场景 XML、两个任务描述、瓶身网格和四张贴图，并附带两份许可与声明。Git 增量包与校验清单只在部署时使用。
 
 ## 安装新版部署包
 
-把 `t2_v1_server.tar` 和 `t2_v1_server.tar.sha256` 放在服务器的家目录。原来的 L9 Run 7 环境已有两个虚拟环境与 `lambda_sparse/lambda0-midtrain-100k/`。离线 Git 增量包需要 PartyMimic `a65887f` 和 OpenLambda `ae4d86e` 的历史，支持从上一个 T2 版本快进。使用已有的 `partymimic_sparse` 和 `lambda_sparse` 两个仓库。以下命令适用于首次安装和旧版升级。
+把 `t2_v1.tar` 和 `t2_v1.tar.sha256` 放在服务器的家目录。原来的 L9 Run 7 环境已有两个虚拟环境与 `lambda_sparse/lambda0-midtrain-100k/`。离线 Git 增量包需要 PartyMimic `a65887f` 和 OpenLambda `ae4d86e` 的历史，支持从上一个 T2 版本快进。使用已有的 `partymimic_sparse` 和 `lambda_sparse` 两个仓库。以下命令适用于首次安装和旧版升级。
 
 ```bash
+(
+set -e
 cd "$HOME"
-sha256sum -c t2_v1_server.tar.sha256
+sha256sum -c t2_v1.tar.sha256
 cd "$HOME/Workspace"
-tar --skip-old-files -xf "$HOME/t2_v1_server.tar"
-pkg="$PWD/t2_v1_server"
+tar --skip-old-files -xf "$HOME/t2_v1.tar"
+pkg="$PWD/partymimic_sparse/tools/deploy/t2_v1"
 sha256sum --quiet -c "$pkg/files.sha256"
 
 git -C partymimic_sparse switch remote_deploy
 git -C partymimic_sparse pull --ff-only "$pkg/partymimic.bundle" remote_deploy
 git -C lambda_sparse switch dev
 git -C lambda_sparse pull --ff-only "$pkg/openlambda.bundle" dev
+)
 ```
 
-任一校验失败时先排查同名文件，再执行后续命令。`tar` 保留已存在文件，`files.sha256` 在 `~/Workspace` 下逐文件检查数据、资源和代码包。无需手动移动数据或重新生成 bundle。旧版安装的 `t2_120_server/` 不再参与训练或评测。
+任一校验失败时先排查同名文件，再执行后续命令。`tar` 保留已存在文件，`files.sha256` 在 `~/Workspace` 下逐文件检查数据、资源和代码包。无需手动移动数据或重新生成 bundle。升级后旧的同级部署目录不参与自动寻址。若服务器已经解过旧包，可在新版预检通过后自行归档旧目录。
 
 ## 启动环境
 
-训练、续训或手动评测时，在相应终端先执行以下命令。沿用原有 EGL 设备设置。标准目录下程序能自动定位两个仓库和运行资源，以下命令显式指定路径，避免继承旧环境。
+训练、续训或手动评测时，在相应终端先执行以下命令。沿用原有 EGL 设备设置。标准目录下程序能自动定位两个仓库和运行资源。清除旧终端的路径覆盖后，`pm` 和 `root` 仅用于手动预检和补评。
 
 ```bash
 cd "$HOME/Workspace/lambda_sparse"
 export CUDA_VISIBLE_DEVICES=0 MUJOCO_GL=egl PYTHONHASHSEED=297
 export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-export T2_PARTYMIMIC_ROOT="$HOME/Workspace/partymimic_sparse"
-export T2_RUNTIME_ROOT="$HOME/Workspace/t2_v1_server/runtime"
-export T2_OPENLAMBDA_ROOT="$PWD"
-export T2_PARTYMIMIC_PYTHON="$T2_PARTYMIMIC_ROOT/.venv/bin/python"
-pm="$T2_PARTYMIMIC_ROOT"
+unset T2_RUNTIME_ROOT T2_PARTYMIMIC_ROOT T2_PARTYMIMIC_PYTHON T2_OPENLAMBDA_ROOT T2_OPENLAMBDA_PYTHON T2_MANIFEST L9_OPENLAMBDA_PYTHON
+pm="$HOME/Workspace/partymimic_sparse"
 root="$PWD/data/t2_v1"
 cfg=configs/lambda0/posttrain/partymimic_t2/sparse5_midtrain100k_lora_r32.train.json
 out="$PWD/outputs/t2_120_sparse5_lora32_30k_fp32"
@@ -118,6 +137,10 @@ cat "$out/vla_test/ckpt-20000/summary.json"
 
 每个检查点使用自身的 `data_bundle/stats/huscale_t2_sparse5.json`。逐局 JSON 保存 RGB、本体和动作的哈希值，以及物理判定和失败原因。输入、协议或检查点改变时请选新的输出目录。原生渲染重复执行可能产生细微像素差异，单次闭环轨迹不保证逐帧一致。比较检查点时保持布局、种子、硬件及渲染设置一致。
 
-## 资源边界
+## 检查点评测如何读取资源
 
-`T2_RUNTIME_ROOT` 指向独立资源目录，下含 `data/huscale/release-08b3c35`、`data/humano_l9/resources/robots/g1_sonic` 和 `results/humano_a3/sparse5.{onnx,yaml}`。未显式指定时先检查同级的 `t2_v1_server/runtime`，找不到时使用 PartyMimic 根目录。运行评测不需要原始 HuScale 示范或本机采集结果。打包清单见 [package_t2_assets.py](../tools/eval/package_t2_assets.py)，上游许可随资源保存。部署包不含训练环境、midtrain 100K 基座或 L9 检查点。
+1. OpenLambda 训练器发布检查点后调用 `src/openlambda/training/l9_eval.py` 中的 `evaluate_saved_checkpoint(..., task="t2")`。它在同级 `partymimic_sparse` 下启动该仓库的 `.venv/bin/python` 和 [eval_t2_vla.py](../tools/eval/eval_t2_vla.py)，传入检查点路径和 OpenLambda 根目录。训练预检中的 `t2_checkpoint_eval_paths.runtime_root` 应为 PartyMimic 根目录。
+2. 与 [L9 评测](../tools/eval/eval_l9_checkpoint.py) 一样，默认从 PartyMimic 仓库读取非 Git 资源。[T2Scene](../src/partymimic/evokeypoint/t2/scene.py) 从 `data/huscale/release-08b3c35` 装配桌、瓶、盒及材质，从 `data/humano_l9` 读取手模型，G1 身体来自原虚拟环境的 mjlab。低层控制器从 `results/humano_a3` 读取 ONNX 与同名 YAML。每次启动在 `runner.log` 打印实际路径。
+3. 评测布局固定来自 PartyMimic 的 `manifests/huscale_t2_eval.json`。策略工作进程使用 OpenLambda 虚拟环境和 CUDA，读取当前 `ckpt-N` 权重及其 `data_bundle/stats/huscale_t2_sparse5.json`。无需原始 HuScale 示范或本机试采文件。
+
+仅自定义部署需要设置 `T2_RUNTIME_ROOT`，指向同时包含 `data/` 和 `results/` 的目录。手动评测也可以显式传入 `--runtime-root`。T2 不使用 L9 的路径覆盖。资源清单见 [package_t2_assets.py](../tools/eval/package_t2_assets.py)。部署包不含虚拟环境、midtrain 100K 基座或 L9 检查点。
