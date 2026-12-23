@@ -2,6 +2,30 @@
 
 机器人从第一张桌子上用右手拿起潘婷瓶，绕桌走到第二张桌子，在敞口盒上方松手。实现位于 [evokeypoint/t2](../src/partymimic/evokeypoint/t2)，复用 A-3 / L9 的冻结 Sparse5、G1 与 Dex3、步态规划、全身 IK、50 Hz 控制和 200 Hz MuJoCo 物理。手模型的选择见 [Unitree 与 SONIC 比对](huscale_t2_dex3.md)。
 
+## 120 条分层采集与 OpenLambda 导出
+
+本机正式数据集的训练入口是 [data_vla/t2_120/meta/openlambda_dataset.json](../data_vla/t2_120/meta/openlambda_dataset.json)。[采集报告](../results/huscale_t2/batch120/README.md)记录实际起点分布、每次采集、耗时、初始头摄可见性和 OpenLambda 读取检查。保留原始训练相机和 50 Hz 采样。橙色 FK 参考仅用于评审视频。
+
+[批采入口](../src/partymimic/evokeypoint/t2/batch.py)使用 `extended` 采样配置。以取物桌朝向为坐标系，+X 向前，+Y 向左。机器人相对源示范起点在 X 方向采样 −40 至 +10 cm，Y 方向 ±14 cm，朝向相对示范初始朝向偏转 ±12°。瓶心在桌面 X 方向仍为 −21 至 −14.5 cm，Y 方向为 −36 至 +36 cm。两张桌子、目标盒、瓶子的初始姿态和高度不变。
+
+- 沿桌子长边分六区，每区等分 20 条宽 6 mm 的小区间。每个小区间内连续随机采样一个成功瓶位。每组连续六个编号各落在不同分区，区内顺序由种子打乱。
+- 初次布局编号等于数据集索引。若全流程拒收，在同一小区间用编号加 120 再采。新布局重抽瓶心和机器人起点。每次布局都保留报告，入选数据的 `source_episode_index` 指回实际布局编号。
+- 抓取和放置各最多两轮修正。保留 [L9 回放优化](evokeypoint_task_refinement.md) 的 FK、确定性、50/15 和 50/20 复核。相同初态内的回滚、延长静置或重新验收都算一次布局尝试。成功率以最终成功数除以所有已完成的布局尝试数。扰动通过数、初始画面边缘和持瓶指节数单独统计。
+- 每条通过后独立渲染。首帧是首个动作之前的相机观测，逐步检查实际状态与存档 qpos 一致。渲染完成标志位于数据集的 `.t2/`。最终检查所有输入输出文件摘要、120 个不同横向小区间和重试链，再计算整批归一化参数并发布 `meta/`。
+- 采集墙钟时间从首次尝试开始到最后一次物理采集完成。总墙钟时间持续到数据集元数据写完，含与采集重叠的渲染。若中断后续跑，墙钟时间包含停机间隔。单次尝试均耗时按各自起止时间的差计算。
+
+从仓库根目录运行。默认技能、模型和场景见下文。下例使用独立目录，保留已交付的 120 条数据。
+
+```bash
+export PYTHONPATH=src MUJOCO_GL=egl
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+.venv/bin/python -m partymimic.evokeypoint.t2.batch \
+    --root results/huscale_t2/replicate120 --out data_vla/t2_replicate120 \
+    --seed 2026122301 --workers 6 --render-workers 2
+```
+
+中断后保持相同种子和路径重跑即可，按可用内存调整进程数。每个小区间默认至多 12 次布局尝试，`--max-attempts` 可调整。所有渲染都完成后可单独使用 `--publish-only` 汇总。已有合格轨迹或渲染结果会校验后复用。可用 `collector --seed 2026122301 --layout-index 17 --layout-profile extended --out 新目录` 单独复跑某一布局。省略 `--layout-profile` 仍按下面的小范围试验采样。
+
 ## 瓶位和机器人起点分层试采
 
 [温和布局采样](../src/partymimic/evokeypoint/t2/layouts.py)以取物桌中心为原点。面向取物桌时，+X 向前，+Y 向左。源示范的瓶心在 (−18.09, +39.67) cm。源桌、目标桌和盒子固定，沿用示范的瓶身朝向和高度。道具与物理配置见[场景资产对照](huscale_t2_assets.md)，G1 和 Dex3 见[机器人资产对照](huscale_t2_robot_assets.md)。
