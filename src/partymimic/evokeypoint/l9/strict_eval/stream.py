@@ -44,13 +44,13 @@ class Queue:
         return Queue(p, h)
 
 
-def predict(scene, renderer, policy, seed, tail):
+def predict(scene, renderer, policy, seed, tail, *, instruction=DEFAULT_L9_INSTRUCTION):
     renderer.update_scene(scene.data, camera="ego")
     rgb, proprio = renderer.render(), extract_live_proprio46(scene)
     labels, _, _ = policy.predict(
         rgb,
         proprio,
-        DEFAULT_L9_INSTRUCTION,
+        instruction,
         ode_steps=10,
         seed=seed,
     )
