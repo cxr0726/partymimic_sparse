@@ -38,9 +38,20 @@ class History:
 
 
 class AuditPolicy:
-    def __init__(self, client):
+    def __init__(self, client, action_stats=None):
         self.client = client
         self.queries = []
+        self.ankle = None
+        if action_stats is not None:
+            self.ankle = tuple(
+                np.asarray(action_stats[key][49:51], dtype=float)
+                for key in ("q01", "scale")
+            )
+            if (
+                any(v.shape != (2,) or not np.isfinite(v).all() for v in self.ankle)
+                or (self.ankle[1] <= 0).any()
+            ):
+                raise ValueError("Invalid T2 right ankle normalization")
 
     def predict(self, rgb, proprio, instruction, *, ode_steps, seed):
         action, ms, memory = self.client.predict(
@@ -58,7 +69,30 @@ class AuditPolicy:
                 "prediction_sha256": sha256(action.tobytes()).hexdigest(),
             }
         )
+        if self.ankle is not None:
+            # The CUDA worker has already denormalized the 50x53 prediction.
+            # These values describe the entire forecast, including unused rows.
+            lo, scale = self.ankle
+            z = (action[:, 49:51] - lo) / scale - 1
+            self.queries[-1]["forecast_max_abs_z49_z50"] = np.max(
+                abs(z), axis=0
+            ).tolist()
         return action, ms, memory
+
+    def track_executed(self, steps):
+        """Audit only the current command after stitching and any FK projection."""
+        for frame, (window, hands) in enumerate(steps):
+            if self.ankle is not None:
+                lo, scale = self.ankle
+                w, x, y, z = window[0, 5, 3:]
+                # R[2,0:2] is unchanged by the yaw-only chunk anchor.
+                ankle = 2 * np.array([x * z - w * y, y * z + w * x])
+                values = abs((ankle - lo) / scale - 1)
+                query = self.queries[-1]
+                query.setdefault("start_frame", frame)
+                key = "executed_max_abs_z49_z50"
+                query[key] = np.maximum(query.get(key, 0), values).tolist()
+            yield window, hands
 
 
 def policy_steps(scene, renderer, policy, case, max_steps, protocol):
@@ -108,12 +142,16 @@ def policy_steps(scene, renderer, policy, case, max_steps, protocol):
             yield queue.pose[i : i + LOOKAHEAD + 1], queue.hands[i]
 
 
-def rollout(scene, controller, renderer, client, case, max_steps, protocol):
+def rollout(
+    scene, controller, renderer, client, case, max_steps, protocol, *, action_stats=None
+):
     start = monotonic()
     reset_case(scene, controller, case)
-    audited = AuditPolicy(client)
+    audited = AuditPolicy(client, action_stats)
     steps = policy_steps(scene, renderer, audited, case, max_steps, protocol)
-    metrics = evaluate(scene, controller, steps, early_stop=True)
+    metrics = evaluate(
+        scene, controller, audited.track_executed(steps), early_stop=True
+    )
     return {
         "case": case["case"],
         "split": case["split"],
@@ -122,9 +160,43 @@ def rollout(scene, controller, renderer, client, case, max_steps, protocol):
         "randomization": case["randomization"],
         "seed": seed_base(case),
         "metrics": metrics,
+        "baseline": milestones(metrics),
         "queries": audited.queries,
         "elapsed_s": round(monotonic() - start, 3),
     }
+
+
+def milestones(metrics):
+    """Last physical milestone, independent of the reason the episode ended.
+
+    Use fields present in the first deployed T2 reports as well. This keeps
+    historical outputs readable without guessing a stage from elapsed time.
+    """
+    failures = metrics["failures"]
+    if "empty" in failures or "nonfinite" in failures:
+        stage = "invalid"
+    elif metrics["over_box_frame"] is not None:
+        stage = "delivery"
+    elif metrics["lift_frame"] is not None:
+        stage = "carry"
+    elif metrics["right_hand_peak_N"] > 0.1:
+        stage = "grasp"
+    else:
+        stage = "approach"
+    return {
+        "success": metrics["accepted"],
+        "stage": stage,
+        "hold": metrics.get("released_on_bottom_ticks", 0),
+        "fell": "standing" in failures,
+    }
+
+
+def progress(checkpoint, index, total, group_size, row):
+    m = milestones(row["metrics"])
+    return (
+        f"{checkpoint} [{index}/{total}] {row['split']}{group_size} {row['case']} "
+        f"success={int(m['success'])} stage={m['stage']} hold={m['hold']} fell={m['fell']}"
+    )
 
 
 def summarize(rows):

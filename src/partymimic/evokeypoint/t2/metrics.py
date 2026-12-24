@@ -7,6 +7,8 @@ from .scene import BOX_BOTTOM
 
 TOLERANCE_M = 0.01  # HuScale physical_success.py, full_object_containment
 HOLD_TICKS = 10
+MIN_ROOT_HEIGHT_M = 0.34
+MIN_UPRIGHT = 0.4
 IGNORE, FEET, TABLE, BOX, RIGHT, OTHER, BOTTOM, OUTSIDE = range(8)
 
 
@@ -106,10 +108,12 @@ def _assess(scene, roots, bottles, peaks, initial_z):
     tail = local[-HOLD_TICKS:]
     speed = float(np.linalg.norm(np.diff(tail, axis=0), axis=1).max(initial=0) * 50)
     upright = 1.0 - 2.0 * np.sum(roots[:, 4:6] ** 2, axis=1)
+    low = roots[:, 2] <= MIN_ROOT_HEIGHT_M
+    tilted = upright <= MIN_UPRIGHT
     huscale = containment(scene)
     peak = peaks.max(axis=0)
     checks = {
-        "standing": upright.min() > 0.4 and roots[:, 2].min() > 0.34,
+        "standing": not (low.any() or tilted.any()),
         "interfoot": peak[FEET] <= 1.0,
         "robot_table": peak[TABLE] <= 1.0,
         "robot_box": peak[BOX] <= 1.0,
@@ -121,12 +125,26 @@ def _assess(scene, roots, bottles, peaks, initial_z):
         "full_object_containment": huscale["passed"],
     }
     failures = [key for key, passed in checks.items() if not passed]
+
+    def first_frame(mask):
+        indices = np.flatnonzero(mask)
+        return int(indices[0]) if indices.size else None
+
     return {
         "accepted": not failures,
         "failures": failures,
         "frames": len(peaks),
         "huscale": huscale,
         "min_pelvis_height_m": float(roots[:, 2].min()),
+        "max_pelvis_tilt_deg": float(
+            np.rad2deg(np.arccos(np.clip(upright.min(), -1, 1)))
+        ),
+        "fall_frame": first_frame(low | tilted),
+        "first_low_frame": first_frame(low),
+        "first_tilt_frame": first_frame(tilted),
+        "first_table_hit_frame": first_frame(peaks[:, TABLE] > 1.0),
+        "first_interfoot_hit_frame": first_frame(peaks[:, FEET] > 1.0),
+        "first_right_contact_frame": first_frame(held),
         "interfoot_peak_200hz_N": float(peak[FEET]),
         "robot_table_peak_200hz_N": float(peak[TABLE]),
         "robot_box_peak_200hz_N": float(peak[BOX]),
@@ -205,7 +223,11 @@ def evaluate(scene, controller, steps, *, record=None, early_stop=False):
             # Only live policy evaluations terminate early. Collection and
             # certification must keep checking the entire recorded sequence.
             upright = 1.0 - 2.0 * np.sum(roots[-1][4:6] ** 2)
-            if not finite or roots[-1][2] <= 0.34 or upright <= 0.4:
+            if (
+                not finite
+                or roots[-1][2] <= MIN_ROOT_HEIGHT_M
+                or upright <= MIN_UPRIGHT
+            ):
                 break
             load = peaks[-1]
             free = load[BOTTOM] > 0.1 and max(load[RIGHT], load[OTHER]) <= 0.1

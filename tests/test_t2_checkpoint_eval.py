@@ -1,7 +1,11 @@
 """CPU-only T2 stream and acceptance tests without task assets or a policy server."""
 
+import io
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -12,6 +16,7 @@ from partymimic.evokeypoint.l9.strict_eval import rollout as strict_rollout
 from partymimic.evokeypoint.t2 import checkpoint_eval as ev
 from partymimic.evokeypoint.t2 import metrics
 from partymimic.evokeypoint.vla_chunk import encode_chunk
+from tools.eval import eval_t2_vla as cli
 
 CASE = {
     "case": "val_0007",
@@ -194,6 +199,17 @@ class T2CheckpointTest(unittest.TestCase):
         self.assertEqual([m["frames"] for m in (good, hit, fall)], [32, 44, 3])
         self.assertEqual([len(r["queries"]) for r in rows], [2, 2, 1])
         self.assertEqual(good["released_on_bottom_ticks"], 30)
+        self.assertEqual(
+            rows[0]["baseline"],
+            {"success": True, "stage": "delivery", "hold": 30, "fell": False},
+        )
+        self.assertIsNone(good["fall_frame"])
+        self.assertEqual(good["first_right_contact_frame"], 0)
+        self.assertEqual(fall["first_low_frame"], 2)
+        self.assertEqual(fall["fall_frame"], 2)
+        self.assertIsNone(fall["first_tilt_frame"])
+        self.assertIsNone(fall["first_table_hit_frame"])
+        self.assertTrue(rows[2]["baseline"]["fell"])
         self.assertTrue(good["accepted"])
         self.assertEqual(hit["failures"], ["robot_box"])
         self.assertEqual(hit["robot_box_peak_200hz_N"], 2)
@@ -212,6 +228,100 @@ class T2CheckpointTest(unittest.TestCase):
             },
         )
         self.assertEqual(summary["unseen"]["falls"], 1)
+
+    def test_ankle_diagnostics_observe_but_do_not_change_the_stream(self):
+        scene = Scene()
+        stats = {"q01": [-0.1] * 53, "scale": [0.1] * 53}
+        policy = ev.AuditPolicy(Policy(), stats)
+        steps = ev.policy_steps(scene, Renderer(), policy, CASE, 26, "strict25")
+        packets = list(policy.track_executed(steps))
+        self.assertEqual(len(packets), 26)
+        self.assertEqual([r["start_frame"] for r in policy.queries], [0, 25])
+        for r in policy.queries:
+            np.testing.assert_allclose(r["forecast_max_abs_z49_z50"], 0)
+            np.testing.assert_allclose(r["executed_max_abs_z49_z50"], 0)
+        packet = packets[0][0].copy()
+        packet[0, 5, 3:] = [0.5**0.5, 0.5**0.5, 0, 0]
+        original = packet.copy()
+        samples = list(policy.track_executed([(packet, packets[0][1])]))
+        np.testing.assert_array_equal(samples[0][0], original)
+        np.testing.assert_allclose(
+            policy.queries[-1]["executed_max_abs_z49_z50"], [0, 10]
+        )
+        np.testing.assert_allclose(policy.queries[-1]["forecast_max_abs_z49_z50"], 0)
+
+    def test_l9_style_lines_reflect_reached_milestones(self):
+        m = {
+            "accepted": False,
+            "failures": ["standing"],
+            "lift_frame": None,
+            "over_box_frame": None,
+            "released_on_bottom_ticks": 0,
+            "right_hand_peak_N": 0.0,
+        }
+        row = dict(CASE, metrics=m)
+        self.assertEqual(
+            ev.progress("ckpt-10000", 8, 24, 12, row),
+            "ckpt-10000 [8/24] val12 val_0007 success=0 stage=approach hold=0 fell=True",
+        )
+        m.update(right_hand_peak_N=1.1)
+        self.assertEqual(ev.milestones(m)["stage"], "grasp")
+        m.update(lift_frame=0)
+        self.assertEqual(ev.milestones(m)["stage"], "carry")
+        m.update(
+            over_box_frame=2, failures=["robot_table"], released_on_bottom_ticks=18
+        )
+        self.assertEqual(
+            ev.progress("ckpt-20", 1, 1, 1, row),
+            "ckpt-20 [1/1] val1 val_0007 success=0 stage=delivery hold=18 fell=False",
+        )
+        invalid = ev.milestones({"accepted": False, "failures": ["nonfinite"]})
+        self.assertEqual(invalid["stage"], "invalid")
+        self.assertFalse(invalid["fell"])
+
+    def test_report_only_reads_old_json_in_manifest_order_and_does_not_write(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "ckpt-10000"
+            root.mkdir()
+            names = ["val_0007", "val_0001", "case_0004"]
+            cli.save(
+                root / "inputs.json",
+                {"task": cli.DATASET, "teacher": False, "cases": names},
+            )
+            for name in reversed(names):
+                success = name.startswith("val")
+                m = {
+                    "accepted": success,
+                    "failures": [] if success else ["standing"],
+                    "lift_frame": 0 if success else None,
+                    "over_box_frame": 1 if success else None,
+                    "released_on_bottom_ticks": 30 if success else 0,
+                    "right_hand_peak_N": 1.0,
+                }
+                split = "val" if success else "train"
+                cli.save(
+                    root / f"{name}.json", {"case": name, "split": split, "metrics": m}
+                )
+            before = {p.name: p.read_bytes() for p in root.iterdir()}
+            with redirect_stdout(io.StringIO()) as stdout:
+                cli.report_only(root)
+            self.assertEqual(before, {p.name: p.read_bytes() for p in root.iterdir()})
+            lines = stdout.getvalue().splitlines()
+            self.assertEqual(
+                lines[0],
+                "ckpt-10000 [1/3] val2 val_0007 success=1 stage=delivery hold=30 fell=False",
+            )
+            self.assertEqual(
+                lines[2],
+                "ckpt-10000 [3/3] train1 case_0004 success=0 stage=grasp hold=0 fell=True",
+            )
+            self.assertEqual(
+                lines[3:],
+                [
+                    "ckpt-10000 val2 autonomous 2/2 (100.00%)",
+                    "ckpt-10000 train1 autonomous 0/1 (0.00%)",
+                ],
+            )
 
     def test_invalid_prediction_is_never_executed(self):
         for bad in (np.zeros((49, 53)), np.full((50, 53), np.nan)):

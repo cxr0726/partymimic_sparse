@@ -5,6 +5,8 @@ import fcntl
 import hashlib
 import json
 import os
+from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 
 os.environ.setdefault("MUJOCO_GL", "egl")
@@ -21,6 +23,7 @@ from partymimic.evokeypoint.l9.vla_export import EGO_HEIGHT, EGO_WIDTH
 from partymimic.evokeypoint.t2 import DEFAULT_ONNX
 from partymimic.evokeypoint.t2.checkpoint_eval import (
     PROTOCOLS,
+    progress,
     reset_case,
     rollout,
     summarize,
@@ -88,6 +91,38 @@ def inputs(args, cases, stats, onnx):
         "controller": digest(onnx),
         "yaml": digest(onnx.with_suffix(".yaml")),
     }
+
+
+def print_groups(checkpoint, groups, emit):
+    for split, values in groups.items():
+        n = values["count"]
+        emit(
+            f"{checkpoint} {split}{n} autonomous "
+            f"{values['success']}/{n} ({values['success_rate']:.2%})"
+        )
+
+
+def report_only(directory):
+    """Format a completed evaluation, including pre-upgrade T2 JSON, read-only."""
+    pinned = load(directory / "inputs.json")
+    if pinned["task"] != DATASET or pinned["teacher"]:
+        raise ValueError("Expected an autonomous T2 evaluation")
+    rows = []
+    for case in pinned["cases"]:
+        if Path(case).name != case:
+            raise ValueError("Invalid T2 case name")
+        row = load(directory / (case + ".json"))
+        if row["case"] != case:
+            raise ValueError(f"Incorrect cached case {case}")
+        rows.append(row)
+    groups = summarize(rows)
+    for index, row in enumerate(rows, 1):
+        print(
+            progress(
+                directory.name, index, len(rows), groups[row["split"]]["count"], row
+            )
+        )
+    print_groups(directory.name, groups, print)
 
 
 def run(args):
@@ -162,26 +197,29 @@ def run(args):
                     if row["case"] != case["case"] or row["split"] != case["split"]:
                         raise ValueError(f"Incorrect cached case {result}")
                     results[row["case"]] = row
+            counts = Counter(case["split"] for case in cases)
             emit(f"{out.name} T2 {args.protocol} | {len(results)}/{len(cases)} cached")
+            session = nullcontext()
             if len(results) < len(cases):
-                with Lambda0Sparse5Client(
+                session = Lambda0Sparse5Client(
                     openlambda_root=args.openlambda_root,
                     model=args.model,
                     stats=stats,
                     dataset_name=DATASET,
                     device=args.device,
                     require_fast_linear_attention=True,
-                ) as client:
+                )
+            with session as client:
+                if client is not None:
                     if (
                         client.info["mock"]
                         or digest(Path(client.info["stats"])) != pinned["stats"]
                     ):
                         raise ValueError("Unexpected T2 policy or statistics")
                     save(out / "worker.json", client.info)
-                    for case in cases:
-                        key = case["case"]
-                        if key in results:
-                            continue
+                for index, case in enumerate(cases, 1):
+                    key = case["case"]
+                    if key not in results:
                         row = rollout(
                             scene,
                             controller,
@@ -190,15 +228,19 @@ def run(args):
                             case,
                             args.max_steps,
                             args.protocol,
+                            action_stats=meta["action"],
                         )
                         save(out / (key + ".json"), row)
                         results[key] = row
-                        metrics = row["metrics"]
-                        emit(
-                            f"{out.name} {len(results)}/{len(cases)} {key} | "
-                            f"accepted={metrics['accepted']} frames={metrics.get('frames')} "
-                            f"{metrics['failures']}"
+                    emit(
+                        progress(
+                            out.name,
+                            index,
+                            len(cases),
+                            counts[case["split"]],
+                            results[key],
                         )
+                    )
             rows = [results[c["case"]] for c in cases]
             summary = {
                 "checkpoint": out.name,
@@ -209,7 +251,7 @@ def run(args):
                 "rollout_seconds": round(sum(r["elapsed_s"] for r in rows), 3),
             }
             save(out / "summary.json", summary)
-            emit(json.dumps(summary))
+            print_groups(out.name, summary["groups"], emit)
 
 
 def main():
@@ -217,6 +259,12 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--model", type=Path)
     source.add_argument("--check-bundle", type=Path)
+    source.add_argument(
+        "--report-only",
+        type=Path,
+        metavar="EVAL_CKPT_DIR",
+        help="Print completed T2 per-case JSON in L9 format without loading weights or writing files",
+    )
     parser.add_argument("--output", type=Path)
     project = ROOT.parent / "lambda_sparse"
     parser.add_argument(
@@ -251,6 +299,9 @@ def main():
     )
     parser.add_argument("--device", default=os.getenv("T2_EVAL_DEVICE", "cuda:0"))
     args = parser.parse_args()
+    if args.report_only:
+        report_only(args.report_only)
+        return
     if args.device == "cuda":
         args.device = "cuda:0"
     if args.model and not (

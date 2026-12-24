@@ -102,6 +102,31 @@ PYTHONPATH="$pm/src" "$pm/.venv/bin/python" -u "$pm/tools/eval/eval_t2_vla.py" \
 tail -F "$HOME/Workspace/lambda_sparse/outputs/t2_120_sparse5_lora32_30k_fp32/vla_eval/eval.log"
 ```
 
+### 逐局进度和历史结果
+
+OpenLambda 在每次发布检查点后启动新的 PartyMimic 评测进程。更新本地部署副本后，从下一次启动的评测开始生效。正在运行的评测继续使用已加载的代码。终端输出及 `vla_eval/eval.log` 沿用 L9 的格式，以下是格式示例。
+
+```text
+ckpt-10000 [1/24] val12 val_0000 success=0 stage=approach hold=0 fell=True
+ckpt-10000 [13/24] train12 case_0000 success=1 stage=delivery hold=30 fell=False
+ckpt-10000 val12 autonomous 3/12 (25.00%)
+```
+
+- 分组后缀是本次实际选择的局数。按清单顺序编号，断点恢复时也打印已完成的局。每组结果和失败原因分别保留在 `summary.json` 和逐局 JSON 中。
+- `stage` 表示已达到的最远物理事件。`approach` 表示未记录右手与瓶子的有效接触，抓空也可能停在此阶段。`grasp` 表示已接触但没有提起 5 cm，`carry` 表示已提起，`delivery` 表示已持瓶到达盒口。`invalid` 表示空轨迹或非有限状态。
+- `hold` 是末段连续松手且触底的控制帧数，控制频率为 50 Hz。T2 还要通过碰撞、搬运、容纳和末速等判据，故保持 30 帧仍可能失败。`fell` 对应原有 `standing` 失败，骨盆高度不超过 0.34 m 或直立分量不超过 0.4 时立即触发。L9 则要求连续 10 帧异常。对齐日志不改变物理判据。
+- 新逐局文件的 `baseline` 汇总上述字段。`metrics` 记录首次高度或倾角越界、碰桌、脚间碰撞及右手接触的零基帧号，未发生的事件为 `null`。每个 `queries` 条目的 `forecast_max_abs_z49_z50` 是完整预测块的两维归一化绝对峰值，`executed_max_abs_z49_z50` 来自该查询周期内真正送给低层控制器的当前参考姿态，含已锁定的前瞻。它们均为指令数据。用 `start_frame` 对照事件时序，勿将完整预测块的未执行部分当作实测关节姿态。
+
+已评测完的旧检查点可用原目录下的 `inputs.json` 与逐局 JSON 直接打印。以下命令只读，不加载模型、不启动策略推理、不覆写旧评测。在新代码下重新跑同一检查点时，代码摘要会变化，应指定新的 `--output` 目录保留原记录。
+
+```bash
+cd "$HOME/Workspace/partymimic_sparse"
+PYTHONPATH=src .venv/bin/python tools/eval/eval_t2_vla.py \
+    --report-only "$HOME/Workspace/lambda_sparse/outputs/t2_120_sparse5_lora32_30k_fp32/vla_eval/ckpt-10000"
+```
+
+### 仓库默认训练配置
+
 - 使用 midtrain 100K 的原始权重，新建 rank 32、alpha 64 的语言 LoRA。冻结视觉塔，训练 merger、动作专家、条件模块与 Sparse5 动作头。语言 LoRA 学习率 3e-5，merger 1e-5，动作专家 1e-4。可训练参数使用 FP32，混合精度 BF16。
 - 固定种子 297。单卡微批 8，梯度累积 4 次，全局批量 32。非 RTC，动作空间 id 6，46 维本体与 50×53 动作块。按帧均匀采样，沿用等权 MSE，未加入 L9 恢复数据。
 - 120 条完整示范中，118 条共 140,699 帧用于训练。编号 41 和 95 共 2,494 帧用于离线验证。只用训练集拟合归一化。每 1,000 步评估一次离线损失与动作块 MSE，每条验证轨迹抽 8 帧。两条轨迹的离线指标不能代替闭环成功率。
