@@ -11,6 +11,7 @@ from ..l9.collector import _fk_certificate_1d
 from ..l9.replay import sliding_windows
 from ..l9.vla_check import vla_command_steps
 from ..vla_chunk import ACTION_CONTRACT, ReplayChunkSource
+from .metrics import DELIVERY_GATES
 
 STAGE_NAMES = ("approach", "grasp", "carry", "place", "settle")
 EXECUTE = (15, 20)
@@ -162,6 +163,18 @@ def require_accepted(report):
         raise ValueError(
             "T2 requires deterministic physics, FK and both Oracle replays"
         )
+    # Older archives predate the delivery gate and always used strict speed.
+    gate = report.get("delivery_gate", report["replay"].get("delivery_gate", "strict"))
+    runs = [
+        report["replay"],
+        *(variants[f"50_{k}"].get("task", {}) for k in EXECUTE),
+    ]
+    if "trial" in report:
+        runs.append(report["trial"])
+    if gate not in DELIVERY_GATES or any(
+        row.get("delivery_gate", "strict") != gate for row in runs
+    ):
+        raise ValueError("Inconsistent T2 delivery gates across replays")
 
 
 def _stages(values, n):

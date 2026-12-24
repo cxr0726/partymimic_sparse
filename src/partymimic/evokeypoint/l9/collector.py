@@ -30,6 +30,7 @@ from scipy.spatial.transform import Rotation
 
 from partymimic.motion import CONTROL_DT
 
+from ..collection_runtime import Sparse5CollectionRuntime
 from ..controller import Sparse5Controller
 from ..foot_audit import SoleMeasurements, write_foot_frames
 from ..gait_metrics import foot_alignment, interfoot_force
@@ -40,6 +41,7 @@ from ..walking import (
     _angle_difference,
     _walk_leg,
     _yaw,
+    approach_preturn,
     arrival,
     planar_approach,
 )
@@ -402,21 +404,19 @@ def _plan_approach_to_station(
     poses_parts = [current[None]]
     support_parts = [np.ones((1, 2), dtype=bool)]
 
-    if dist >= 0.25:
-        path_yaw = float(np.arctan2(step[1], step[0]))
-        pre_turn = float(_angle_difference(path_yaw, start_yaw))
-        if abs(pre_turn) > np.deg2rad(35):
-            turn_w, turn_s = _walk_leg(
-                current,
-                np.zeros(2),
-                pre_turn,
-                stance_width=stance_width,
-                approach=True,
-                loaded=loaded,
-            )
-            poses_parts.append(turn_w[1:])
-            support_parts.append(turn_s[1:])
-            current = turn_w[-1].copy()
+    pre_turn = approach_preturn(current, goal_xy)
+    if pre_turn:
+        turn_w, turn_s = _walk_leg(
+            current,
+            np.zeros(2),
+            pre_turn,
+            stance_width=stance_width,
+            approach=True,
+            loaded=loaded,
+        )
+        poses_parts.append(turn_w[1:])
+        support_parts.append(turn_s[1:])
+        current = turn_w[-1].copy()
 
     goal = np.r_[goal_xy, goal_yaw]
     if loaded:
@@ -1301,34 +1301,17 @@ def _audit_vla_roundtrip(
     }
 
 
-class L9CollectionRuntime:
+class L9CollectionRuntime(Sparse5CollectionRuntime):
     """Reuse a compiled scene and the selected learner within one collector process."""
 
-    def __init__(self, predictor=None):
-        self.predictor = predictor
-        self._loaded = None
-        self._cpu = None
-        self._gpu = None
-
     def prepare(self, asset_root, anchors, table_size, onnx, *, use_cpu=False):
-        key = Path(asset_root).resolve(), tuple(table_size), Path(onnx).resolve()
-        if self._loaded is None or key != self._loaded[0]:
-            scene = L9Scene(asset_root, anchors, table_size=table_size)
-            self._loaded = key, scene
-            self._cpu = self._gpu = None
-        else:
-            _, scene = self._loaded
-            scene.set_layout(anchors)
-        if use_cpu or self.predictor is None:
-            return scene, self.cpu_controller(onnx, scene)
-        if self._gpu is None:
-            self._gpu = Sparse5Controller(onnx, scene, predictor=self.predictor)
-        return scene, self._gpu
-
-    def cpu_controller(self, onnx, scene):
-        if self._cpu is None or self._cpu.scene is not scene:
-            self._cpu = Sparse5Controller(onnx, scene)
-        return self._cpu
+        return self.prepare_scene(
+            lambda poses: L9Scene(asset_root, poses, table_size=table_size),
+            anchors,
+            onnx,
+            scene_key=(Path(asset_root).resolve(), tuple(table_size)),
+            use_cpu=use_cpu,
+        )
 
 
 def _certify_cpu_reference(

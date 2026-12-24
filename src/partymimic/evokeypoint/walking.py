@@ -36,6 +36,15 @@ def _angle_difference(target, current):
     return np.arctan2(np.sin(target - current), np.cos(target - current))
 
 
+def approach_preturn(start, goal_xy):
+    """L9's heading gate for a walk to a pickup or drop-off station."""
+    step = np.asarray(goal_xy) - start[0, :2]
+    if np.linalg.norm(step) < 0.25:
+        return 0.0
+    turn = float(_angle_difference(np.arctan2(step[1], step[0]), _yaw(start[0])))
+    return turn if abs(turn) > np.deg2rad(35) else 0.0
+
+
 def _landing_progress(distance, turn):
     """Schedule alternating touchdowns along one straight, unobstructed leg."""
     if distance <= 0.80:

@@ -59,8 +59,11 @@ def _pickup(trial, start):
 class Search:
     """Each search uses only the current episode's frozen commands and measured rollouts."""
 
-    def __init__(self, scene, controller, initial, segment):
+    def __init__(
+        self, scene, controller, initial, segment, *, delivery_gate="retained"
+    ):
         self.scene = scene
+        self.delivery_gate = delivery_gate
         scene.restore(initial)
         self.z = scene.data.qpos[scene.bottle_qadr + 2]
         self.cavity = _cavity(scene)
@@ -182,6 +185,7 @@ class Search:
                 np.stack([r["bottle"] for r in trial.rows]),
                 trial.loads.max(axis=1),
                 self.z,
+                delivery_gate=self.delivery_gate,
             )
             if result["failures"] != ["settled"]:
                 break

@@ -14,7 +14,7 @@ import time
 import traceback
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from functools import partial
 from multiprocessing import get_context
 from pathlib import Path
@@ -339,6 +339,8 @@ def main() -> int:
 
 
 def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, started):
+    from partymimic.evokeypoint.collection_pool import sparse5_service
+
     results_by_case: dict[str, dict[str, Any]] = {}
     cursor = 0
     wave = 0
@@ -350,20 +352,7 @@ def collect_waves(args, cases, skills, effort, plan_dir, data_root, onnx, starte
     last_search_finished = last_fallback_finished = 0.0
     first_fallback_submitted = None
 
-    service = nullcontext()
-    if args.sparse5_pt is not None:
-        import yaml
-
-        from partymimic.evokeypoint.l9.collector import FUTURE
-        from partymimic.evokeypoint.sparse5_gpu import Sparse5GpuService
-
-        cfg = yaml.safe_load(onnx.with_suffix(".yaml").read_text())
-        history = cfg["observation"]["proprio"]["proprio"]["history_steps"]
-        widths = (history * 93, history * 8, (FUTURE + 1) * 42)
-        service = Sparse5GpuService(
-            ctx, workers, args.sparse5_pt, onnx, args.gpu_device, widths,
-            args.gpu_batch_wait_us * 1e-6, not args.gpu_eager_geometry,
-        )
+    service = sparse5_service(ctx, workers, onnx, args)
     with service as gpu, ProcessPoolExecutor(
         max_workers=workers, mp_context=ctx, initializer=_init_worker,
         initargs=(skills, None if gpu is None else gpu.worker_args),

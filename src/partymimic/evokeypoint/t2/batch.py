@@ -1,15 +1,18 @@
 """Collect one certified T2 episode per lateral strip and publish OpenLambda data."""
 
 import argparse
-import gc
 import json
 import multiprocessing as mp
+import os
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import EXTENDED_SLOTS
+from ..collection_pool import accepted_layouts, add_gpu_options, sparse5_service
+from . import APPROACH_MODES, DEFAULT_ONNX, EXTENDED_SLOTS
 
 
 def _save(path, data):
@@ -24,7 +27,7 @@ def _load(path):
     return json.loads(path.read_text())
 
 
-def _check_case(report, seed, slot, index):
+def _check_case(report, seed, slot, index, delivery_gate=None, approach_mode=None):
     params = report["randomization"]
     if (
         params["profile"] != "extended"
@@ -32,56 +35,146 @@ def _check_case(report, seed, slot, index):
         or params["index"] != index
         or params["slot"] != slot
         or report["refinement"]["rounds"] != 2
+        or report.get("certification_backend", "cpu_onnx") != "cpu_onnx"
+        or report.get("approach_mode", "direct") not in APPROACH_MODES
+        or (
+            approach_mode is not None
+            and report.get("approach_mode", "direct") != approach_mode
+        )
+        or (
+            delivery_gate is not None
+            and report.get("delivery_gate", "strict") != delivery_gate
+        )
     ):
         raise ValueError(f"Unexpected configuration for T2 case {index}")
 
 
-def collect_slot(root, seed, slot, max_attempts):
-    """A failed draw only advances this slot. Keep the failed report for statistics."""
+_skill = _runtime = None
+
+
+def _init_worker(skill, gpu_args):
+    from .collector import T2CollectionRuntime
+
+    predictor = None
+    if gpu_args is not None:
+        from ..sparse5_gpu import connect_gpu_worker
+
+        predictor = connect_gpu_worker(gpu_args)
+    global _skill, _runtime
+    _skill, _runtime = skill, T2CollectionRuntime(predictor)
+
+
+def _attempt(
+    root,
+    seed,
+    index,
+    cpu_fallback=False,
+    *,
+    gpu=False,
+    retry=False,
+    gate=None,
+    approach_mode=None,
+):
+    """Commit exactly one layout. GPU rejects awaiting a CPU retry stay separate."""
     from .collector import collect
     from .demo import load_skill
 
+    slot = index % EXTENDED_SLOTS
+    run = root / "runs" / f"case_{index:04d}"
+    rejected = root / "gpu_rejected" / run.name
+    timing = root / "timings" / f"{run.name}.json"
+    if not run.exists():
+        if rejected.exists():
+            old = _load(rejected / "report.json")
+            _check_case(old, seed, slot, index, gate, approach_mode)
+            if old["accepted"]:
+                raise ValueError(f"Unexpected accepted GPU rejection: {rejected}")
+            if gpu and not cpu_fallback:
+                if not retry:
+                    raise ValueError("Pending GPU rejection requires CPU fallback")
+                return False
+            cpu_fallback = True
+        start = time.time()
+        with TemporaryDirectory(dir=run.parent) as tmp:
+            staged = Path(tmp) / run.name
+            opts = {}
+            if _runtime is not None or cpu_fallback:
+                opts.update(runtime=_runtime, cpu_fallback=cpu_fallback)
+            if gate is not None:
+                opts["delivery_gate"] = gate
+            if approach_mode is not None:
+                opts["approach_mode"] = approach_mode
+            report = collect(
+                _skill if _skill is not None else load_skill(),
+                staged,
+                seed=seed,
+                layout_index=index,
+                layout_profile="extended",
+                refine_rounds=2,
+                **opts,
+            )
+            _check_case(report, seed, slot, index, gate, approach_mode)
+            end = time.time()
+            use_gpu = gpu and not cpu_fallback
+            backend = "gpu_pt" if use_gpu else "cpu_onnx"
+            if report.get("search_backend", backend) != backend:
+                raise ValueError(f"Unexpected search backend for layout {index}")
+            record = {
+                "index": index,
+                "slot": slot,
+                "accepted": report["accepted"],
+                "start": start,
+                "end": end,
+                "elapsed_s": end - start,
+                "reason": report["trial"]["failures"],
+                "search_backend": backend,
+                "worker_pid": os.getpid(),
+            }
+            if cpu_fallback:
+                previous = _load(rejected / "attempt.json")
+                record.update(
+                    gpu_attempt=previous,
+                    cpu_elapsed_s=record["elapsed_s"],
+                    elapsed_s=record["elapsed_s"] + previous["elapsed_s"],
+                    start=previous["start"],
+                )
+            _save(staged / "attempt.json", record)
+            if use_gpu and retry and not report["accepted"]:
+                rejected.parent.mkdir(exist_ok=True)
+                staged.rename(rejected)
+                return False
+            staged.rename(run)
+    report = _load(run / "report.json")
+    _check_case(report, seed, slot, index, gate, approach_mode)
+    if not timing.exists():
+        _save(timing, _load(run / "attempt.json"))
+    return report["accepted"]
+
+
+def collect_slot(root, seed, slot, max_attempts):
+    """Sequential CPU entry point for a single strip, with the same retry indices."""
     for attempt in range(max_attempts):
         index = slot + attempt * EXTENDED_SLOTS
-        run = root / "runs" / f"case_{index:04d}"
-        timing = root / "timings" / f"{run.name}.json"
-        if not run.exists():
-            start = time.time()
-            with TemporaryDirectory(dir=run.parent) as tmp:
-                staged = Path(tmp) / run.name
-                report = collect(
-                    load_skill(),
-                    staged,
-                    seed=seed,
-                    layout_index=index,
-                    layout_profile="extended",
-                    refine_rounds=2,
-                )
-                # The controller and its bound predictor form a cycle. Release
-                # native model memory before this worker takes its next draw.
-                gc.collect()
-                end = time.time()
-                # Publish a complete attempt atomically, including its timing.
-                _save(
-                    staged / "attempt.json",
-                    {
-                        "index": index,
-                        "slot": slot,
-                        "accepted": report["accepted"],
-                        "start": start,
-                        "end": end,
-                        "elapsed_s": end - start,
-                        "reason": report["trial"]["failures"],
-                    },
-                )
-                staged.rename(run)
-        report = _load(run / "report.json")
-        _check_case(report, seed, slot, index)
-        if not timing.exists():
-            _save(timing, _load(run / "attempt.json"))
-        if report["accepted"]:
-            return run
+        if _attempt(root, seed, index):
+            return root / "runs" / f"case_{index:04d}"
     raise RuntimeError(f"No accepted T2 run for slot {slot} in {max_attempts} attempts")
+
+
+def _effort(skill, seed, index):
+    """Estimate approach and loaded walk length, without constructing a scene."""
+    import math
+
+    from ..skill import compose
+    from ..walking import _yaw
+    from .layouts import moderate_layout
+    from .plan import PICK_WALK_XY, heading
+
+    anchors, spawn, _ = moderate_layout(skill, seed, index, profile="extended")
+    event = skill["keyframes"]["grasp"]
+    pickup = compose(anchors[event["anchor"]], event["relative_poses"])[0, :2]
+    table = anchors["source_table"]
+    corner = table[:2] + heading(_yaw(table)).apply([-0.76, -0.79, 0.0])[:2]
+    return math.dist(spawn[:2], pickup + PICK_WALK_XY) + math.dist(pickup, corner)
 
 
 def render_slot(root, out, slot, run):
@@ -104,11 +197,14 @@ def _inventory(root, seed):
     selected = {}
     strips = set()
     by_slot = {}
+    gate = approach_mode = None
     for run in sorted((root / "runs").glob("case_*")):
         timing = _load(root / "timings" / f"{run.name}.json")
         slot, index = timing["slot"], timing["index"]
         report = _load(run / "report.json")
-        _check_case(report, seed, slot, index)
+        gate = gate or report.get("delivery_gate", "strict")
+        approach_mode = approach_mode or report.get("approach_mode", "direct")
+        _check_case(report, seed, slot, index, gate, approach_mode)
         if (
             run.name != f"case_{index:04d}"
             or index < 0
@@ -165,46 +261,221 @@ def publish(root, out, seed):
     return stats
 
 
+def _run(args, slots):
+    from .demo import load_skill
+
+    root = args.root
+    for name in ("runs", "timings", "renders"):
+        (root / name).mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    todo, resumed, exhausted = [], [], []
+    for slot in slots:
+        for index in range(slot, EXTENDED_SLOTS * args.max_attempts, EXTENDED_SLOTS):
+            if not (root / "runs" / f"case_{index:04d}").exists():
+                todo.append(index)
+                break
+            if _attempt(
+                root,
+                args.seed,
+                index,
+                gate=args.delivery_gate,
+                approach_mode=args.approach_mode,
+            ):
+                resumed.append(index)
+                break
+        else:
+            exhausted.append(index)
+
+    def redraw(index):
+        if index // EXTENDED_SLOTS + 1 >= args.max_attempts:
+            exhausted.append(index)
+            return None
+        return index + EXTENDED_SLOTS
+
+    ctx = mp.get_context("spawn")
+    workers = min(args.workers, len(todo))
+    gpu = args.sparse5_pt is not None
+    fallback = gpu and args.gpu_cpu_fallback
+    service = sparse5_service(ctx, workers, DEFAULT_ONNX, args) if todo else None
+    complete, exports = [], []
+    with (
+        nullcontext()
+        if args.collect_only
+        else ProcessPoolExecutor(args.render_workers, mp_context=ctx)
+    ) as renderers:
+
+        def accept(index):
+            run = root / "runs" / f"case_{index:04d}"
+            complete.append(index)
+            if renderers is not None:
+                exports.append(
+                    renderers.submit(
+                        render_slot, root, args.out, index % EXTENDED_SLOTS, run
+                    )
+                )
+            print(f"Accepted {len(complete)}/{len(slots)} ({run.name})", flush=True)
+
+        for index in resumed:
+            accept(index)
+        if todo:
+            skill = load_skill()
+            worker = partial(
+                _attempt,
+                root,
+                args.seed,
+                gpu=gpu,
+                retry=fallback,
+                gate=args.delivery_gate,
+                approach_mode=args.approach_mode,
+            )
+            with (
+                service as server,
+                ProcessPoolExecutor(
+                    workers,
+                    mp_context=ctx,
+                    initializer=_init_worker,
+                    initargs=(skill, None if server is None else server.worker_args),
+                ) as pool,
+            ):
+                for index in accepted_layouts(
+                    pool,
+                    worker,
+                    todo,
+                    workers=workers,
+                    effort=partial(_effort, skill, args.seed),
+                    redraw=redraw,
+                    cpu_fallback=fallback,
+                ):
+                    accept(index)
+        elapsed = time.monotonic() - start
+        for export in as_completed(exports):
+            export.result()
+
+    attempts = [
+        _load(root / "timings" / f"case_{index:04d}.json")
+        for last in sorted(complete + exhausted)
+        for index in range(last % EXTENDED_SLOTS, last + 1, EXTENDED_SLOTS)
+    ]
+    retries = [row for row in attempts if "gpu_attempt" in row]
+    stats = {
+        "seed": args.seed,
+        "delivery_gate": args.delivery_gate,
+        "approach_mode": args.approach_mode,
+        "workers": workers,
+        "slots": sorted(slots),
+        "accepted": len(complete),
+        "resumed": len(resumed),
+        "attempts": len(attempts),
+        "success_rate": len(complete) / len(attempts),
+        "accepted_indices": sorted(complete),
+        "exhausted_slots": sorted(index % EXTENDED_SLOTS for index in exhausted),
+        "failed_cases": sorted(row["index"] for row in attempts if not row["accepted"]),
+        "first_try_successes": sum(
+            row["accepted"] and row["index"] < EXTENDED_SLOTS for row in attempts
+        ),
+        "search_attempts": len(attempts) + len(retries),
+        "collection_wall_s": elapsed,
+        "gpu_cpu_fallback": {
+            "attempts": len(retries),
+            "accepted": sum(row["accepted"] for row in retries),
+        },
+    }
+    if gpu and todo:
+        stats["gpu_inference"] = {
+            "checkpoint": str(args.sparse5_pt),
+            "device": args.gpu_device,
+            "batch_wait_us": args.gpu_batch_wait_us,
+            "service_stats": service.stats,
+        }
+    # A renderer-only pass may revisit one slot from a much larger GPU run.
+    # Preserve the timings of that run even when the requested subset differs.
+    if todo:
+        _save(root / "collection_summary.json", stats)
+    return stats
+
+
 def main():
+    from .metrics import DELIVERY_GATES
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--root", type=Path, required=True, help="Run and timing records"
     )
-    parser.add_argument(
-        "--out", type=Path, required=True, help="OpenLambda dataset directory"
-    )
+    parser.add_argument("--out", type=Path, help="OpenLambda dataset directory")
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--render-workers", type=int, default=2)
     parser.add_argument("--max-attempts", type=int, default=12, help="Per strip")
-    parser.add_argument("--publish-only", action="store_true")
+    parser.add_argument(
+        "--delivery-gate",
+        choices=DELIVERY_GATES,
+        help="Default retained for new batches; resume the existing gate otherwise",
+    )
+    parser.add_argument(
+        "--approach-mode",
+        choices=APPROACH_MODES,
+        help="Default direct for new batches. Resume the existing approach otherwise.",
+    )
+    parser.add_argument(
+        "--slots",
+        nargs="+",
+        help="Specific strips for a pilot; no metadata publication",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--publish-only", action="store_true")
+    mode.add_argument(
+        "--collect-only", action="store_true", help="Skip rendering and publication"
+    )
+    add_gpu_options(parser)
     args = parser.parse_args()
     if args.seed < 0 or min(args.workers, args.render_workers, args.max_attempts) < 1:
         parser.error("Expected nonnegative seed and positive worker and attempt counts")
-    root, out = args.root, args.out
+    if not args.collect_only and args.out is None:
+        parser.error("--out is required unless --collect-only is selected")
+    if args.slots and args.publish_only:
+        parser.error("--publish-only requires a complete batch")
+    if not 0 <= args.gpu_batch_wait_us <= 1000:
+        parser.error("--gpu-batch-wait-us must be in [0, 1000]")
+    if args.sparse5_pt is not None and not args.sparse5_pt.is_file():
+        parser.error("--sparse5-pt must exist")
+    try:
+        slots = (
+            list(range(EXTENDED_SLOTS))
+            if not args.slots
+            else [int(i) for item in args.slots for i in item.split(",")]
+        )
+    except ValueError:
+        parser.error("Expected integer slots")
+    if len(set(slots)) != len(slots) or min(slots) < 0 or max(slots) >= EXTENDED_SLOTS:
+        parser.error(f"Expected distinct slot indices in [0, {EXTENDED_SLOTS})")
+
+    for folder in ("runs", "gpu_rejected"):
+        for run in (args.root / folder).glob("case_*"):
+            report = _load(run / "report.json")
+            if args.delivery_gate is None:
+                args.delivery_gate = report.get("delivery_gate", "strict")
+            if args.approach_mode is None:
+                args.approach_mode = report.get("approach_mode", "direct")
+            index = int(run.name.removeprefix("case_"))
+            _check_case(
+                report,
+                args.seed,
+                index % EXTENDED_SLOTS,
+                index,
+                args.delivery_gate,
+                args.approach_mode,
+            )
+    args.delivery_gate = args.delivery_gate or "retained"
+    args.approach_mode = args.approach_mode or "direct"
     if not args.publish_only:
-        for name in ("runs", "timings", "renders"):
-            (root / name).mkdir(parents=True, exist_ok=True)
-        # EGL contexts, simulator states and controller histories are process-local.
-        ctx = mp.get_context("spawn")
-        with (
-            ProcessPoolExecutor(args.render_workers, mp_context=ctx) as renderers,
-            ProcessPoolExecutor(args.workers, mp_context=ctx) as workers,
-        ):
-            pending = {
-                workers.submit(collect_slot, root, args.seed, i, args.max_attempts): i
-                for i in range(EXTENDED_SLOTS)
-            }
-            exports = []
-            for item in as_completed(pending):
-                slot, run = pending[item], item.result()
-                exports.append(renderers.submit(render_slot, root, out, slot, run))
-                print(
-                    f"Accepted {len(exports)}/{EXTENDED_SLOTS} ({run.name})", flush=True
-                )
-            for export in as_completed(exports):
-                export.result()
-    print(json.dumps(publish(root, out, args.seed), indent=2))
+        stats = _run(args, slots)
+        if stats["exhausted_slots"]:
+            print(json.dumps(stats, indent=2))
+            raise SystemExit("Some T2 slots exhausted their layout budget")
+        if args.collect_only or args.slots:
+            print(json.dumps(stats, indent=2))
+            return
+    print(json.dumps(publish(args.root, args.out, args.seed), indent=2))
 
 
 if __name__ == "__main__":

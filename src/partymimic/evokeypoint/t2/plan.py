@@ -130,10 +130,19 @@ class Planner:
             hands[:] = start.hand[-1]
         return Segment(cmd, q, hands)
 
-    def approach(self):
-        poses, feet = curve(
-            self.start, self.pick[:2] + PICK_WALK_XY, _yaw(self.pick), 1.18
-        )
+    def approach(self, *, shift=None, preturn=0.0):
+        start = self.start
+        if shift is None:
+            shift = PICK_WALK_XY
+        if preturn:
+            pivot, stance = _walk_leg(
+                start, np.zeros(2), preturn, stance_width=STANCE_WIDTH, approach=True
+            )
+            start = pivot[-1]
+        poses, feet = curve(start, self.pick[:2] + shift, _yaw(self.pick), 1.18)
+        if preturn:
+            poses = np.concatenate((pivot, poses[1:]))
+            feet = np.concatenate((stance, feet[1:]))
         # The free hand must also clear the tabletop throughout the loaded pivot.
         poses[:, 2:4, 2] += (
             0.165 * _quintic(np.minimum(1, np.arange(len(poses)) / 40))[:, None]

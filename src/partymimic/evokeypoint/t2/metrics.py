@@ -3,10 +3,14 @@
 import mujoco as mj
 import numpy as np
 
+from ..skill import FPS
 from .scene import BOX_BOTTOM
 
 TOLERANCE_M = 0.01  # HuScale physical_success.py, full_object_containment
 HOLD_TICKS = 10
+DELIVERY_GATES = ("retained", "strict")
+RETENTION_TICKS = FPS
+MAX_BOTTOM_GAP_TICKS = 2
 IGNORE, FEET, TABLE, BOX, RIGHT, OTHER, BOTTOM, OUTSIDE = range(8)
 
 
@@ -82,8 +86,27 @@ def _loads(scene, pairs):
     return np.bincount(channels[use], weights=normal, minlength=8)
 
 
-def _assess(scene, roots, bottles, peaks, initial_z):
+def _retention_ticks(free_in_box, bottom):
+    """Count back to a real landing, tolerating brief solver gaps while rolling."""
+    ticks = gap = 0
+    for i, (inside, contact) in enumerate(
+        zip(free_in_box[::-1], bottom[::-1], strict=True), start=1
+    ):
+        if not inside:
+            break
+        if contact:
+            ticks, gap = i, 0
+        else:
+            gap += 1
+            if gap > MAX_BOTTOM_GAP_TICKS:
+                break
+    return ticks
+
+
+def _assess(scene, roots, bottles, peaks, initial_z, *, delivery_gate="strict"):
     """Assess contact continuity at 50 Hz using maxima over *all* substeps."""
+    if delivery_gate not in DELIVERY_GATES:
+        raise ValueError(f"Unknown T2 delivery gate: {delivery_gate}")
     box = scene.data.body("box")
     local = (bottles - box.xpos) @ box.xmat.reshape(3, 3)
     over = np.all(
@@ -101,10 +124,12 @@ def _assess(scene, roots, bottles, peaks, initial_z):
     contacts = np.flatnonzero(np.r_[True, held[start:arrival], True])
     gap = int(np.diff(contacts).max() - 1)
     outside = float(peaks[start:, OUTSIDE].max(initial=0))
-    settled = (peaks[:, BOTTOM] > 0.1) & ~held & (peaks[:, OTHER] <= 0.1)
-    stable_ticks = int(np.cumprod(settled[::-1]).sum())
+    free = ~held & (peaks[:, OTHER] <= 0.1)
+    bottom = peaks[:, BOTTOM] > 0.1
+    stable_ticks = int(np.cumprod((bottom & free)[::-1]).sum())
+    retained_ticks = _retention_ticks(over & free, bottom)
     tail = local[-HOLD_TICKS:]
-    speed = float(np.linalg.norm(np.diff(tail, axis=0), axis=1).max(initial=0) * 50)
+    speed = float(np.linalg.norm(np.diff(tail, axis=0), axis=1).max(initial=0) * FPS)
     upright = 1.0 - 2.0 * np.sum(roots[:, 4:6] ** 2, axis=1)
     huscale = containment(scene)
     peak = peaks.max(axis=0)
@@ -117,9 +142,14 @@ def _assess(scene, roots, bottles, peaks, initial_z):
         "right_hand_carry": arrival > start and arrival < len(peaks) and gap <= 2,
         "no_drop": outside <= 1.0,
         "released_on_bottom": stable_ticks >= HOLD_TICKS,
-        "settled": speed <= 0.03,
         "full_object_containment": huscale["passed"],
     }
+    if delivery_gate == "retained":
+        # The withdrawal and final hold already cover a second after placement.
+        # Motion along the floor or against a wall does not imply ejection.
+        checks["retained"] = retained_ticks >= RETENTION_TICKS
+    else:
+        checks["settled"] = speed <= 0.03
     failures = [key for key, passed in checks.items() if not passed]
     return {
         "accepted": not failures,
@@ -137,6 +167,8 @@ def _assess(scene, roots, bottles, peaks, initial_z):
         "max_grip_gap_ticks": gap,
         "post_lift_bottle_table_or_ground_peak_N": outside,
         "released_on_bottom_ticks": stable_ticks,
+        "delivery_gate": delivery_gate,
+        "retained_ticks": retained_ticks,
         "terminal_peak_speed_mps": speed,
         "final_box_local_xyz_m": local[-1].tolist(),
     }
@@ -171,7 +203,7 @@ def grip_geometry(scene):
     return palm, cylinders, fingers
 
 
-def evaluate(scene, controller, steps, *, record=None):
+def evaluate(scene, controller, steps, *, record=None, delivery_gate="strict"):
     """Stream live windows, observe every physics step and record post-step qpos."""
     if scene.model.opt.cone != mj.mjtCone.mjCONE_ELLIPTIC:
         raise ValueError("T2 force measurements require elliptic contacts")
@@ -203,7 +235,12 @@ def evaluate(scene, controller, steps, *, record=None):
     if not roots or not finite:
         return {"accepted": False, "failures": ["empty" if not roots else "nonfinite"]}
     result = _assess(
-        scene, np.stack(roots), np.stack(bottles), np.stack(peaks), initial_z
+        scene,
+        np.stack(roots),
+        np.stack(bottles),
+        np.stack(peaks),
+        initial_z,
+        delivery_gate=delivery_gate,
     )
     first, last = result["lift_frame"], result["over_box_frame"]
     if first is not None and last is not None and first < last:
