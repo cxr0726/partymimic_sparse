@@ -12,6 +12,7 @@ from partymimic.evokeypoint.t2.eval_layouts import (
     DATASET,
     DEFAULT_MANIFEST,
     GROUPS,
+    L9_NORM,
     PANEL_SIZES,
     build_manifest,
     load_eval_cases,
@@ -126,6 +127,42 @@ class T2EvalLayoutsTest(unittest.TestCase):
             f"stats/{DATASET}.json", {"training_episodes": {DATASET: list(range(120))}}
         )
         with self.assertRaisesRegex(ValueError, "normalization"):
+            load_eval_cases(path, bundle=self.root)
+
+    def test_l9_norm_changes_only_the_fit_population(self):
+        self.make_bundle()
+        skill = {
+            **self.panel["origin"],
+            "provenance": {"instruction": self.panel["instruction"]},
+        }
+        path = self.save("panel.json", build_manifest(skill, self.root))
+        baseline = load_eval_cases(path, bundle=self.root, groups=GROUPS)
+        manifest = json.loads((self.root / "manifest.json").read_text())
+        split = manifest["datasets"][DATASET]
+        split["normalization_group"] = L9_NORM
+        self.save("manifest.json", manifest)
+        p0 = "humano_l9_ep2_sparse5_v2_p0_100"
+        p1a = "humano_l9_ep2_sparse5_v2_p1a_100"
+        fit = {
+            DATASET: split["train"],
+            p0: [i for i in range(100) if i != 71],
+            p1a: list(range(98)),
+        }
+        stats = {"training_episodes": fit, "normalization_group": L9_NORM}
+        target = f"stats/{DATASET}.json"
+        with self.assertRaisesRegex(ValueError, "normalization"):
+            load_eval_cases(path, bundle=self.root)
+        self.save(target, stats)
+        self.assertEqual(load_eval_cases(path, bundle=self.root, groups=GROUPS), baseline)
+        for name, held in [(DATASET, 41), (p0, 71), (p1a, 98), (p1a, 99), ("extra", 0)]:
+            contaminated = {**fit, name: fit.get(name, []) + [held]}
+            self.save(target, {**stats, "training_episodes": contaminated})
+            with self.assertRaisesRegex(ValueError, "normalization"):
+                load_eval_cases(path, bundle=self.root)
+        self.save(target, stats)
+        manifest["datasets"][p0] = {"train": fit[p0], "validation": [71]}
+        self.save("manifest.json", manifest)
+        with self.assertRaisesRegex(ValueError, "T2-only"):
             load_eval_cases(path, bundle=self.root)
 
     def test_bad_groups_and_data_leakage_rejected_before_slicing(self):

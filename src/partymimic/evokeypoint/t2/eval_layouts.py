@@ -13,6 +13,7 @@ DEFAULT_MANIFEST = (
     Path(__file__).resolve().parents[4] / "manifests/huscale_t2_eval.json"
 )
 DATASET = "huscale_t2_sparse5"
+L9_NORM = "huscale_t2_v1_l9_v2_p0_p1a"
 GROUPS = ("train", "val", "unseen")
 PANEL_SIZES = {"train": 118, "val": 12, "unseen": 30}
 
@@ -52,7 +53,18 @@ def _bundle_layouts(bundle):
                 raise ValueError(f"Invalid or repeated T2 episode {episode}")
             episodes[episode] = row
     stats = _read_json(root / "stats" / f"{DATASET}.json")
-    if stats["training_episodes"] != {DATASET: split["train"]}:
+    # Only T2 is sampled. The optional v1 calibration also fits two L9
+    # training partitions, excluding layout 71 and both of its P1a derivatives.
+    group = split.get("normalization_group", DATASET)
+    expected = {DATASET: split["train"]}
+    if group == L9_NORM:
+        expected["humano_l9_ep2_sparse5_v2_p0_100"] = [i for i in range(100) if i != 71]
+        expected["humano_l9_ep2_sparse5_v2_p1a_100"] = list(range(98))
+    if (
+        group not in (DATASET, L9_NORM)
+        or stats.get("normalization_group", DATASET) != group
+        or stats["training_episodes"] != expected
+    ):
         raise ValueError("T2 normalization does not match the training split")
     if set(episodes) != set(range(EXTENDED_SLOTS)):
         raise ValueError("Expected all 120 T2 source episodes")

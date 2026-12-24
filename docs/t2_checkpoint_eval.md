@@ -169,3 +169,17 @@ cat "$out/vla_test/ckpt-20000/summary.json"
 3. 评测布局固定来自 PartyMimic 的 `manifests/huscale_t2_eval.json`。策略工作进程使用 OpenLambda 虚拟环境和 CUDA，读取当前 `ckpt-N` 权重及其 `data_bundle/stats/huscale_t2_sparse5.json`。无需原始 HuScale 示范或本机试采文件。
 
 仅自定义部署需要设置 `T2_RUNTIME_ROOT`，指向同时包含 `data/` 和 `results/` 的目录。手动评测也可以显式传入 `--runtime-root`。T2 不使用 L9 的路径覆盖。资源清单见 [package_t2_assets.py](../tools/eval/package_t2_assets.py)。部署包不含虚拟环境、midtrain 100K 基座或 L9 检查点。
+
+## 仅更换统计量的 T2 v1 对照训练
+
+已部署原版的服务器只需更新 PartyMimic 的 `remote_deploy` 和 OpenLambda 的 `dev`。使用 OpenLambda 中 `configs/lambda0/posttrain/partymimic_t2/README.md` 的完整命令。该实验在原始 T2 训练和验证清单上使用 T2 与 L9 训练集共同拟合的状态及动作统计。原有数据、场景和控制器可以继续使用。
+
+在上文启动环境中，从 OpenLambda 根目录执行以下命令可单独检查新 bundle。
+
+```bash
+.venv/bin/python scripts/t2/prepare_l9norm.py
+PYTHONPATH="$pm/src" "$pm/.venv/bin/python" "$pm/tools/eval/eval_t2_vla.py" \
+    --openlambda-root "$PWD" --check-bundle "$root/t2_120_l9norm_bundle"
+```
+
+检查点评测仍然只运行 T2，沿用原先的布局、种子及推理设置。评测器核对统计来源中的 T2 训练集与 L9 P0、P1a 训练集，拒绝含验证编号的统计清单。评测读取各检查点保存的归一化参数。请保留原检查点及旧评测目录，新实验使用 `outputs/t2_120_l9norm_sparse5_lora32_30k_fp32`。
