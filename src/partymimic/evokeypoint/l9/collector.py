@@ -37,6 +37,11 @@ from ..gait_metrics import foot_alignment, interfoot_force
 from ..ik import rotation
 from ..skill import _interpolate, _quintic, compose, inverse
 from ..stabilize import WalkingIK
+from ..station import blend_ik_seam as _blend_ik_seam
+from ..station import bounded_vector as _bounded_vector
+from ..station import retime_walk as _retime_walk
+from ..station import translate_rigid_fk as _translate_rigid_fk
+from ..station import update_station as _update_station
 from ..walking import (
     _angle_difference,
     _walk_leg,
@@ -55,7 +60,8 @@ from .replay import (
     sliding_windows,
 )
 from .scene import APPLE_HAND_FREE_FORCE_N, L9Scene, apple_center_inside_basket
-from .search import FrozenPrefixes, ReplayPrefix as _ReplayPrefix
+from .search import FrozenPrefixes
+from .search import ReplayPrefix as _ReplayPrefix
 from .terminal_stance import (
     MAX_ANKLE_TRAVEL_M,
     MIN_FOOT_LOAD_N,
@@ -332,17 +338,6 @@ def _adjusted_station(stand, anchor, world_delta):
     return {**stand, "xy": np.asarray(stand["xy"]) + local_xy}
 
 
-def _bounded_vector(value, limit):
-    norm = np.linalg.norm(value)
-    return value * min(1.0, limit / max(norm, 1e-12))
-
-
-def _update_station(shift, error, *, tolerance, limit):
-    if np.linalg.norm(error) <= tolerance:
-        return shift
-    return _bounded_vector(shift - _bounded_vector(1.15 * error, 0.15), limit)
-
-
 def _bake_wrist(target, body, first, event, last, delta):
     """Apply an event-local, zero-slope offset to the task before solving IK."""
     _apply_wrist_compensation(target, body, -delta / 0.8, event, first, last)
@@ -352,25 +347,6 @@ def _wrist_residual(actual, target, body, event):
     """Use the low-frequency contact approach error from the previous pure replay."""
     sample = slice(max(0, event - 6), event + 1)
     return np.median(target[sample, body, :3] - actual[sample, body, :3], axis=0)
-
-
-def _retime_walk(walk, stance, pace):
-    """Retiming modifies swing duration at 50 Hz while preserving support poses."""
-    moving = np.flatnonzero(~stance.all(axis=1))
-    if pace == 1.0 or not len(moving):
-        return walk, stance
-    # Keep the stationary entry and terminal double support. Include the
-    # frames immediately before the first and after the last swing.
-    first = max(0, moving[0] - 1)
-    last = min(len(walk) - 1, moving[-1] + 1)
-    frames = np.linspace(first, last, max(2, round((last - first) / pace) + 1))
-    lo = frames.astype(int)
-    hi = np.ceil(frames).astype(int)
-    middle = _interpolate(walk[lo], walk[hi], (frames - lo)[:, None, None])
-    return (
-        np.concatenate((walk[:first], middle, walk[last + 1 :])),
-        np.concatenate((stance[:first], stance[lo] & stance[hi], stance[last + 1 :])),
-    )
 
 
 # Bounded, deterministic alternatives when further geometric overstep would
@@ -813,31 +789,6 @@ def _normalize_table_stage_posture(
     return poses, stance, hand, a_grasp_rel
 
 
-def _blend_ik_seam(ik: WalkingIK, q_prev, tail_q, tail_fk, qpos0, n_blend: int = 24):
-    """C2-continuous quintic blend in generalized-coordinate space across an IK re-solve seam.
-
-    Eliminates 1-tick step discontinuities in both witness joints and ONNX reference packets
-    while preserving exact MuJoCo FK certification on every frame.
-    """
-    n = min(int(n_blend), len(tail_q))
-    if n <= 1 or q_prev is None:
-        return tail_fk, tail_q
-    out_q = tail_q.copy()
-    out_fk = tail_fk.copy()
-    d = mj.MjData(ik.model)
-    d.qpos[:] = qpos0
-    q_prev = np.asarray(q_prev, dtype=float)
-    for i in range(n):
-        s = float(_quintic(i / n))
-        out_q[i, :7] = _interpolate(q_prev[:7], tail_q[i, :7], s)
-        out_q[i, 7:] = (1.0 - s) * q_prev[7:] + s * tail_q[i, 7:]
-        d.qpos[ik.root_q : ik.root_q + 7] = out_q[i, :7]
-        d.qpos[ik.qidx] = out_q[i, 7:]
-        mj.mj_kinematics(ik.model, d)
-        out_fk[i] = np.c_[d.xpos[ik.bodies], d.xquat[ik.bodies]]
-    return out_fk, out_q
-
-
 def _rigid_leg_translation(pelvis_xy, first, last, extra_xy):
     """Grow the lead over a leg's path length and keep the endpoint offset.
 
@@ -855,11 +806,6 @@ def _rigid_leg_translation(pelvis_xy, first, last, extra_xy):
     offsets[first : last + 1] = (path / path[-1])[:, None] * extra_xy
     offsets[last + 1 :] = extra_xy
     return offsets
-
-
-def _translate_rigid_fk(poses, witness, offsets):
-    poses[:, :, :2] += offsets[:, None, :]
-    witness[:, :2] += offsets
 
 
 def _fk_certificate_1d(scene: L9Scene, cmd_seq, q_seq):

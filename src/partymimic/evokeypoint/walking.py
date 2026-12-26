@@ -411,10 +411,14 @@ def _pivot_leg(start, goal, turn, *, stance_width, loaded=False):
     return walk, np.asarray(samples_support, dtype=bool)
 
 
-def _quad_j_curve(origin, start_yaw, target_mid, end_yaw, n=401):
+def _quad_j_curve(origin, start_yaw, target_mid, end_yaw, n=401, *, fraction=None):
     """Build a smooth quadratic J-curve entering target_mid tangent to end_yaw."""
     length = float(np.linalg.norm(target_mid - origin))
-    d_ctrl = min(CURVED_APPROACH_CTRL_FRAC * length, CURVED_APPROACH_CTRL_MAX_M)
+    if fraction is None:
+        fraction = CURVED_APPROACH_CTRL_FRAC
+    if not np.isfinite(fraction) or fraction <= 0:
+        raise ValueError("Expected a positive finite control point fraction")
+    d_ctrl = min(fraction * length, CURVED_APPROACH_CTRL_MAX_M)
     ctrl = target_mid - d_ctrl * np.array([np.cos(end_yaw), np.sin(end_yaw)])
     u = np.linspace(0.0, 1.0, n)[:, None]
     pts = (1.0 - u) ** 2 * origin + 2.0 * (1.0 - u) * u * ctrl + u**2 * target_mid
@@ -426,7 +430,7 @@ def _quad_j_curve(origin, start_yaw, target_mid, end_yaw, n=401):
     return pts, yaws, arc
 
 
-def _curved_approach_leg(start, goal, turn, *, stance_width):
+def _curved_approach_leg(start, goal, turn, *, stance_width, fraction=None):
     """Walk forward along a tangent-aligned J-curve into an angled work station.
 
     Keeps the body aligned with the local path tangent instead of crab-walking
@@ -438,7 +442,9 @@ def _curved_approach_leg(start, goal, turn, *, stance_width):
     origin = start[4:, :2].mean(axis=0)
     target_mid = goal[4:, :2].mean(axis=0)
 
-    pts, yaws, arc = _quad_j_curve(origin, start_yaw, target_mid, end_yaw)
+    pts, yaws, arc = _quad_j_curve(
+        origin, start_yaw, target_mid, end_yaw, fraction=fraction
+    )
     arc_len = float(arc[-1])
 
     progress = _forward_progress(arc_len, oblique_docking=False)
@@ -550,7 +556,7 @@ def _curved_approach_leg(start, goal, turn, *, stance_width):
         )
 
         travel = float(np.linalg.norm(xy - feet[side, :2]))
-        swing_ticks = int(round(20 * max(1.0, np.sqrt(travel / 0.32))))
+        swing_ticks = round(20 * max(1.0, np.sqrt(travel / 0.32)))
         if i >= count - 2:
             speed = 0.78 if i == count - 2 else 0.32
             swing_ticks = max(swing_ticks, int(np.ceil(50 * travel / speed)))
@@ -609,7 +615,14 @@ def _curved_approach_leg(start, goal, turn, *, stance_width):
 
 
 def _walk_leg(
-    start, displacement, turn, *, stance_width=0.21, loaded=False, approach=False
+    start,
+    displacement,
+    turn,
+    *,
+    stance_width=0.21,
+    loaded=False,
+    approach=False,
+    allow_curve=True,
 ):
     change_heading = Rotation.from_euler("z", turn)
     goal = start.copy()
@@ -637,6 +650,7 @@ def _walk_leg(
     start_yaw = _yaw(start[0])
     if (
         approach
+        and allow_curve
         and not loaded
         and CURVED_APPROACH_MIN_DIST_M <= distance <= CURVED_APPROACH_MAX_DIST_M
     ):
@@ -647,9 +661,7 @@ def _walk_leg(
             max(start_err, end_err) > CURVED_APPROACH_MIN_ANGLE_RAD
             and max(start_err, end_err) < CURVED_APPROACH_MAX_ANGLE_RAD
         ):
-            return _curved_approach_leg(
-                start, goal, turn, stance_width=stance_width
-            )
+            return _curved_approach_leg(start, goal, turn, stance_width=stance_width)
     forward_axis = np.array([np.cos(start_yaw), np.sin(start_yaw)])
     # A departing foot must move mostly forward. At docking, reserve large
     # strides for stations approached from the front; a diagonal sidestep needs
