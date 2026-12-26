@@ -1,91 +1,114 @@
-"""Offline pickup station search and IK registration for large T2 turns."""
+"""T2 task anchors and physical goal offsets for the two table handoffs."""
+
+from functools import partial
 
 import numpy as np
 
-from ..l9.collector import _blend_ik_seam, _translate_rigid_fk, _update_station
-from ..l9.replay import sliding_windows
-from ..walking import _angle_difference, _yaw, approach_preturn
-from .plan import PICK_WALK_XY, PICK_WRIST_XYZ, Segment, heading
+from ..station import combine, search_station, solve_at_station, update_station
+from ..walking import _yaw, approach_preturn
+from .plan import CARRY_WALK_XY, PICK_WALK_XY, PICK_WRIST_XYZ, heading
 
 STATION_TOLERANCE_M = 0.045
+PICK_BACK_TOLERANCE_M = 0.025
+DROP_OFFSET_XY = (0.0, 0.027)
+# Local to the pickup table, relative to the nominal bottle cavity. Calibrated
+# at the measured stance for the T2 bottle and Dex3, independent of walk lead.
+GRIP_OFFSET_TABLE_M = (0.032, 0.034, -0.015)
 
 
-def _registered_grasp(planner, approach, measured, qpos, left):
-    """Solve at physical feet, then express the new suffix in the command frame."""
-    ik = planner.ik
-    targets = measured.copy()
-    # Anchor each foot at its measured XY and yaw. Never carry a transient
-    # measured tilt into the entire double-support phase.
-    for foot in targets[4:]:
-        foot[2] = 0.034
-        foot[3:] = heading(_yaw(foot)).as_quat(scalar_first=True)
-    robot = np.r_[qpos[ik.root_q : ik.root_q + 7], qpos[ik.qidx]]
-    seed = Segment(targets[None], robot[None], approach.hand[-1:])
-    # The seed is already in scene coordinates. Remove the walk lead from
-    # the demonstrated wrist offset, retaining only the grip calibration.
-    residual = PICK_WRIST_XYZ - np.r_[PICK_WALK_XY - left, 0.0]
-    grasp = planner.grasp(seed, offset=residual)
-    gauge = approach.cmd[-1, 4:, :2].mean(0) - grasp.cmd[0, 4:, :2].mean(0)
-    previous = approach.q[-1].copy()
-    previous[:2] -= gauge
-    grasp.cmd, grasp.q = _blend_ik_seam(
-        ik, previous, grasp.q, grasp.cmd, planner.initial_qpos, n_blend=15
+def _registered_grasp(planner, approach, measured, qpos, residual):
+    return solve_at_station(
+        planner.ik,
+        approach,
+        measured,
+        qpos,
+        planner.initial_qpos,
+        partial(planner.grasp, offset=residual),
+        ankle_height=0.034,
+        blend_ticks=15,
     )
-    _translate_rigid_fk(grasp.cmd, grasp.q, np.broadcast_to(gauge, (len(grasp.q), 2)))
-    return grasp, gauge, residual
 
 
-def measured_pickup(scene, controller, planner, left):
-    """Preview up to three bounded L9 station updates, keeping the closest landing."""
-    initial = scene.snapshot()
-    station = planner.pick[:2] + left
-    shift = np.zeros(2)
-    attempts = []
-    best = None
-    for index in range(4):
+def measured_pickup(
+    scene, controller, planner, left, *, legacy=False, routes=None, reuse=None
+):
+    def plan(shift):
         lead = PICK_WALK_XY + shift
         turn = approach_preturn(planner.start, planner.pick[:2] + lead)
-        approach = planner.approach(shift=lead, preturn=turn)
-        scene.restore(initial)
-        controller.reset()
-        # Provisional final-pose padding is for this measurement only. The
-        # entire walk is re-executed with the true grasp lookahead below.
-        windows = sliding_windows(approach.cmd, controller.future)
-        for command, hand in zip(windows, approach.hand, strict=True):
-            scene.step(controller.act(command), hand)
-        measured = scene.keypoints().copy()
-        error = measured[0, :2] - station
-        distance = float(np.linalg.norm(error))
-        attempts.append(
-            {
-                "shift_xy_m": shift.tolist(),
-                "preturn_rad": turn,
-                "arrival_error_xy_m": error.tolist(),
-                "yaw_error_rad": float(
-                    _angle_difference(_yaw(measured[0]), _yaw(planner.pick))
-                ),
-            }
-        )
-        if best is None or distance < best[0]:
-            best = distance, index, approach, measured, scene.data.qpos.copy()
-        updated = _update_station(
-            shift, error, tolerance=STATION_TOLERANCE_M, limit=0.33
-        )
-        if np.array_equal(updated, shift):
-            break
-        shift = updated
-    _, selected, approach, measured, qpos = best
-    grasp, gauge, residual = _registered_grasp(planner, approach, measured, qpos, left)
-    scene.restore(initial)
-    controller.reset()
-    return (
-        approach,
-        grasp,
-        {
-            "station_attempts": attempts,
-            "selected_station": selected,
-            "measured_feet": measured[4:].tolist(),
-            "command_translation_xy_m": gauge.tolist(),
-            "grip_offset_xyz_m": residual.tolist(),
-        },
+        if routes is not None:
+            return routes.solve(planner, lead, turn), turn
+        return planner.approach(shift=lead, preturn=turn), turn
+
+    def adjust(shift, error, **bounds):
+        if routes is not None and np.linalg.norm(error) <= bounds["tolerance"]:
+            # A small lateral miss is reachable. The same distance behind
+            # the pickup station can leave the palm short of the bottle.
+            forward = heading(_yaw(planner.pick)).apply([1.0, 0.0, 0.0])[:2]
+            if error @ forward < -PICK_BACK_TOLERANCE_M:
+                return update_station(
+                    shift, error, tolerance=0.0, limit=bounds["limit"], gain=1.0
+                )
+        # Shorter ordinary steps respond almost one-for-one to a changed
+        # station. The curved-walk gain would leave the palm too far back.
+        if routes is not None and routes.attempts[-1]["gait"] == "ordinary":
+            return update_station(shift, error, gain=1.0, **bounds)
+        return update_station(shift, error, **bounds)
+
+    approach, measured, qpos, info = search_station(
+        scene,
+        controller,
+        plan,
+        planner.pick[:2] + left,
+        _yaw(planner.pick),
+        tolerance=STATION_TOLERANCE_M,
+        limit=0.33,
+        reuse=reuse,
+        update=adjust,
     )
+    if routes is not None:
+        for attempt, route in zip(
+            info["station_attempts"], routes.attempts, strict=True
+        ):
+            attempt.update(route)
+    if legacy:
+        residual = PICK_WRIST_XYZ - np.r_[PICK_WALK_XY - left, 0.0]
+    else:
+        residual = heading(_yaw(planner.pick)).apply(GRIP_OFFSET_TABLE_M)
+    grasp, gauge = _registered_grasp(planner, approach, measured, qpos, residual)
+    info.update(
+        command_translation_xy_m=gauge.tolist(), grip_offset_xyz_m=residual.tolist()
+    )
+    return approach, grasp, info
+
+
+def measured_delivery(scene, controller, planner, approach, grasp, *, reuse=None):
+    """Keep the loaded corner route. Re-solve the release at the physical box."""
+    station = planner.drop[:2] + DROP_OFFSET_XY
+
+    def plan(shift):
+        # The carry primitive already turns towards the source-table corner.
+        return planner.carry(grasp, shift=CARRY_WALK_XY + shift), 0.0
+
+    carry, measured, qpos, info = search_station(
+        scene,
+        controller,
+        plan,
+        station,
+        _yaw(planner.drop),
+        tolerance=0.035,
+        limit=0.33,
+        prefix=combine(approach, grasp),
+        reuse=reuse,
+    )
+    place, gauge = solve_at_station(
+        planner.ik,
+        carry,
+        measured,
+        qpos,
+        planner.initial_qpos,
+        partial(planner.place, station_xy=station),
+        ankle_height=0.034,
+        blend_ticks=15,
+    )
+    info["command_translation_xy_m"] = gauge.tolist()
+    return carry, place, info

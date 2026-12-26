@@ -23,10 +23,13 @@ class BatchTest(unittest.TestCase):
         skill.start()
         self.addCleanup(skill.stop)
 
-    def collect(self, skill, out, *, seed, layout_index, layout_profile, refine_rounds):
+    def collect(
+        self, skill, out, *, seed, layout_index, layout_profile, refine_rounds, **rules
+    ):
         out.mkdir()
         slot = layout_index % 2
         report = {
+            **rules,
             "randomization": {
                 "seed": seed,
                 "slot": slot,
@@ -65,6 +68,7 @@ class BatchTest(unittest.TestCase):
         ):
             report = batch.publish(self.root, self.root / "out", 42)
         self.assertEqual(report["success_rate"], 2 / 3)
+        self.assertEqual(report["layout_profile"], "extended")
         self.assertEqual(report["first_try_successes"], 1)
         self.assertEqual(report["failed_cases"], [0])
         self.assertAlmostEqual(report["demo_duration_s"], 2.4)
@@ -133,12 +137,31 @@ class BatchTest(unittest.TestCase):
             row["elapsed_s"], row["cpu_elapsed_s"] + row["gpu_attempt"]["elapsed_s"]
         )
 
+    def test_slot_uses_default_then_preserves_old_mode_on_retry(self):
+        with patch(
+            "partymimic.evokeypoint.t2.collector.collect", side_effect=self.collect
+        ):
+            with self.assertRaises(RuntimeError):
+                batch.collect_slot(self.root, 42, 0, 1)
+            before = self.root / "runs/case_0000/report.json"
+            first = batch._load(before)
+            self.assertEqual(first["approach_mode"], "registered")
+            batch._save(before, dict(first, approach_mode="measured"))
+            after = batch.collect_slot(self.root, 42, 0, 2)
+            self.assertEqual(
+                batch._load(after / "report.json")["approach_mode"], "measured"
+            )
+
     def test_resume_reuses_legacy_gate_but_rejects_mixed_gates(self):
         with patch(
             "partymimic.evokeypoint.t2.collector.collect", side_effect=self.collect
         ):
             batch.collect_slot(self.root, 42, 0, 2)
             one = batch.collect_slot(self.root, 42, 1, 2)
+        for path in self.root.glob("runs/case_*/report.json"):
+            legacy = batch._load(path)
+            del legacy["approach_mode"], legacy["delivery_gate"]
+            batch._save(path, legacy)
         cli = ["batch", "--root", str(self.root), "--seed", "42", "--collect-only"]
         with (
             patch("sys.argv", cli),
@@ -170,10 +193,13 @@ class BatchTest(unittest.TestCase):
         with patch.object(batch, "_run", return_value={"exhausted_slots": []}) as run:
             with patch("sys.argv", cli):
                 batch.main()
-                self.assertEqual(run.call_args.args[0].approach_mode, "direct")
+                self.assertEqual(run.call_args.args[0].approach_mode, "registered")
             with patch("sys.argv", cli + ["--approach-mode", "measured"]):
                 batch.main()
                 self.assertEqual(run.call_args.args[0].approach_mode, "measured")
+            with patch("sys.argv", cli + ["--approach-mode", "adaptive"]):
+                batch.main()
+                self.assertEqual(run.call_args.args[0].approach_mode, "adaptive")
             pending = self.root / "gpu_rejected/case_0000"
             pending.parent.mkdir()
             rejected = self.collect(
@@ -204,6 +230,33 @@ class BatchTest(unittest.TestCase):
             ):
                 batch.main()
 
+    def test_resume_centered_profile_and_reject_mixed_starts(self):
+        cli = ["batch", "--root", str(self.root), "--seed", "42", "--collect-only"]
+        with (
+            patch.object(batch, "_run", return_value={"exhausted_slots": []}) as run,
+            patch(
+                "partymimic.evokeypoint.t2.collector.collect", side_effect=self.collect
+            ),
+        ):
+            with patch("sys.argv", cli):
+                batch.main()
+                self.assertEqual(run.call_args.args[0].layout_profile, "extended")
+            self.assertFalse(batch._attempt(self.root, 42, 0, profile="centered"))
+            with patch("sys.argv", cli):
+                batch.main()
+                self.assertEqual(run.call_args.args[0].layout_profile, "centered")
+            with (
+                patch("sys.argv", cli + ["--layout-profile", "extended"]),
+                self.assertRaisesRegex(ValueError, "Unexpected configuration"),
+            ):
+                batch.main()
+            retry = batch.collect_slot(self.root, 42, 0, 2)
+            record = batch._load(retry / "report.json")
+            self.assertEqual(record["randomization"]["profile"], "centered")
+            self.assertTrue(batch._attempt(self.root, 42, 1, profile="extended"))
+            with self.assertRaisesRegex(ValueError, "Unexpected configuration"):
+                batch._inventory(self.root, 42)
+
     def test_pilot_finishes_other_slots_then_renders_without_overwriting_summary(self):
         from concurrent.futures import ThreadPoolExecutor
         from types import SimpleNamespace
@@ -223,6 +276,7 @@ class BatchTest(unittest.TestCase):
             collect_only=True,
             delivery_gate="strict",
             approach_mode="direct",
+            layout_profile="extended",
         )
         with (
             patch.object(
@@ -231,7 +285,9 @@ class BatchTest(unittest.TestCase):
                 side_effect=lambda workers, **_: ThreadPoolExecutor(workers),
             ),
             patch.object(
-                batch, "_effort", side_effect=lambda skill, seed, index: -index
+                batch,
+                "_effort",
+                side_effect=lambda skill, seed, index, **kwargs: -index,
             ),
             patch("partymimic.evokeypoint.t2.collector.collect", side_effect=draw),
             patch.object(batch, "render_slot") as render,

@@ -1,14 +1,12 @@
 """Replan T2 from spatial events on PartyMimic's 50 Hz reference clock."""
 
-from dataclasses import dataclass
-
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 from ..ik import rotation
-from ..l9.collector import _retime_walk
 from ..skill import _interpolate, _quintic, compose
 from ..stabilize import WalkingIK
+from ..station import Segment, combine, retime_walk
 from ..walking import _angle_difference, _curved_approach_leg, _walk_leg, _yaw
 from .replay import STAGE_NAMES
 
@@ -70,7 +68,7 @@ def reach_to_bottle(start, pregrasp_xyz, goal):
     return poses
 
 
-def curve(start, xy, yaw, pace):
+def curve(start, xy, yaw, pace, *, fraction=None):
     """Use the upstream LIPM preview, alternating footfalls and L9 swing retiming."""
     goal = start.copy()
     goal[0, :2] = xy
@@ -80,23 +78,10 @@ def curve(start, xy, yaw, pace):
     )
     turn = _angle_difference(yaw, _yaw(start[0]))
     goal[:, 3:] = (heading(turn) * rotation(start[:, 3:])).as_quat(scalar_first=True)
-    poses, support = _curved_approach_leg(start, goal, turn, stance_width=STANCE_WIDTH)
-    return _retime_walk(poses, support, pace)
-
-
-@dataclass
-class Segment:
-    cmd: np.ndarray
-    q: np.ndarray
-    hand: np.ndarray
-
-
-def combine(*parts):
-    return Segment(
-        np.concatenate([s.cmd for s in parts]),
-        np.concatenate([s.q for s in parts]),
-        np.concatenate([s.hand for s in parts]),
+    poses, support = _curved_approach_leg(
+        start, goal, turn, stance_width=STANCE_WIDTH, fraction=fraction
     )
+    return retime_walk(poses, support, pace)
 
 
 class Planner:
@@ -130,7 +115,7 @@ class Planner:
             hands[:] = start.hand[-1]
         return Segment(cmd, q, hands)
 
-    def approach(self, *, shift=None, preturn=0.0):
+    def approach(self, *, shift=None, preturn=0.0, select=None):
         start = self.start
         if shift is None:
             shift = PICK_WALK_XY
@@ -139,7 +124,13 @@ class Planner:
                 start, np.zeros(2), preturn, stance_width=STANCE_WIDTH, approach=True
             )
             start = pivot[-1]
-        poses, feet = curve(start, self.pick[:2] + shift, _yaw(self.pick), 1.18)
+        # Build the pivot once. Only the empty leg can change gait. The loaded
+        # route must still go around the table with its original control point.
+        xy, yaw = self.pick[:2] + shift, _yaw(self.pick)
+        if select is None:
+            poses, feet = curve(start, xy, yaw, 1.18)
+        else:
+            poses, feet = select(start, xy, yaw, 1.18)
         if preturn:
             poses = np.concatenate((pivot, poses[1:]))
             feet = np.concatenate((stance, feet[1:]))
@@ -200,16 +191,18 @@ class Planner:
             start, np.concatenate((pivot, first, second)), np.concatenate((s0, s1, s2))
         )
 
-    def place(self, start, offset=RELEASE_WRIST_XYZ):
+    def place(self, start, offset=RELEASE_WRIST_XYZ, *, station_xy=None):
         prev = start.cmd[-1]
         event = self.source["release"]
+        if station_xy is None:
+            station_xy = prev[0, :2]
 
         def target(name):
             sample = self.source[name]
             pose = prev.copy()
             pose[1, 3:] = sample[1, 3:]
             pose[3] = sample[3]
-            pose[3, :2] += prev[0, :2] - event[0, :2]
+            pose[3, :2] += station_xy - event[0, :2]
             pose[3, :3] += offset
             return pose
 
@@ -233,8 +226,9 @@ class Planner:
         carry = self.carry(grasp)
         return self.finish(approach, grasp, carry)
 
-    def finish(self, approach, grasp, carry):
-        place = self.place(carry)
+    def finish(self, approach, grasp, carry, *, place=None):
+        if place is None:
+            place = self.place(carry)
         parts = (approach, grasp, carry, place)
         lengths = [len(part.cmd) for part in parts]
         lengths[-1] -= SETTLE

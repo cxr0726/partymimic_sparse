@@ -4,4 +4,6 @@ from pathlib import Path
 
 DEFAULT_ONNX = Path("results/humano_a3/sparse5.onnx")
 EXTENDED_SLOTS = 120
-APPROACH_MODES = ("direct", "measured")
+BATCH_PROFILES = ("extended", "centered")
+DEFAULT_APPROACH = "registered"
+APPROACH_MODES = (DEFAULT_APPROACH, "adaptive", "direct", "measured")

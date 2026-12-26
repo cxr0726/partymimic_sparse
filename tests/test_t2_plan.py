@@ -115,6 +115,17 @@ class T2PlanTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             report = collect(skill, directory)
             self.assertTrue(report["accepted"], report)
+            self.assertEqual(report["approach_mode"], "registered")
+            calibration = report["calibration"]
+            feet = np.array(calibration["initial_feet"])
+            np.testing.assert_allclose(feet[:, 2], 0.035)
+            np.testing.assert_allclose(feet[:, 4:6], 0.0)
+            for station in (calibration, calibration["delivery"]):
+                distances = [
+                    np.linalg.norm(attempt["arrival_error_xy_m"])
+                    for attempt in station["station_attempts"]
+                ]
+                self.assertEqual(station["selected_station"], np.argmin(distances))
             self.assertEqual(report["max_qpos_error"], 0.0)
             self.assertEqual((report["physics_hz"], report["control_hz"]), (200, 50))
             self.assertLess(report["frames"], skill["provenance"]["source_steps"])
@@ -128,5 +139,14 @@ class T2PlanTest(unittest.TestCase):
                     saved["cmd_ref_kp_pose_w"].shape, (report["frames"], 6, 7)
                 )
                 self.assertEqual(set(saved["stage_id"]), set(range(5)))
+                frames = report["stage_frames"]
+                pick = frames["approach"]
+                place = pick + frames["grasp"] + frames["carry"]
+                for boundary in (pick, place):
+                    for key in ("fk_witness", "cmd_ref_kp_pose_w"):
+                        array = saved[key]
+                        np.testing.assert_allclose(
+                            array[boundary], array[boundary - 1], atol=1e-10, rtol=0
+                        )
                 self.assertFalse(saved["cmd_hand"][:, 0].any())
                 self.assertEqual(saved["cmd_hand"][-1, 1], 0.0)

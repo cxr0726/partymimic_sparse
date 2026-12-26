@@ -10,9 +10,16 @@
 
 [采集报告](../results/huscale_t2/batch120/README.md)记录实际起点分布、每次采集、耗时、初始头摄可见性和 OpenLambda 读取检查。保留原始训练相机和 50 Hz 采样。橙色 FK 参考仅用于评审视频。
 
-已发布的 `t2_v1` 使用 CPU ONNX 搜索和 `strict` 末段速度验收，原始示范、归一化统计和验收记录保持不变。新批次默认 `retained`，利用撤手和收尾阶段检查瓶子在盒内留存一秒。批采续跑会沿用已有报告的 `delivery_gate`，缺少该字段时按 `strict` 处理。同一批次禁止混用两套规则。`collector --verify` 自动采用该条示范的原始规则。
+已发布的 `t2_v1` 使用 `direct` 进场、CPU ONNX 搜索和 `strict` 末段速度验收，原始示范、归一化统计和验收记录保持不变。新批次默认 `registered` 进场和 `retained` 验收，利用撤手和收尾阶段检查瓶子在盒内留存一秒。批采续跑会沿用已有报告的 `delivery_gate`，缺少该字段时按 `strict` 处理。同一批次禁止混用两套规则。`collector --verify` 自动采用该条示范的原始规则。
 
-[批采入口](../src/partymimic/evokeypoint/t2/batch.py)使用 `extended` 采样配置。以取物桌朝向为坐标系，+X 向前，+Y 向左。机器人相对源示范起点在 X 方向采样 −40 至 +10 cm，Y 方向 ±14 cm，朝向相对示范初始朝向偏转 ±12°。瓶心在桌面 X 方向仍为 −21 至 −14.5 cm，Y 方向为 −36 至 +36 cm。两张桌子、目标盒、瓶子的初始姿态和高度不变。
+[批采入口](../src/partymimic/evokeypoint/t2/batch.py)支持两种起点。以取物桌朝向为坐标系，+X 向前，+Y 向左。机器人相对源示范起点在 X 方向采样 −40 至 +10 cm，朝向相对示范初始朝向偏转 ±12°。瓶心在桌面 X 方向仍为 −21 至 −14.5 cm，Y 方向为 −36 至 +36 cm。两张桌子、目标盒、瓶子的初始姿态和高度不变。
+
+| `--layout-profile` | 骨盆横向位置，取物桌坐标 | 用途 |
+|---|---|---|
+| `extended`，批采默认 | HuScale 示范的 −47.97 cm 加 ±14 cm | 复现 `t2_v1` 和固定起点对照 |
+| `centered` | 以桌子中线为零点，加 ±14 cm | 在同一组瓶位上比较左右进场 |
+
+两者共用随机数流，给定相同的种子和布局编号，只有骨盆沿取物桌横轴平移。两种配置的 `spawn_table_delta_xy_m` 均记录相对各自标称起点的随机扰动。原始朝向相对取物桌法向偏左约 15.37°，横向居中不会让瓶子自动对准头摄中心。批采续跑自动读取已有配置，禁止在同一目录混合不同起点、进场或验收规则。单条采集另有 `moderate` 小范围默认配置。
 
 - 沿桌子长边分六区，每区等分 20 条宽 6 mm 的小区间。每个小区间内连续随机采样一个成功瓶位。每组连续六个编号各落在不同分区，区内顺序由种子打乱。
 - 初次布局编号等于数据集索引。若全流程拒收，在同一小区间用编号加 120 再采。新布局重抽瓶心和机器人起点。每次布局都保留报告，入选数据的 `source_episode_index` 指回实际布局编号。
@@ -27,21 +34,22 @@ export PYTHONPATH=src MUJOCO_GL=egl
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 .venv/bin/python -m partymimic.evokeypoint.t2.batch \
     --root results/huscale_t2/replicate120 --out results/huscale_t2/replicate120/t2_replicate120 \
-    --seed 2026122301 --workers 6 --render-workers 2 --delivery-gate strict
+    --seed 2026122301 --workers 6 --render-workers 2 --approach-mode direct --delivery-gate strict
 ```
 
-中断后保持相同种子和路径重跑即可，按可用内存调整进程数。每个小区间默认至多 12 次布局尝试，`--max-attempts` 可调整。所有渲染都完成后可单独使用 `--publish-only` 汇总。已有合格轨迹或渲染结果会校验后复用。可用 `collector --seed 2026122301 --layout-index 17 --layout-profile extended --out 新目录` 单独复跑某一布局。省略 `--layout-profile` 仍按下面的小范围试验采样。
+中断后保持相同种子和路径重跑即可，按可用内存调整进程数。每个小区间默认至多 12 次布局尝试，`--max-attempts` 可调整。所有渲染都完成后可单独使用 `--publish-only` 汇总。已有合格轨迹或渲染结果会校验后复用。可用 `collector --seed 2026122301 --layout-index 17 --layout-profile extended --out 新目录` 单独测试新版在某一布局上的表现，复现旧版时另加 `--approach-mode direct --delivery-gate strict`。省略 `--layout-profile` 仍按下面的小范围试验采样。
 
 ### 共享 GPU 搜索和小批量复核
 
-下例在六个横向分区各试一个布局。每个工作进程复用场景和控制器，优先调度预计路线较长的布局。GPU 负责 Sparse5 搜索，CPU ONNX 从初态独立终验。默认开启同一布局的 CPU 搜索回退，`--no-gpu-cpu-fallback` 可关闭。省略 `--sparse5-pt` 可做全 CPU 对照，请为对照组另选 `--root`。
+下例从桌心附近出发，使用自适应进场，在六个横向分区各试一个布局。每个工作进程复用场景和控制器，优先调度预计路线较长的布局。GPU 负责 Sparse5 搜索，CPU ONNX 从初态独立终验。默认开启同一布局的 CPU 搜索回退，`--no-gpu-cpu-fallback` 可关闭。省略 `--sparse5-pt` 可做全 CPU 对照，请为对照组另选 `--root`。
 
 ```bash
 export PYTHONPATH=src OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-job=results/huscale_t2/gpu_pilot
+job=results/huscale_t2/centered_pilot
 pt=logs/g1_sparse5_flat_bones_reset32_pd20_lag02_std1_200k_s0/ckpt_200000.pt
 MUJOCO_GL=disable .venv/bin/python -m partymimic.evokeypoint.t2.batch \
     --root "$job" --seed 2026122301 --workers 6 --slots 0 1 2 3 4 5 \
+    --layout-profile centered --approach-mode adaptive \
     --collect-only --max-attempts 1 --delivery-gate retained \
     --sparse5-pt "$pt" --gpu-device cuda:0 --gpu-cpu-fallback
 ```
@@ -50,18 +58,38 @@ MUJOCO_GL=disable .venv/bin/python -m partymimic.evokeypoint.t2.batch \
 
 在 `collection_summary.json` 查看本次调用的采集耗时、布局通过率、回退和 GPU 合批记录。`attempts` 统计所选布局的累计尝试，`search_attempts` 另计 CPU 回退。GPU 拒收记录保存在 `gpu_rejected/`。预算用尽的编号列入 `exhausted_slots`，其余布局继续执行，最终以非零状态退出。只补渲染时保留已有采集汇总。计时口径见 [T2 与 L9 采集对照](huscale_t2_timing.md)。
 
-### 大转角布局的实测站位与全身 IK
+### 默认进场、两站实测与全身 IK
 
-已发布的 `t2_v1` 使用 `direct`，仍为进场默认值。单条分层和批量采集都支持 `--approach-mode measured`。到取物站的距离至少 25 cm 且方向偏差大于 35° 时，先按 L9 规则预转，随后走 T2 的 J 形曲线。预演测量到站偏差，按需调整目标站位，按实际基座、关节和双脚位置重解抓取，再接续搬运。其余布局沿用 `direct`。原地转身会增加时长，只应用于空手进场。见[进站复用指南](evokeypoint_task_refinement.md)。
+| `--approach-mode` | 起步与预转 | 取物站 | 放置站 |
+| --- | --- | --- | --- |
+| `adaptive`，自适应选路 | 初始平足，普通和曲线进场都可以预转 | 先筛足步与瓶身投影，试走并按实测站姿重解全身 IK | 复用进场快照，沿原有持瓶路径试走、纠偏、重解 |
+| `registered`，新采集默认 | 调平双脚初始参考，大角度才预转 | 所有布局试走、纠偏、按实测站姿重解全身 IK | 所有布局试走、纠偏、按实测站姿重解全身 IK |
+| `measured`，旧分层试验 | 继承初始脚姿，大角度才预转 | 仅大角度布局按实测站姿重解，其余走 `direct` | 与分层 `direct` 相同 |
+| `direct`，历史 `t2_v1` | 继承初始脚姿，直接沿曲线进场 | 分层布局试走后平移腕位 | 分层布局按实测偏差最多调整一次搬运距离，沿用规划站姿求解放置 |
 
-以下命令单独检查 57 号布局。批采时在上方命令中添加相同的 `--approach-mode measured`，选择新目录。恢复时自动读取已有模式，拒绝在同一批次混用两种配置。查看 `report.json` 中的 `calibration.station_attempts` 和 `selected_station`，可复核目标改变量、位置和航向误差、预转角和最终选中轮次。
+`adaptive` 和 `registered` 保留真实物理起点。空手进场距离至少 25 cm 且方向偏差大于 35° 时，先按 L9 的判断原地预转。持瓶转身和两段绕桌曲线由 T2 单独定义。两站都在离线预演后以实际骨盆、关节与双脚重解操作段。目标站位和步行前馈分开，取物按桌面坐标系重新标定抓腔偏移，放置目标跟随盒子所在的目标站。见[进站复用指南](evokeypoint_task_refinement.md#7-先检查进站与双脚支撑再做手腕微调)。
+
+#### 空手进场选路
+
+[选路代码](../src/partymimic/evokeypoint/t2/approach.py)比较 L9 普通步态与回退比例 0.45、0.35、0.25 的二次 Bézier。普通步态允许侧移与收脚，终点双踝间距设为 20 cm，曲线沿用 23 cm。两种走法都复用 1.18 倍行走变速。固定对照 `registered` 始终走 0.45 曲线。
+
+1. 先生成足步和躯干目标，不做全身 IK 或渲染。以双脚各自的横向轴检查双踝跨距，优先选用不超过 37 cm 的候选。如果全部超出，先试最窄的一条。这是几何筛选阈值。
+2. 用相机外参、视场角和瓶身包围圆柱估计左右出画。按路径进度扣除指令前馈，将最差帧与第 15 百分位的水平边缘余量平均，得到 `side_margin_px`。取超出 8 像素的预计出画量，加上相对最快可行路线每慢一秒 6 像素的代价，选最小值。分数只做排序，未估计上沿出画或手部遮挡。实际可见比例以训练相机动作前画面的分割统计为准。
+3. 只对首选解全身 IK。若踝滚转距离模型限位小于 1°，改试下一条。若四条均不满足，保留余量最大的一条。每次修正站位都重算预转与足步，通常沿用已选走法，跨距过宽或踝余量不足时才重新筛选。取物普通步态用 1.0 倍误差修正，曲线及放置沿用 1.15 倍。无需同时执行四条物理试走。
+
+   在取物站，即使误差已进入 4.5 cm 半径，若沿桌子法向仍偏后超过 2.5 cm，`adaptive` 也会按 1.0 倍误差继续修正主路线。该策略沿用原有三次更新预算和最小误差选优，避免站位偏后导致掌心够不到瓶身。此处没有给示范追加到桌后的短步。放置站沿用 3.5 cm 半径。
+4. 选中的进场在前瞻窗口即将越过接缝前保存快照。规划放置站时核验初态、控制器、足够长的命令前缀和手部指令再恢复。抓取微调、扰动选优和放置回滚不变。最终从初态重新执行连续参考，验收包含 FK、确定性重放、50/15 及 50/20 分块回放。
+
+在 `calibration.station_attempts[selected_station]` 中检查 `gait`、`curve_fraction`、`preturn_rad`、`span_m`、`ankle_room_deg`、`candidates` 与 `rejected_ik`。普通步态的 `curve_fraction` 为 null。`ticks` 表示预转后的行走帧数。完整进场时长用 `stage_frames.approach / 50`。`calibration.delivery.reused_prefix_ticks` 为第二站复用的控制帧数。选路不读训练集统计、布局编号或上一批次结果。
+
+以下命令单独检查 57 号布局。单条和批采都可省略 `--approach-mode registered`。旧批次续跑沿用已有记录，缺少模式字段时按 `direct` 处理。切换模式须使用新目录。`report.json` 的 `calibration` 记录起步参考和取物站，`calibration.delivery` 记录放置站。两站的 `station_attempts` 和 `selected_station` 对应试走与选择结果。整轨实际到站位置见 `reference_1d.npz` 的 `obs_meas_pelvis_pose_w`。
 
 ```bash
 export PYTHONPATH=src OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 MUJOCO_GL=disable .venv/bin/python -m partymimic.evokeypoint.t2.collector \
     --seed 2026122301 --layout-index 57 --layout-profile extended \
-    --approach-mode measured --delivery-gate retained \
-    --out results/huscale_t2/measured_pick_57
+    --approach-mode registered --delivery-gate retained \
+    --out results/huscale_t2/registered_57
 ```
 
 ## 瓶位和机器人起点分层试采
@@ -77,13 +105,13 @@ MUJOCO_GL=disable .venv/bin/python -m partymimic.evokeypoint.t2.collector \
 
 同时提供 `--seed` 和 `--layout-index` 可启用该模式。编号对 6 取余决定分区，每个区间内均匀抽样。每次抽样只依赖主种子和编号，支持打乱顺序和并发执行。正式采集可按每个区间的合格条数配额补采，失败时在同一区间选取未使用的编号，例如原编号加 6 的倍数。只用总合格数停止采集可能让较难抓的位置占比偏低。
 
-[采集器](../src/partymimic/evokeypoint/t2/collector.py)先让冻结的 Sparse5 按规划试走。`direct` 依据到桌前的实际骨盆位置修正抓取腕位，平移补偿上限为 9 cm。预演搬运后，若抵达放置站时位置误差超过 3.5 cm，重新规划搬运段，目标平移改变量至多 33 cm。`direct` 的两个测量点均停在预览窗口完整的最后一帧。正式验收从保存的初态重新开始，全程使用固定的参考命令。
+[采集器](../src/partymimic/evokeypoint/t2/collector.py)在分层 `direct` 模式下先让冻结的 Sparse5 按规划试走，依据到桌前的实际骨盆位置修正抓取腕位，平移补偿上限为 9 cm。预演搬运后，若抵达放置站时位置误差超过 3.5 cm，重新规划搬运段，目标平移改变量至多 33 cm。`direct` 的两个测量点均停在预览窗口完整的最后一帧。正式验收从保存的初态重新开始，全程使用固定的参考命令。
 
-### 分层布局默认启用两轮物理回放优化
+### 新采集默认启用两轮物理回放优化
 
-传入 `--layout-index` 时，在预演基础上进行抓腔几何标定、实测腕位迭代、阶段回滚和扰动选优。未传入布局编号时默认关闭。采集输出仍使用原来的 50 Hz 和 200 Hz 时钟以及独立的整段验收。稳定落在盒内即可，允许瓶身贴壁。
+所有 `adaptive`、`registered` 布局和旧模式的分层布局均在预演基础上进行抓腔几何标定、实测腕位迭代、阶段回滚和扰动选优。可用 `--refine-rounds 0` 仅关闭后续迭代。未指定布局编号的 `direct` 默认直接规划且不迭代。采集输出仍使用原来的 50 Hz 和 200 Hz 时钟以及独立的整段验收。稳定落在盒内即可，允许瓶身贴壁。
 
-[跨任务复用指南与复跑命令](evokeypoint_task_refinement.md)说明如何使用 L9 组件。[12 个布局对照和四条视频](../results/huscale_t2/optimization12/README.md)使用相同初态。两组均 12/12 通过。关手前的抓腔中心误差均值从 5.63 降到 2.46 mm，持瓶期间至少四个指节受力的帧占比从 93.28% 升至 99.69%。轴向 2 cm 扰动从 70/72 升至 72/72，其中水平四个方向也参与选优。单独保留的水平对角线 2 cm 扰动两组均通过 48/48。
+[跨任务复用指南与复跑命令](evokeypoint_task_refinement.md)说明如何使用 L9 组件。[12 个布局对照和四条视频](../results/huscale_t2/optimization12/README.md)使用旧版 `direct` 下的相同初态。两组均 12/12 通过。关手前的抓腔中心误差均值从 5.63 降到 2.46 mm，持瓶期间至少四个指节受力的帧占比从 93.28% 升至 99.69%。轴向 2 cm 扰动从 70/72 升至 72/72，其中水平四个方向也参与选优。单独保留的水平对角线 2 cm 扰动两组均通过 48/48。
 
 ### 初版分层试验（仅站位预演）
 
@@ -97,7 +125,7 @@ MUJOCO_GL=disable .venv/bin/python -m partymimic.evokeypoint.t2.collector \
 
 ### 复跑分层试采
 
-以下示例用当前默认的两轮优化对六个分区各采一条。复跑初版时给采集器增加 `--refine-rounds 0 --delivery-gate strict`。默认资产和权重见下文。单个布局未通过时保留原始报告，停止该示例的导出，避免混入未验收记录。
+以下示例用当前默认的两轮优化对六个分区各采一条。复跑初版时给采集器增加 `--approach-mode direct --refine-rounds 0 --delivery-gate strict`。默认资产和权重见下文。单个布局未通过时保留原始报告，停止该示例的导出，避免混入未验收记录。
 
 ```bash
 (
@@ -219,7 +247,7 @@ HF_HUB_OFFLINE=1 ../openlambda/.venv/bin/python tools/data/verify_l9_openlambda.
 ## 实现与验收边界
 
 - [场景](../src/partymimic/evokeypoint/t2/scene.py)保留两张桌、盒底与四面挡板、0.35 kg 自由瓶、三段圆柱碰撞和物体接触对。手指闭合由 L9 的两路标量命令和力矩控制完成。瓶子只受物理作用，没有附着约束。
-- [规划](../src/partymimic/evokeypoint/t2/plan.py)按双脚支撑和路线长度重算步态，右腕按新版 Dex3 重新标定，持瓶转身后绕过第一张桌。步行与腕部补偿根据这条路线的实测跟踪偏差设置，使用世界坐标。大幅更换桌子朝向、距离或瓶子几何需要重新标定。
+- [规划](../src/partymimic/evokeypoint/t2/plan.py)按双脚支撑和路线长度重算步态，右腕按新版 Dex3 重新标定，持瓶转身后绕过第一张桌。步行前馈使用世界坐标，新版抓腔偏移随取物桌方向旋转。大幅更换桌子朝向、距离或瓶子几何需要重新标定。
 - [物理验收](../src/partymimic/evokeypoint/t2/metrics.py)每个物理子步检查双脚互碰、机器人与桌和盒的接触。要求右手提起至少 5 cm，携带至盒口时连续无接触不超过两帧，提起后不能掉回桌面或地面。末 10 帧要求连续脱手触底。另按 [HuScale 的敞口盒判据](https://github.com/GuanyuCai-SJTU/Huscale/blob/08b3c35e93aa1c0797b78acc0e8efedc92bc4501/humanoidverse/task_generation/physical_success.py#L140-L175)校验末帧整瓶的水平包络和最低点，容差为 1 cm，允许横放和贴壁。
 - `retained` 从末帧回查至少 50 帧，要求瓶心投影在盒内、机器人无接触，从真实触底起允许最多连续两帧的底部接触间断。末段速度只记入诊断。`strict` 要求末 10 帧瓶心峰速不超过 3 cm/s。只有该项失败时才会追加一秒静置并重新验收，分层布局最多追加两次。
 - [重放](../src/partymimic/evokeypoint/t2/replay.py)检查 1D 时间轴上的每帧 FK、从初始状态重跑的 qpos，以及动作标签经 50/15 和 50/20 两种执行节奏解码后的实体任务结果。两种重放都使用已知动作标签，只能验证数据链路。实测模型泛化能力还需要独立训练和评估。

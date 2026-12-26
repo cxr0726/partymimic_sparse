@@ -9,13 +9,15 @@ import numpy as np
 
 from ..collection_runtime import Sparse5CollectionRuntime
 from ..controller import Sparse5Controller
-from ..l9.collector import _bounded_vector
 from ..l9.replay import sliding_windows
 from ..skill import FPS
+from ..station import StationPrefix, level_feet
+from ..station import bounded_vector as _bounded_vector
 from ..walking import _yaw, approach_preturn
-from . import APPROACH_MODES, DEFAULT_ONNX
+from . import APPROACH_MODES, DEFAULT_APPROACH, DEFAULT_ONNX
+from .approach import PickupRoutes
 from .demo import DEFAULT_SKILL, TASK, load_skill
-from .landing import measured_pickup
+from .landing import measured_delivery, measured_pickup
 from .layouts import PROFILES, moderate_layout
 from .metrics import DELIVERY_GATES, evaluate
 from .plan import (
@@ -61,7 +63,7 @@ def layout(skill, seed=None):
     return anchors, spawn
 
 
-def _plan_layout(scene, controller, planner, *, approach_mode="direct"):
+def _plan_layout(scene, controller, planner, *, approach_mode=DEFAULT_APPROACH):
     """Calibrate a new layout offline. The archived trajectory is still open loop."""
 
     def preview(segment, start):
@@ -73,10 +75,27 @@ def _plan_layout(scene, controller, planner, *, approach_mode="direct"):
         return scene.keypoints()[0, :2]
 
     left = heading(_yaw(planner.pick)).apply([0, 0.020, 0])[:2]
+    if approach_mode in ("registered", "adaptive"):
+        planner.start = level_feet(planner.start)
+        opts = {}
+        routes = None
+        if approach_mode == "adaptive":
+            routes = PickupRoutes(scene, planner.pick[:2] + left)
+            opts["reuse"] = StationPrefix(scene, controller)
+        approach, grasp, calibration = measured_pickup(
+            scene, controller, planner, left, routes=routes, **opts
+        )
+        carry, place, delivery = measured_delivery(
+            scene, controller, planner, approach, grasp, **opts
+        )
+        calibration.update(initial_feet=planner.start[4:].tolist(), delivery=delivery)
+        return (*planner.finish(approach, grasp, carry, place=place), calibration)
     if approach_mode == "measured" and approach_preturn(
         planner.start, planner.pick[:2] + PICK_WALK_XY
     ):
-        approach, grasp, calibration = measured_pickup(scene, controller, planner, left)
+        approach, grasp, calibration = measured_pickup(
+            scene, controller, planner, left, legacy=True
+        )
         start = 0
     else:
         approach = planner.approach()
@@ -176,7 +195,7 @@ def collect(
     refine_rounds=None,
     layout_profile="moderate",
     delivery_gate="retained",
-    approach_mode="direct",
+    approach_mode=DEFAULT_APPROACH,
     runtime=None,
     cpu_fallback=False,
 ):
@@ -189,7 +208,11 @@ def collect(
     if layout_index is None and layout_profile != "moderate":
         raise ValueError("A layout profile requires a layout index")
     if refine_rounds is None:
-        refine_rounds = 2 if layout_index is not None else 0
+        refine_rounds = (
+            2
+            if layout_index is not None or approach_mode in ("registered", "adaptive")
+            else 0
+        )
     if refine_rounds < 0:
         raise ValueError("Expected a nonnegative refinement budget")
     out = Path(out)
@@ -216,13 +239,15 @@ def collect(
         "certification_backend": "cpu_onnx",
         "cpu_fallback": cpu_fallback,
     }
-    if layout_index is None:
+    if layout_index is None and approach_mode == "direct":
         trajectory, stages = planner.plan()
     else:
         trajectory, stages, correction = _plan_layout(
             scene, controller, planner, approach_mode=approach_mode
         )
-        details.update(randomization=params, calibration=correction)
+        details["calibration"] = correction
+        if layout_index is not None:
+            details["randomization"] = params
     # Only the legacy terminal-speed check grows the reference by extra holds.
     max_extra = 0
     if delivery_gate == "strict":
@@ -334,8 +359,8 @@ def main():
     parser.add_argument(
         "--approach-mode",
         choices=APPROACH_MODES,
-        default="direct",
-        help="Use measured station replanning for large initial turns on indexed layouts",
+        default=DEFAULT_APPROACH,
+        help="Default registered: level feet, preturn when needed, re-solve IK at both tables",
     )
     parser.add_argument(
         "--delivery-gate",
@@ -351,12 +376,12 @@ def main():
         "--layout-profile",
         choices=PROFILES,
         default="moderate",
-        help="Use extended for a wider spawn and 120 stratified lateral positions",
+        help="extended and centered use 120 lateral strips. centered starts across from the table center",
     )
     parser.add_argument(
         "--refine-rounds",
         type=int,
-        help="Correction rounds per stage (default: 2 for indexed layouts, 0 otherwise)",
+        help="Correction rounds per stage (default: 2 except unindexed direct)",
     )
     args = parser.parse_args()
     if args.approach_mode == "measured" and args.layout_index is None:

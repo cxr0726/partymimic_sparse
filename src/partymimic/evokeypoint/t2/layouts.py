@@ -4,14 +4,14 @@ import numpy as np
 
 from ..ik import rotation
 from ..walking import _yaw
-from . import EXTENDED_SLOTS
+from . import BATCH_PROFILES, EXTENDED_SLOTS
 from .plan import heading
 
 LATERAL_BINS = 6
 HALF_SPAN_M = 0.36
 DEPTH_M = (-0.210, -0.145)
 SPAWN_LIMITS = (0.10, 0.14, 8.0)  # table X, table Y, relative heading in degrees
-PROFILES = ("moderate", "extended")
+PROFILES = ("moderate", *BATCH_PROFILES)
 
 
 def moderate_layout(skill, seed, index, *, profile="moderate"):
@@ -32,7 +32,7 @@ def moderate_layout(skill, seed, index, *, profile="moderate"):
     bin_id = index % LATERAL_BINS
     width = 2 * HALF_SPAN_M / LATERAL_BINS
     metadata = {}
-    if profile == "extended":
+    if profile in BATCH_PROFILES:
         # One successful example per 6 mm strip. Retrying index + 120
         # redraws every variable inside the same strip. Permute within each
         # bin so successive groups of six also cover the full table.
@@ -45,11 +45,16 @@ def moderate_layout(skill, seed, index, *, profile="moderate"):
         y = -HALF_SPAN_M + width * (bin_id + rng.uniform())
     x = rng.uniform(*DEPTH_M)
     anchors["bottle"][:2] = table[:2] + frame.apply([x, y, 0])[:2]
-    if profile == "extended":
+    if profile in BATCH_PROFILES:
         dx, dy, angle = rng.uniform([-0.40, -0.14, -12.0], [0.10, 0.14, 12.0])
     else:
         limits = np.asarray(SPAWN_LIMITS)
         dx, dy, angle = rng.uniform(-limits, limits)
+    if profile == "centered":
+        # Shift only the lateral origin. Keep the exact same strip, bottle,
+        # range, heading and random draws as the corresponding extended case.
+        lateral = frame.inv().apply(spawn[:3] - table[:3])[1]
+        spawn[:2] -= frame.apply([0, lateral, 0])[:2]
     spawn[:2] += frame.apply([dx, dy, 0])[:2]
     spawn[3:] = (heading(np.deg2rad(angle)) * rotation(spawn[3:])).as_quat(
         scalar_first=True

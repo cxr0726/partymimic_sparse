@@ -12,7 +12,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..collection_pool import accepted_layouts, add_gpu_options, sparse5_service
-from . import APPROACH_MODES, DEFAULT_ONNX, EXTENDED_SLOTS
+from . import (
+    APPROACH_MODES,
+    BATCH_PROFILES,
+    DEFAULT_APPROACH,
+    DEFAULT_ONNX,
+    EXTENDED_SLOTS,
+)
 
 
 def _save(path, data):
@@ -27,10 +33,13 @@ def _load(path):
     return json.loads(path.read_text())
 
 
-def _check_case(report, seed, slot, index, delivery_gate=None, approach_mode=None):
+def _check_case(
+    report, seed, slot, index, delivery_gate=None, approach_mode=None, profile=None
+):
     params = report["randomization"]
     if (
-        params["profile"] != "extended"
+        params["profile"] not in BATCH_PROFILES
+        or (profile is not None and params["profile"] != profile)
         or params["seed"] != seed
         or params["index"] != index
         or params["slot"] != slot
@@ -74,6 +83,7 @@ def _attempt(
     retry=False,
     gate=None,
     approach_mode=None,
+    profile="extended",
 ):
     """Commit exactly one layout. GPU rejects awaiting a CPU retry stay separate."""
     from .collector import collect
@@ -86,7 +96,7 @@ def _attempt(
     if not run.exists():
         if rejected.exists():
             old = _load(rejected / "report.json")
-            _check_case(old, seed, slot, index, gate, approach_mode)
+            _check_case(old, seed, slot, index, gate, approach_mode, profile)
             if old["accepted"]:
                 raise ValueError(f"Unexpected accepted GPU rejection: {rejected}")
             if gpu and not cpu_fallback:
@@ -109,11 +119,11 @@ def _attempt(
                 staged,
                 seed=seed,
                 layout_index=index,
-                layout_profile="extended",
+                layout_profile=profile,
                 refine_rounds=2,
                 **opts,
             )
-            _check_case(report, seed, slot, index, gate, approach_mode)
+            _check_case(report, seed, slot, index, gate, approach_mode, profile)
             end = time.time()
             use_gpu = gpu and not cpu_fallback
             backend = "gpu_pt" if use_gpu else "cpu_onnx"
@@ -145,22 +155,43 @@ def _attempt(
                 return False
             staged.rename(run)
     report = _load(run / "report.json")
-    _check_case(report, seed, slot, index, gate, approach_mode)
+    _check_case(report, seed, slot, index, gate, approach_mode, profile)
     if not timing.exists():
         _save(timing, _load(run / "attempt.json"))
     return report["accepted"]
 
 
+def _batch_rules(root, seed, gate=None, approach=None, profile=None):
+    """Only an empty batch can silently take the new collection defaults."""
+    for folder in ("runs", "gpu_rejected"):
+        for run in (root / folder).glob("case_*"):
+            report = _load(run / "report.json")
+            if gate is None:
+                gate = report.get("delivery_gate", "strict")
+            if approach is None:
+                approach = report.get("approach_mode", "direct")
+            if profile is None:
+                profile = report["randomization"]["profile"]
+            index = int(run.name.removeprefix("case_"))
+            _check_case(
+                report, seed, index % EXTENDED_SLOTS, index, gate, approach, profile
+            )
+    return gate or "retained", approach or DEFAULT_APPROACH, profile or "extended"
+
+
 def collect_slot(root, seed, slot, max_attempts):
     """Sequential CPU entry point for a single strip, with the same retry indices."""
+    gate, approach, profile = _batch_rules(root, seed)
     for attempt in range(max_attempts):
         index = slot + attempt * EXTENDED_SLOTS
-        if _attempt(root, seed, index):
+        if _attempt(
+            root, seed, index, gate=gate, approach_mode=approach, profile=profile
+        ):
             return root / "runs" / f"case_{index:04d}"
     raise RuntimeError(f"No accepted T2 run for slot {slot} in {max_attempts} attempts")
 
 
-def _effort(skill, seed, index):
+def _effort(skill, seed, index, *, profile="extended"):
     """Estimate approach and loaded walk length, without constructing a scene."""
     import math
 
@@ -169,7 +200,7 @@ def _effort(skill, seed, index):
     from .layouts import moderate_layout
     from .plan import PICK_WALK_XY, heading
 
-    anchors, spawn, _ = moderate_layout(skill, seed, index, profile="extended")
+    anchors, spawn, _ = moderate_layout(skill, seed, index, profile=profile)
     event = skill["keyframes"]["grasp"]
     pickup = compose(anchors[event["anchor"]], event["relative_poses"])[0, :2]
     table = anchors["source_table"]
@@ -197,14 +228,15 @@ def _inventory(root, seed):
     selected = {}
     strips = set()
     by_slot = {}
-    gate = approach_mode = None
+    gate = approach_mode = profile = None
     for run in sorted((root / "runs").glob("case_*")):
         timing = _load(root / "timings" / f"{run.name}.json")
         slot, index = timing["slot"], timing["index"]
         report = _load(run / "report.json")
         gate = gate or report.get("delivery_gate", "strict")
+        profile = profile or report["randomization"]["profile"]
         approach_mode = approach_mode or report.get("approach_mode", "direct")
-        _check_case(report, seed, slot, index, gate, approach_mode)
+        _check_case(report, seed, slot, index, gate, approach_mode, profile)
         if (
             run.name != f"case_{index:04d}"
             or index < 0
@@ -239,8 +271,12 @@ def publish(root, out, seed):
     finish = max(a["end"] for a in attempts)
     path = root / "summary.json"
     published = _load(path)["published_at"] if path.exists() else time.time()
+    first = _load(runs[0] / "report.json")
     stats = {
         "seed": seed,
+        "layout_profile": first["randomization"]["profile"],
+        "approach_mode": first.get("approach_mode", "direct"),
+        "delivery_gate": first.get("delivery_gate", "strict"),
         "accepted": len(runs),
         "attempts": len(attempts),
         "first_try_successes": sum(
@@ -280,6 +316,7 @@ def _run(args, slots):
                 index,
                 gate=args.delivery_gate,
                 approach_mode=args.approach_mode,
+                profile=args.layout_profile,
             ):
                 resumed.append(index)
                 break
@@ -327,6 +364,7 @@ def _run(args, slots):
                 retry=fallback,
                 gate=args.delivery_gate,
                 approach_mode=args.approach_mode,
+                profile=args.layout_profile,
             )
             with (
                 service as server,
@@ -342,7 +380,9 @@ def _run(args, slots):
                     worker,
                     todo,
                     workers=workers,
-                    effort=partial(_effort, skill, args.seed),
+                    effort=partial(
+                        _effort, skill, args.seed, profile=args.layout_profile
+                    ),
                     redraw=redraw,
                     cpu_fallback=fallback,
                 ):
@@ -361,6 +401,7 @@ def _run(args, slots):
         "seed": args.seed,
         "delivery_gate": args.delivery_gate,
         "approach_mode": args.approach_mode,
+        "layout_profile": args.layout_profile,
         "workers": workers,
         "slots": sorted(slots),
         "accepted": len(complete),
@@ -412,9 +453,14 @@ def main():
         help="Default retained for new batches; resume the existing gate otherwise",
     )
     parser.add_argument(
+        "--layout-profile",
+        choices=BATCH_PROFILES,
+        help="Default extended for new batches. centered aligns the lateral spawn with the pickup table.",
+    )
+    parser.add_argument(
         "--approach-mode",
         choices=APPROACH_MODES,
-        help="Default direct for new batches. Resume the existing approach otherwise.",
+        help="Default registered for new batches. Resume the existing approach otherwise.",
     )
     parser.add_argument(
         "--slots",
@@ -449,24 +495,13 @@ def main():
     if len(set(slots)) != len(slots) or min(slots) < 0 or max(slots) >= EXTENDED_SLOTS:
         parser.error(f"Expected distinct slot indices in [0, {EXTENDED_SLOTS})")
 
-    for folder in ("runs", "gpu_rejected"):
-        for run in (args.root / folder).glob("case_*"):
-            report = _load(run / "report.json")
-            if args.delivery_gate is None:
-                args.delivery_gate = report.get("delivery_gate", "strict")
-            if args.approach_mode is None:
-                args.approach_mode = report.get("approach_mode", "direct")
-            index = int(run.name.removeprefix("case_"))
-            _check_case(
-                report,
-                args.seed,
-                index % EXTENDED_SLOTS,
-                index,
-                args.delivery_gate,
-                args.approach_mode,
-            )
-    args.delivery_gate = args.delivery_gate or "retained"
-    args.approach_mode = args.approach_mode or "direct"
+    args.delivery_gate, args.approach_mode, args.layout_profile = _batch_rules(
+        args.root,
+        args.seed,
+        args.delivery_gate,
+        args.approach_mode,
+        args.layout_profile,
+    )
     if not args.publish_only:
         stats = _run(args, slots)
         if stats["exhausted_slots"]:

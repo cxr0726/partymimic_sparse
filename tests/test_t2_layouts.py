@@ -51,6 +51,22 @@ class T2LayoutTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sample(seed, index)
 
+    def test_centered_only_changes_lateral_spawn_in_rotated_table_frame(self):
+        for index in range(240):  # all slots and the first redraw
+            old, original, params = moderate_layout(
+                self.skill, 2026122301, index, profile="extended"
+            )
+            new, spawn, centered = moderate_layout(
+                self.skill, 2026122301, index, profile="centered"
+            )
+            self.assertEqual(centered, dict(params, profile="centered"))
+            for name, pose in old.items():
+                np.testing.assert_array_equal(new[name], pose)
+            _, dy = params["spawn_table_delta_xy_m"]
+            # Here the table's local +Y is world -X.
+            self.assertAlmostEqual(spawn[0], old["source_table"][0] - dy)
+            np.testing.assert_allclose(spawn[1:], original[1:], atol=1e-14)
+
     def test_extended_balances_successes_including_retries(self):
         strips = []
         starts = []
