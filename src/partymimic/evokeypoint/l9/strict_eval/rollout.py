@@ -14,7 +14,9 @@ from ...controller import Sparse5Controller
 from ...gait_metrics import interfoot_force
 from .monitor import Monitor
 from .projection import project_reference
-from .stream import EXECUTE, LOOKAHEAD, Queue, predict
+from .rtc_eval import ActionAudit
+from .rtc_stream import rtc_policy_steps
+from .stream import DEFAULT_L9_INSTRUCTION, EXECUTE, LOOKAHEAD, Queue, predict
 
 
 @dataclass
@@ -76,6 +78,29 @@ class Engine:
     def foot(self, scene, _):
         self.peak = max(self.peak, interfoot_force(scene, self.wrench))
 
+    def _advance(self, trace, window, hands):
+        self.peak = 0.0
+        act = self.controller.act(window)
+        self.scene.step(act, hands, substep_observer=self.foot)
+        trace.monitor.step(self.scene, trace.ticks, hands, self.peak)
+        trace.ticks += 1
+
+    def student_rtc(self, trace, client, renderer, limit, cfg, audit_log):
+        """Use the same controller, physical stepping and termination as strict25."""
+        if trace.ticks or trace.tail is not None:
+            raise ValueError("RTC starts with an empty queue")
+        steps = rtc_policy_steps(
+            self.scene, renderer, client, instruction=DEFAULT_L9_INSTRUCTION,
+            seed0=self.seed, max_steps=limit, cfg=cfg, audit_log=audit_log,
+        )
+        if isinstance(client, ActionAudit):
+            steps = client.track_executed(steps, audit_log)
+        for window, hands in steps:
+            self._advance(trace, window, hands)
+            if trace.monitor.fell or trace.monitor.hold >= 30:
+                break
+        return trace
+
     def student(self, trace, client, renderer, limit):
         monitor = trace.monitor
         while trace.ticks < limit and monitor.hold < 30 and not monitor.fell:
@@ -89,11 +114,7 @@ class Engine:
             count = min(EXECUTE, limit - trace.ticks)
             queue, witness = project_queue(self.scene, trace, queue, count)
             for i in range(count):
-                self.peak = 0.0
-                act = self.controller.act(queue.pose[i : i + LOOKAHEAD + 1])
-                self.scene.step(act, queue.hands[i], substep_observer=self.foot)
-                monitor.step(self.scene, trace.ticks, queue.hands[i], self.peak)
-                trace.ticks += 1
+                self._advance(trace, queue.pose[i : i + LOOKAHEAD + 1], queue.hands[i])
                 if monitor.fell or monitor.hold >= 30:
                     break
             trace.tail = queue.tail(i + 1)

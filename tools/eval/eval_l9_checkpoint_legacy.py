@@ -53,12 +53,13 @@ def pin(path, data):
 def evaluate(args, panel, stats, out, log):
     model = args.model
     state = read(model / "state.json")
+    if state["rtc_max_delay"]:
+        log("RTC checkpoint evaluated with P=0 (legacy15).")
     if (
-        state["rtc_max_delay"]
-        or state["num_actions"] != 50
+        state["num_actions"] != 50
         or model.name != f"ckpt-{state['global_step']}"
     ):
-        raise ValueError("Expected a completed 50-frame non-RTC checkpoint")
+        raise ValueError("Expected a completed 50-frame checkpoint")
     weights = sorted(model.glob("model*.safetensors"))
     if not weights:
         raise FileNotFoundError(f"No weights under {model}")

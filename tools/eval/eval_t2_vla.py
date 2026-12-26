@@ -15,6 +15,14 @@ import mujoco as mj
 import numpy as np
 
 from partymimic.evokeypoint.controller import Sparse5Controller
+from partymimic.evokeypoint.l9.strict_eval.rtc_eval import (
+    RTC_PROTOCOLS,
+    add_rtc_options,
+    check_worker,
+    resolve_rtc,
+    rtc_manifest,
+    summarize_rtc,
+)
 from partymimic.evokeypoint.l9.vla_eval import (
     Lambda0Sparse5Client,
     extract_live_proprio46,
@@ -56,16 +64,15 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def inputs(args, cases, stats, onnx):
+def inputs(args, cases, stats, onnx, rtc=None):
     state = load(args.model / "state.json")
     if (
-        state["rtc_max_delay"]
-        or state["num_actions"] != 50
+        state["num_actions"] != 50
         or args.model.name != f"ckpt-{state['global_step']}"
         or state["state_conditioning_mode"] != "discrete_vlm"
         or state["state_discrete_bins"] != 256
     ):
-        raise ValueError("Expected a published non-RTC, discrete 50-frame checkpoint")
+        raise ValueError("Expected a published, discrete 50-frame checkpoint")
     weights = sorted(args.model.glob("model*.safetensors"))
     if not weights:
         raise FileNotFoundError(f"No published model weights at {args.model}")
@@ -73,7 +80,8 @@ def inputs(args, cases, stats, onnx):
         "task": DATASET,
         "teacher": False,
         "protocol": args.protocol,
-        "ode_steps": 10,
+        "ode_steps": 10 if rtc is None else rtc.ode_steps,
+        **rtc_manifest(rtc, state, args.openlambda_root),
         "max_steps": args.max_steps,
         "device": args.device,
         "mujoco": mj.__version__,
@@ -126,6 +134,7 @@ def report_only(directory):
 
 
 def run(args):
+    rtc = resolve_rtc(args)
     bundle = args.check_bundle or args.model / "data_bundle"
     cases = load_eval_cases(
         args.manifest, groups=args.groups, limit=args.limit or None, bundle=bundle
@@ -180,7 +189,7 @@ def run(args):
                 print(message, file=log, flush=True)
                 print(message, flush=True)
 
-            pinned = inputs(args, cases, stats, onnx)
+            pinned = inputs(args, cases, stats, onnx, rtc)
             path = out / "inputs.json"
             if path.exists() and load(path) != pinned:
                 raise ValueError(
@@ -207,6 +216,7 @@ def run(args):
                     stats=stats,
                     dataset_name=DATASET,
                     device=args.device,
+                    ode_steps=rtc.ode_steps if rtc else 10,
                     require_fast_linear_attention=True,
                 )
             with session as client:
@@ -216,6 +226,7 @@ def run(args):
                         or digest(Path(client.info["stats"])) != pinned["stats"]
                     ):
                         raise ValueError("Unexpected T2 policy or statistics")
+                    check_worker(client.info, pinned)
                     save(out / "worker.json", client.info)
                 for index, case in enumerate(cases, 1):
                     key = case["case"]
@@ -229,6 +240,7 @@ def run(args):
                             args.max_steps,
                             args.protocol,
                             action_stats=meta["action"],
+                            rtc=rtc,
                         )
                         save(out / (key + ".json"), row)
                         results[key] = row
@@ -250,6 +262,8 @@ def run(args):
                 "groups": summarize(rows),
                 "rollout_seconds": round(sum(r["elapsed_s"] for r in rows), 3),
             }
+            if rtc:
+                summary.update(rtc=pinned["rtc"], rtc_audit=summarize_rtc(rows))
             save(out / "summary.json", summary)
             print_groups(out.name, summary["groups"], emit)
 
@@ -295,8 +309,9 @@ def main():
     parser.add_argument(
         "--protocol",
         choices=PROTOCOLS,
-        default=os.getenv("T2_EVAL_PROTOCOL", "strict25"),
+        default=os.getenv("T2_EVAL_PROTOCOL"),
     )
+    add_rtc_options(parser, "T2")
     parser.add_argument("--device", default=os.getenv("T2_EVAL_DEVICE", "cuda:0"))
     args = parser.parse_args()
     if args.report_only:
@@ -310,9 +325,18 @@ def main():
         parser.error(
             "T2 uses the deployed CUDA VLA worker. Specify --device cuda:0 or another visible CUDA device."
         )
+    if args.protocol is None:
+        args.protocol = (
+            "rtc_sync" if args.model and load(args.model / "state.json")["rtc_max_delay"]
+            else "strict25"
+        )
     if args.model:
         args.model = args.model.resolve()
-        args.output = args.output or args.model.parent / "vla_eval"
+        if args.protocol not in RTC_PROTOCOLS and load(args.model / "state.json")["rtc_max_delay"]:
+            print(f"RTC checkpoint evaluated with P=0 ({args.protocol}).")
+        args.output = args.output or args.model.parent / (
+            args.protocol if args.protocol in RTC_PROTOCOLS else "vla_eval"
+        )
     if args.limit < 0 or args.max_steps < 1 or args.protocol not in PROTOCOLS:
         parser.error(
             "Expected a nonnegative limit, positive horizon and known protocol"

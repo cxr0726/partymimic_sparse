@@ -7,12 +7,14 @@ from time import monotonic
 import numpy as np
 
 from ..l9.strict_eval.rollout import project_queue
+from ..l9.strict_eval.rtc_eval import RTC_PROTOCOLS, ActionAudit
+from ..l9.strict_eval.rtc_stream import rtc_policy_steps
 from ..l9.strict_eval.stream import EXECUTE, LOOKAHEAD, Queue, predict
 from ..l9.vla_eval import apply_chunk_handoff, extract_live_proprio46
 from .metrics import evaluate
 from .plan import reset_robot
 
-PROTOCOLS = ("strict25", "legacy15")
+PROTOCOLS = ("strict25", "legacy15", *RTC_PROTOCOLS)
 
 
 def reset_case(scene, controller, case):
@@ -37,31 +39,19 @@ class History:
     locked_q: np.ndarray | None = None
 
 
-class AuditPolicy:
-    def __init__(self, client, action_stats=None):
-        self.client = client
-        self.queries = []
-        self.ankle = None
-        if action_stats is not None:
-            self.ankle = tuple(
-                np.asarray(action_stats[key][49:51], dtype=float)
-                for key in ("q01", "scale")
-            )
-            if (
-                any(v.shape != (2,) or not np.isfinite(v).all() for v in self.ankle)
-                or (self.ankle[1] <= 0).any()
-            ):
-                raise ValueError("Invalid T2 right ankle normalization")
-
-    def predict(self, rgb, proprio, instruction, *, ode_steps, seed):
+class AuditPolicy(ActionAudit):
+    def predict(self, rgb, proprio, instruction, *, ode_steps, seed, action_prefix_phys=None):
+        kw = {} if action_prefix_phys is None else {"action_prefix_phys": action_prefix_phys}
         action, ms, memory = self.client.predict(
-            rgb, proprio, instruction, ode_steps=ode_steps, seed=seed
+            rgb, proprio, instruction, ode_steps=ode_steps, seed=seed, **kw
         )
         if action.shape != (50, 53) or not np.isfinite(action).all():
             raise ValueError("Invalid Sparse5 prediction")
         self.queries.append(
             {
                 "seed": seed,
+                "action_backend": getattr(self.client, "last_backend", None),
+                "prefix_len": 0 if action_prefix_phys is None else len(action_prefix_phys),
                 "inference_ms": ms,
                 "vram_gb": memory,
                 "rgb_sha256": sha256(rgb.tobytes()).hexdigest(),
@@ -69,36 +59,22 @@ class AuditPolicy:
                 "prediction_sha256": sha256(action.tobytes()).hexdigest(),
             }
         )
-        if self.ankle is not None:
-            # The CUDA worker has already denormalized the 50x53 prediction.
-            # These values describe the entire forecast, including unused rows.
-            lo, scale = self.ankle
-            z = (action[:, 49:51] - lo) / scale - 1
-            self.queries[-1]["forecast_max_abs_z49_z50"] = np.max(
-                abs(z), axis=0
-            ).tolist()
+        self.record_scale(action, action_prefix_phys)
         return action, ms, memory
 
-    def track_executed(self, steps):
-        """Audit only the current command after stitching and any FK projection."""
-        for frame, (window, hands) in enumerate(steps):
-            if self.ankle is not None:
-                lo, scale = self.ankle
-                w, x, y, z = window[0, 5, 3:]
-                # R[2,0:2] is unchanged by the yaw-only chunk anchor.
-                ankle = 2 * np.array([x * z - w * y, y * z + w * x])
-                values = abs((ankle - lo) / scale - 1)
-                query = self.queries[-1]
-                query.setdefault("start_frame", frame)
-                key = "executed_max_abs_z49_z50"
-                query[key] = np.maximum(query.get(key, 0), values).tolist()
-            yield window, hands
 
-
-def policy_steps(scene, renderer, policy, case, max_steps, protocol):
+def policy_steps(scene, renderer, policy, case, max_steps, protocol, *, rtc=None, audit_log=None):
     """No demonstration trajectory, planner or privileged state is sent to the VLA."""
     if protocol not in PROTOCOLS or max_steps < 1:
         raise ValueError("Invalid evaluation protocol or horizon")
+    if protocol in RTC_PROTOCOLS:
+        if rtc is None or (protocol == "rtc_sync") != (rtc.sim_delay == 0):
+            raise ValueError("RTC protocol and queue configuration disagree")
+        yield from rtc_policy_steps(
+            scene, renderer, policy, instruction=case["instruction"], seed0=seed_base(case),
+            max_steps=max_steps, cfg=rtc, audit_log=audit_log,
+        )
+        return
     strict = protocol == "strict25"
     period = EXECUTE if strict else 15
     history = History()
@@ -143,14 +119,15 @@ def policy_steps(scene, renderer, policy, case, max_steps, protocol):
 
 
 def rollout(
-    scene, controller, renderer, client, case, max_steps, protocol, *, action_stats=None
+    scene, controller, renderer, client, case, max_steps, protocol, *, action_stats=None, rtc=None
 ):
     start = monotonic()
     reset_case(scene, controller, case)
     audited = AuditPolicy(client, action_stats)
-    steps = policy_steps(scene, renderer, audited, case, max_steps, protocol)
+    audit = [] if rtc else None
+    steps = policy_steps(scene, renderer, audited, case, max_steps, protocol, rtc=rtc, audit_log=audit)
     metrics = evaluate(
-        scene, controller, audited.track_executed(steps), early_stop=True
+        scene, controller, audited.track_executed(steps, audit), early_stop=True
     )
     return {
         "case": case["case"],
@@ -162,6 +139,7 @@ def rollout(
         "metrics": metrics,
         "baseline": milestones(metrics),
         "queries": audited.queries,
+        **({"rtc_audit": audit} if rtc else {}),
         "elapsed_s": round(monotonic() - start, 3),
     }
 

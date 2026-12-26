@@ -2,6 +2,8 @@
 
 服务器使用 PartyMimic 的 `remote_deploy` 与 OpenLambda 的 `dev`。采集代码留在本机的 `huscale-task`。沿用原有两个虚拟环境、GPU 推理程序和 `lambda0-midtrain-100k` 原始权重。T2 使用自己的数据、归一化、场景、任务指令和物理判定。
 
+T2 也支持 [Training-Time RTC 闭环](sparse5_rtc_eval.md)。本页的既有训练配方保持非 RTC。
+
 ## 数据目录
 
 训练数据统一保留两个同级目录，`t2_120/` 存放导出的视频、Parquet 和元数据，`t2_120_bundle/` 存放切分清单及训练集归一化统计。bundle 用相对路径 `t2_120` 定位数据。移动共同的父目录即可，不能单独改名。

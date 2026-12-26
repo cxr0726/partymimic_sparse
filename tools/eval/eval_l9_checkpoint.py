@@ -1,4 +1,4 @@
-"""Synchronous strict 50/25 autonomous evaluation for L9 Round 1.
+"""Autonomous L-9 evaluation using strict 50/25 or a training-time RTC policy.
 
 The original 75 training starts are fixed at seed 297, matching the legacy 50/15 panel.
 The validation and final-test groups use the module 3 manifest order and seeds.
@@ -19,6 +19,15 @@ os.environ.setdefault("MUJOCO_GL", "egl")
 import mujoco as mj
 
 from partymimic.evokeypoint.l9.strict_eval.rollout import Engine
+from partymimic.evokeypoint.l9.strict_eval.rtc_eval import (
+    RTC_PROTOCOLS,
+    ActionAudit,
+    add_rtc_options,
+    check_worker,
+    resolve_rtc,
+    rtc_manifest,
+    summarize_rtc,
+)
 from partymimic.evokeypoint.l9.vla_eval import (
     Lambda0Sparse5Client,
     build_l9_scene_from_case,
@@ -133,18 +142,18 @@ def check_bundle(path, panel):
     return stats
 
 
-class AuditPolicy:
+class AuditPolicy(ActionAudit):
     """Record fingerprints, not frames, to localize stochastic differences."""
 
-    def __init__(self, client):
-        self.client = client
-        self.queries = []
-
-    def predict(self, rgb, state, prompt, *, seed, ode_steps):
-        out = self.client.predict(rgb, state, prompt, seed=seed, ode_steps=ode_steps)
+    def predict(self, rgb, state, prompt, *, seed, ode_steps, action_prefix_phys=None):
+        kw = {} if action_prefix_phys is None else {"action_prefix_phys": action_prefix_phys}
+        out = self.client.predict(rgb, state, prompt, seed=seed, ode_steps=ode_steps, **kw)
         self.queries.append(
             dict(
                 seed=int(seed),
+                action_backend=getattr(self.client, "last_backend", None),
+                inference_ms=out[1],
+                prefix_len=0 if action_prefix_phys is None else len(action_prefix_phys),
                 **{
                     name: hashlib.sha256(v.tobytes()).hexdigest()
                     for name, v in zip(
@@ -153,10 +162,12 @@ class AuditPolicy:
                 },
             )
         )
+        self.record_scale(out[0], action_prefix_phys)
         return out
 
 
 def run(args):
+    rtc = resolve_rtc(args)
     panel = fixed_panel()
     selected = args.groups.split(",")
     if len(set(selected)) != len(selected) or not set(selected) <= {
@@ -174,15 +185,16 @@ def run(args):
                     raise ValueError(f"Blank image at {i}")
             if i % 10 == 0:
                 print("Checked", i, flush=True)
-        print("Ready", len(rows), "starts, strict 50/25")
+        print("Ready", len(rows), "starts,", rtc or "strict 50/25")
         return
     state = load(args.model / "state.json")
-    if (
-        state["rtc_max_delay"]
-        or state["num_actions"] != 50
-        or args.model.name != f"ckpt-{state['global_step']}"
-    ):
-        raise ValueError("Use a published, non-RTC, 50-frame checkpoint")
+    if state["num_actions"] != 50 or args.model.name != f"ckpt-{state['global_step']}":
+        raise ValueError("Use a published 50-frame checkpoint")
+    protocol = args.protocol if rtc else "strict50/25_L10_blend4_FK_ode10"
+    manifest = rtc_manifest(rtc, state, args.openlambda_root)
+    if not rtc and state["rtc_max_delay"]:
+        print("RTC checkpoint evaluated with P=0 (strict25). Use --protocol rtc_sync for P=10.")
+    action_stats = load(stats)["action"] if rtc else None
     if args.smoke:
         rows = [next(r for r in rows if r["group"] == g) for g in selected]
         args.output = args.output / "smoke"
@@ -193,7 +205,8 @@ def run(args):
     out = args.output / args.model.name
     out.mkdir(parents=True, exist_ok=True)
     pinned = {
-        "protocol": "strict50/25_L10_blend4_FK_ode10",
+        "protocol": protocol,
+        **manifest,
         "teacher": False,
         "groups": selected,
         "smoke": args.smoke,
@@ -209,6 +222,9 @@ def run(args):
             if r["group"] == "p1a25"
         },
     }
+    if rtc:
+        pinned.update(evaluator=sha(Path(__file__)), config=sha(args.model / "config.json"),
+                      device=args.device, mujoco=mj.__version__)
     if not pinned["model"]:
         raise ValueError("No model.safetensors")
     with (args.output / "eval.log").open("a", buffering=1) as log:
@@ -227,16 +243,19 @@ def run(args):
             return
         start = time.monotonic()
         results = []
-        emit(f"{out.name} strict 50/25, autonomous only, {len(rows)} episodes")
+        emit(f"{out.name} {rtc or 'strict 50/25'}, autonomous only, {len(rows)} episodes")
         with Lambda0Sparse5Client(
             openlambda_root=args.openlambda_root,
             model=args.model,
             stats=stats,
             device=args.device,
+            ode_steps=rtc.ode_steps if rtc else 10,
             require_fast_linear_attention=True,
         ) as policy:
             if policy.info["mock"] or sha(Path(policy.info["stats"])) != sha(stats):
                 raise ValueError("Unexpected policy or stats")
+            check_worker(policy.info, pinned)
+            save(out / "worker.json", policy.info)
             for i, row in enumerate(rows, 1):
                 case = row["case"]["case"]
                 g = row["group"]
@@ -246,14 +265,19 @@ def run(args):
                 else:
                     engine, trace = prepare(row)
                     with mj.Renderer(engine.scene.model, 360, 640) as renderer:
-                        audited = AuditPolicy(policy)
-                        engine.student(trace, audited, renderer, row["max_steps"])
+                        audited = AuditPolicy(policy, action_stats)
+                        if rtc:
+                            audit = []
+                            engine.student_rtc(trace, audited, renderer, row["max_steps"], rtc, audit)
+                        else:
+                            engine.student(trace, audited, renderer, row["max_steps"])
                     result = {
                         "case": case,
                         "group": g,
                         "seed": row["seed_base"],
                         "ticks": trace.ticks,
                         "queries": audited.queries,
+                        **({"rtc_audit": audit} if rtc else {}),
                         "baseline": trace.monitor.summary(),
                     }
                     save(path, result)
@@ -268,6 +292,8 @@ def run(args):
             "elapsed_s": time.monotonic() - start,
             "groups": {},
         }
+        if rtc:
+            summary.update(manifest, rtc_audit=summarize_rtc(results))
         for g in selected:
             group = [x["baseline"] for x in results if x["group"] == g]
             wins = sum(m["success"] for m in group)
@@ -278,6 +304,7 @@ def run(args):
                 "still_success_at_end": sum(
                     m["success"] and m["hold"] >= 10 for m in group
                 ),
+                "hold30": sum(m["success"] and m["hold"] >= 30 for m in group),
                 "fell": sum(m["fell"] for m in group),
                 "basket_lifted": None
                 if g == "p1a25"
@@ -313,11 +340,25 @@ def main():
     )
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--output", type=Path)
+    p.add_argument(
+        "--protocol", choices=("strict25", "legacy15", *RTC_PROTOCOLS),
+        default=os.getenv("L9_EVAL_PROTOCOL"),
+        help="Default strict25 for old models, rtc_sync for RTC models. legacy15 uses the old panel.",
+    )
+    add_rtc_options(p, "L9")
     opts = p.parse_args()
     if opts.model:
         opts.model = opts.model.resolve()
+        if opts.protocol is None and load(opts.model / "state.json")["rtc_max_delay"]:
+            opts.protocol = "rtc_sync"
         if not opts.output:
-            opts.output = opts.model.parent / "strict_eval"
+            opts.output = opts.model.parent / (
+                opts.protocol if opts.protocol in RTC_PROTOCOLS else "strict_eval"
+            )
+    if opts.protocol is None:
+        opts.protocol = "strict25"
+    if opts.protocol not in ("strict25", *RTC_PROTOCOLS):
+        p.error(f"Unknown L9_EVAL_PROTOCOL={opts.protocol!r}")
     # Match the launch directory of the training callback, including manual runs.
     for key in ("check_bundle", "output", "openlambda_root"):
         if getattr(opts, key):
@@ -327,19 +368,20 @@ def main():
 
 
 if __name__ == "__main__":
-    protocol = os.environ.get("L9_EVAL_PROTOCOL", "strict25")
-    if protocol == "strict25":
-        main()
-    elif protocol == "legacy15":
+    dispatch = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    dispatch.add_argument("--protocol", default=os.getenv("L9_EVAL_PROTOCOL"))
+    selection, rest = dispatch.parse_known_args()
+    if selection.protocol == "legacy15":
         # Existing training callbacks always invoke this filename. Explicit
         # opt-in also allows a two-source 30k baseline to run under strict25.
         import runpy
+        import sys
+
+        sys.argv[1:] = rest
 
         runpy.run_path(
             str(Path(__file__).with_name("eval_l9_checkpoint_legacy.py")),
             run_name="__main__",
         )
     else:
-        raise SystemExit(
-            f"Unknown L9_EVAL_PROTOCOL={protocol!r}, expected strict25 or legacy15"
-        )
+        main()

@@ -13,6 +13,7 @@ import mujoco as mj
 import numpy as np
 
 from partymimic.evokeypoint.l9.strict_eval import rollout as strict_rollout
+from partymimic.evokeypoint.l9.strict_eval import rtc_stream
 from partymimic.evokeypoint.t2 import checkpoint_eval as ev
 from partymimic.evokeypoint.t2 import metrics
 from partymimic.evokeypoint.vla_chunk import encode_chunk
@@ -112,6 +113,29 @@ class T2CheckpointTest(unittest.TestCase):
     def enter_patch(self, patcher):
         self.addCleanup(patcher.stop)
         return patcher.start()
+
+    def test_async_rtc_uses_t2_instruction_and_installed_query(self):
+        class RTCPolicy(Policy):
+            def predict(self, *args, action_prefix_phys=None, **kwargs):
+                result, ms, vram = super().predict(*args, **kwargs)
+                if action_prefix_phys is not None:
+                    result[:len(action_prefix_phys)] = action_prefix_phys
+                return result, ms, vram
+
+        self.enter_patch(patch.object(rtc_stream, "project_reference", self.project))
+        cfg = rtc_stream.RtcConfig(replan_period=20, sim_delay=7, lock_buffer=5)
+        scene, policy = Scene(), RTCPolicy()
+        audits = []
+        audit = ev.AuditPolicy(policy, {"q01": [-1.0] * 53, "scale": [1.0] * 53})
+        steps = ev.policy_steps(scene, Renderer(), audit, CASE, 49, "rtc_async",
+                                rtc=cfg, audit_log=audits)
+        for _ in audit.track_executed(steps, audits):
+            scene.data.qpos[7] += 1
+        self.assertEqual([a["start_frame"] for a in audit.queries], [0, 27, 47])
+        self.assertEqual([a["prefix_len"] for a in audit.queries], [0, 12, 12])
+        self.assertEqual([a["splice_tick"] for a in audits], [0, 32, 52])
+        self.assertTrue(all(c[2] == CASE["instruction"] for c in policy.calls))
+        self.assertEqual([c[4] for c in policy.calls], [10_070_000, 10_070_001, 10_070_002])
 
     def project(self, scene, pose, *, start_qpos):
         # Distinguish projected rows from raw predictions and FK seeds from live state.

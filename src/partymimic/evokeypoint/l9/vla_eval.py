@@ -1,4 +1,4 @@
-"""Synchronous non-RTC closed-loop MuJoCo evaluator for Lambda0 Sparse5 (id=6) policies."""
+"""MuJoCo evaluation and the Lambda0 Sparse5 policy subprocess bridge."""
 
 from __future__ import annotations
 
@@ -107,6 +107,7 @@ class Lambda0Sparse5Client:
         self._cmd = cmd
         self._proc: subprocess.Popen | None = None
         self.info: dict[str, Any] = {}
+        self.last_backend: str | None = None
 
     def __enter__(self) -> "Lambda0Sparse5Client":
         env = os.environ.copy()
@@ -139,6 +140,7 @@ class Lambda0Sparse5Client:
         *,
         ode_steps: int = 10,
         seed: int = 0,
+        action_prefix_phys: np.ndarray | None = None,
     ) -> tuple[np.ndarray, float, float]:
         if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
             raise RuntimeError("Lambda0Sparse5Client is not started.")
@@ -147,6 +149,22 @@ class Lambda0Sparse5Client:
         if c != 3:
             raise ValueError(f"Expected HxWx3 RGB frame, got {rgb.shape}")
         p46 = np.asarray(proprio46, dtype=np.float32).reshape(46)
+        extra = {}
+        payload = rgb.tobytes()
+        if action_prefix_phys is not None:
+            prefix = np.asarray(action_prefix_phys, dtype="<f4")
+            if (
+                prefix.ndim != 2
+                or prefix.shape[1] != 53
+                or not 0 <= len(prefix) < CHUNK_FRAMES
+                or not np.isfinite(prefix).all()
+            ):
+                raise ValueError("Expected finite physical prefix with shape [P, 53], P < 50")
+            if len(prefix) > self.info.get("rtc_training_max_delay", 0):
+                raise ValueError("Worker does not support the requested RTC prefix")
+            if len(prefix):
+                extra["prefix_len"] = len(prefix)
+                payload += prefix.tobytes()
         _write_packet(
             self._proc.stdin,
             {
@@ -157,12 +175,14 @@ class Lambda0Sparse5Client:
                 "instruction": instruction,
                 "ode_steps": int(ode_steps),
                 "seed": int(seed),
+                **extra,
             },
-            payload=rgb.tobytes(),
+            payload=payload,
         )
         resp, payload = _read_packet(self._proc.stdout)
         if resp.get("status") != "ok":
             raise RuntimeError(f"Lambda0 worker predict error: {resp}")
+        self.last_backend = resp.get("action_backend")
         action = np.frombuffer(payload, dtype=np.float32).reshape(CHUNK_FRAMES, 53).copy()
         return action, float(resp["infer_ms"]), float(resp.get("vram_gb", 0.0))
 
