@@ -29,9 +29,17 @@ class RtcConfig:
     ankle_z_min: float = 0.032
     delay_mode: str = "fixed"
 
+    # None preserves standard RTC. Shorter conditioning never unlocks the queue.
+    condition_prefix: int | None = None
+    blend_endpoints: bool = False
+
+    @property
+    def protected_len(self) -> int:
+        return self.sim_delay + self.lock_buffer
+
     @property
     def prefix_len(self) -> int:
-        return self.sim_delay + self.lock_buffer
+        return self.protected_len if self.condition_prefix is None else self.condition_prefix
 
     def validate(self, training_max_delay: int | None = None) -> None:
         s, d, b = self.replan_period, self.sim_delay, self.seam_blend
@@ -43,16 +51,20 @@ class RtcConfig:
             )
         if not 0 <= self.lock_buffer <= LOOKAHEAD or b not in (0, 2, 4):
             raise ValueError("Invalid RTC lock_buffer or seam_blend")
+        if type(self.prefix_len) is not int or not 0 <= self.prefix_len <= self.protected_len:
+            raise ValueError("Conditioning prefix must fit within the protected queue")
+        if type(self.blend_endpoints) is not bool:
+            raise ValueError("blend_endpoints must be a boolean")
         if self.ode_steps < 1 or not isfinite(self.ankle_z_min) or self.ankle_z_min < 0:
             raise ValueError("Invalid RTC ode_steps or ankle_z_min")
         if s + d + LOOKAHEAD > CHUNK_FRAMES:
             raise ValueError("RTC old queue expires before the last Sparse5 preview")
-        if s + self.prefix_len + b > CHUNK_FRAMES:
+        if s + self.protected_len + b > CHUNK_FRAMES:
             raise ValueError("RTC prefix and blend exceed the old queue")
         if training_max_delay is not None and self.prefix_len > training_max_delay:
             raise ValueError(
                 f"RTC prefix {self.prefix_len} exceeds training maximum {training_max_delay}. "
-                "Reduce --lock-buffer or --sim-delay, or use a longer-prefix checkpoint."
+                "Reduce --condition-prefix, --lock-buffer or --sim-delay, or use a longer-prefix checkpoint."
             )
 
 
@@ -84,6 +96,7 @@ def _prepare(scene, renderer, policy, instruction, seed, tick, old, cfg):
     ]
 
     p = 0 if old is None else cfg.prefix_len
+    lock = 0 if old is None else cfg.protected_len
     offset = 0 if old is None else tick - old.query_tick
     anchor = None if old is None else old.pose[offset]
     rows = slice(offset, offset + p)
@@ -116,15 +129,16 @@ def _prepare(scene, renderer, policy, instruction, seed, tick, old, cfg):
     seam_error = None
     seed_q = d.qpos.copy()
     if old is not None:
-        splice = offset + p
+        splice = offset + lock
         if splice < CHUNK_FRAMES:
-            seam_error = _position_error(pose[p], old.pose[splice])
+            seam_error = _position_error(pose[lock], old.pose[splice])
         if cfg.seam_blend:
-            # Interior samples give even a two-tick blend two genuine mixed rows.
+            # Default to interior samples. Legacy strict25 includes both endpoints.
             n = cfg.seam_blend
-            w = _quintic(np.arange(1, n + 1) / (n + 1))[:, None]
+            u = np.linspace(0., 1., n) if cfg.blend_endpoints else np.arange(1, n + 1) / (n + 1)
+            w = _quintic(u)[:, None]
             before = slice(splice, splice + n)
-            after = slice(p, p + n)
+            after = slice(lock, lock + n)
             pose[after] = _interpolate(old.pose[before], pose[after], w[..., None])
             hands[after] = old.hands[before] * (1 - w) + hands[after] * w
         last = old.witness[splice - 1]
@@ -132,24 +146,25 @@ def _prepare(scene, renderer, policy, instruction, seed, tick, old, cfg):
         seed_q[scene.q_indices] = last[7:]
 
     if cfg.ankle_z_min:
-        pose[p:, 4:6, 2] = np.maximum(pose[p:, 4:6, 2], cfg.ankle_z_min)
-    projected, witness, cert = project_reference(scene, pose[p:], start_qpos=seed_q)
+        pose[lock:, 4:6, 2] = np.maximum(pose[lock:, 4:6, 2], cfg.ankle_z_min)
+    projected, witness, cert = project_reference(scene, pose[lock:], start_qpos=seed_q)
     if not cert["ok"]:
         raise ValueError(f"Invalid RTC FK certificate: {cert}")
-    pose[p:] = projected
-    if p:
+    pose[lock:] = projected
+    if lock:
+        rows = slice(offset, offset + lock)
         # Use original bytes here, not the diagnostic encode/decode round trip.
-        pose[:p], hands[:p] = old.pose[rows], old.hands[rows]
+        pose[:lock], hands[:lock] = old.pose[rows], old.hands[rows]
         witness = np.concatenate((old.witness[rows], witness))
     pose.flags.writeable = hands.flags.writeable = witness.flags.writeable = False
     # The disagreement at a common timestamp is not the step actually issued.
     # Measure the latter after blending and FK, even for a zero-length prefix.
     seam_step = seam_accel = None
     if old is not None:
-        seam_step = _position_error(pose[p], old.pose[splice - 1])
+        seam_step = _position_error(pose[lock], old.pose[splice - 1])
         if splice >= 2:
             seam_accel = _position_error(
-                pose[p] - old.pose[splice - 1],
+                pose[lock] - old.pose[splice - 1],
                 old.pose[splice - 1] - old.pose[splice - 2],
             )
 
@@ -167,9 +182,10 @@ def _prepare(scene, renderer, policy, instruction, seed, tick, old, cfg):
     audit = {
         "query_tick": tick,
         "arrive_tick": tick + delay,
-        "splice_tick": tick + p,
+        "splice_tick": tick + lock,
         "prefix_len": p,
-        "effective_l_buf": p - delay,
+        "protected_len": lock,
+        "effective_l_buf": lock - delay,
         "delay_ticks": delay,
         "delay_budget": cfg.sim_delay,
         "wall_budget_miss": bool(

@@ -79,6 +79,7 @@ def add_rtc_options(parser, task):
             "Ticks before installation, or measured delay budget (async default 7)",
         ),
         ("lock-buffer", "Minimum overlap to preserve, 10 for strict sliding windows"),
+        ("condition-prefix", "Number of protected actions shown to the model (default all)"),
         ("seam-blend", "Optional transition after the protected prefix (default 0)"),
         ("ode-steps", "Denoising steps (default 10)"),
     ):
@@ -86,6 +87,10 @@ def add_rtc_options(parser, task):
         options.add_argument(
             "--" + name, type=int, default=os.getenv(var), help=help_text
         )
+    options.add_argument(
+        "--blend-endpoints", action="store_true", default=None,
+        help="Include both quintic endpoints like strict25 (default interior samples)",
+    )
     options.add_argument(
         "--delay-mode",
         choices=("fixed", "measured"),
@@ -98,12 +103,14 @@ def resolve_rtc(args):
     """Bind a relative prefix to the control clock, independently of training M."""
     if args.protocol not in RTC_PROTOCOLS:
         if any(
-            getattr(args, k) is not None
+            getattr(args, k, None) is not None
             for k in (
                 "replan_period",
                 "sim_delay",
                 "lock_buffer",
                 "seam_blend",
+                "condition_prefix",
+                "blend_endpoints",
                 "ode_steps",
                 "delay_mode",
             )
@@ -128,6 +135,8 @@ def resolve_rtc(args):
         seam_blend=0 if args.seam_blend is None else args.seam_blend,
         ode_steps=10 if args.ode_steps is None else args.ode_steps,
         delay_mode=mode,
+        condition_prefix=getattr(args, "condition_prefix", None),
+        blend_endpoints=bool(getattr(args, "blend_endpoints", False)),
     )
     cfg.validate()
     return cfg
@@ -159,6 +168,7 @@ def rtc_manifest(cfg, state, openlambda_root=None):
             "code_sha256": code,
             **asdict(cfg),
             "prefix_len": cfg.prefix_len,
+            "protected_len": cfg.protected_len,
             "training_max_delay": maximum,
             "requested_backend": os.getenv("L9_ACTION_BACKEND", "eager"),
         }

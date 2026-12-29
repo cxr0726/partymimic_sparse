@@ -92,6 +92,39 @@ class Rig:
 
 
 class RtcTests(unittest.TestCase):
+    def test_conditioning_does_not_change_lock_anchor_or_projection(self):
+        for p, b in ((0, 4), (0, 0), (5, 4), (10, 4), (10, 0)):
+            with self.subTest(prefix=p, blend=b):
+                cfg = rtc.RtcConfig(
+                    condition_prefix=p, seam_blend=b, blend_endpoints=True
+                )
+                rig = Rig()
+                w, h = rig.run(cfg, 40, turn=True)
+                self.assertEqual(rig.seeds, [(50, 0), (40, 134)])
+                self.assertIsNone(rig.calls[0][2])
+                prefix = rig.calls[1][2]
+                if p:
+                    self.assertEqual(prefix.shape, (p, 53))
+                    # First P of the ten committed frames in the new yaw frame.
+                    np.testing.assert_allclose(prefix[:, 1], -0.01 * np.arange(p))
+                    np.testing.assert_allclose(prefix[:, 26], 0.505)
+                else:
+                    self.assertIsNone(prefix)
+                self.assertEqual(rig.audit[1]["prefix_len"], p)
+                self.assertEqual(rig.audit[1]["protected_len"], 10)
+                self.assertEqual(rig.audit[1]["splice_tick"], 35)
+                np.testing.assert_array_equal(w[1:, :-1], w[:-1, 1:])
+                np.testing.assert_allclose(w[25, 0, 0, :2], [2.25, 3])
+                np.testing.assert_array_equal(h[:35], 0)
+                weights = np.array([0, 17 / 81, 64 / 81, 1]) if b else np.ones(4)
+                np.testing.assert_allclose(h[35:39, 0], 0.1 * weights)
+                np.testing.assert_allclose(h[39], 0.1)
+                # The old tail is already projected. Project the blended poses
+                # once more with the last locked configuration as the seed.
+                np.testing.assert_allclose(
+                    w[35:39, 0, 3, 2], 0.505 * (1 - weights) + 0.6 * weights + 0.005
+                )
+
     def test_strict_windows_and_projection_seed(self):
         for period, delay in [(25, 0), (25, 7), (15, 0), (15, 8), (32, 8)]:
             with self.subTest(period=period, delay=delay):
@@ -182,6 +215,11 @@ class RtcTests(unittest.TestCase):
 
     def test_reject_invalid_config(self):
         for values in [
+            {"condition_prefix": -1},
+            {"condition_prefix": 11},
+            {"condition_prefix": True},
+            {"condition_prefix": 5, "lock_buffer": 4},
+            {"condition_prefix": 0, "replan_period": 39, "seam_blend": 4},
             {"replan_period": 30, "sim_delay": 11},
             {"replan_period": 25, "sim_delay": 13, "seam_blend": 4},
             {"replan_period": 5, "sim_delay": 5},

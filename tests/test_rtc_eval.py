@@ -27,6 +27,20 @@ def parse(task, protocol, *args):
 
 
 class RTCBridgeTest(unittest.TestCase):
+    def test_condition_prefix_and_endpoint_flags(self):
+        with patch.dict(os.environ, {}, clear=True):
+            args = ["--condition-prefix", "5", "--seam-blend", "4", "--blend-endpoints"]
+            cfg = parse("L9", "rtc_sync", *args)
+            meta = rtc_manifest(cfg, {"rtc_max_delay": 18})["rtc"]
+            self.assertEqual(meta["prefix_len"], 5)
+            self.assertEqual(meta["protected_len"], 10)
+            self.assertTrue(meta["blend_endpoints"])
+            self.assertFalse(parse("L9", "rtc_sync").blend_endpoints)
+            with self.assertRaisesRegex(ValueError, "RTC options"):
+                parse("L9", "strict25", "--condition-prefix", "0")
+            with self.assertRaisesRegex(ValueError, "RTC options"):
+                parse("L9", "strict25", "--blend-endpoints")
+
     def test_protocol_and_checkpoint_limits(self):
         with patch.dict(os.environ, {}, clear=True):
             for task in ("L9", "T2"):
