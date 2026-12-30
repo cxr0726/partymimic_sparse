@@ -20,7 +20,8 @@ results/
 # third-party paper
 *.pdf
 # virtual environment
-.venv/
+/.venv
 data_vla/
 # Generated offline deployment bundles and checksums
 /tools/deploy/t2_v1/
+/tools/deploy/pick_hold_480/
