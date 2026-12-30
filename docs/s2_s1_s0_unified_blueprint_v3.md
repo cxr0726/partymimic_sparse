@@ -2,6 +2,8 @@
 
 **2026-12-30 · v3.1 · PartyMimic / huscale-task**
 
+前期教师技能、失败恢复数据、VLA 训练与部署实测见 [EvoKeypoint 进展总览](evokeypoint_progress.md)，其中列出了各阶段的评测起点、模型版本和复核入口。
+
 本文合并 OpenLambda 工作区的 `s2_s1_s0_unified_blueprint_v3.md` 与 `s1_table_pick_hold_and_s2_deployment_v1.md`，用最新的单物体试采和回归记录更新实现进度。后续在本文件维护架构、验证口径和里程碑。
 
 **当前已跑通从程序补步、按实际落点规划抓取、提起保持，到独立回放和多外观视频导出的离线流程。** 苹果、瓶子、易拉罐、牛奶盒共 47 个开发布局，优化前 40 个、优化后 47 个通过严格物理验收。基线未通过的 7 个布局都参与了调参。共享 Pick-and-Hold VLA 尚未训练，在线 Coding Agent 尚未接入，规模采集尚未开始。
