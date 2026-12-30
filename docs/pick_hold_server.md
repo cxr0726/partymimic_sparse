@@ -1,78 +1,72 @@
-# Pick-and-Hold 离线部署与预检
+# Pick-and-Hold 服务器部署与预检
 
-服务器沿用 T2 的 `~/Workspace/partymimic_sparse/.venv`、`~/Workspace/lambda_sparse/.venv` 和 `~/Workspace/lambda_sparse/lambda0-midtrain-100k/`。部署包包含两条分支的 Git 历史、四种物体和手部资产、Sparse5 ONNX 与 YAML、Node.js、Three.js、Playwright Core、Chrome Headless Shell，以及训练和评测数据。Python 环境、系统动态库和初始模型权重沿用服务器已有安装。
+沿用 T2 的 PartyMimic 与 OpenLambda 虚拟环境及 `lambda_sparse/lambda0-midtrain-100k/`。评测和训练代码通过 Git 更新，训练数据、仿真资产与可选的离线浏览器依赖各自独立。下面假设两个仓库都配置了对应的上游分支并使用 `~/Workspace` 布局。
 
-## 制作离线包
+## 需要上传的内容
 
-在本机 PartyMimic 的 `remote_deploy` 检出目录执行。先提交需要部署的 PartyMimic 和 OpenLambda 改动。打包器从 Git 的 `remote_deploy` 和 `dev` 分支读取代码，未提交的改动不会进入 Git bundle。JS 依赖按已提交的锁文件在临时目录中离线安装。首次在新机器上打包，需要先运行一次 `npm ci --prefix tools/pick_hold_render --ignore-scripts --no-audit --no-fund` 填充 npm 缓存。
+| 项目 | 放置位置 | 用途 |
+|---|---|---|
+| 本机 `data_vla/pick_and_hold_480/` | `~/Workspace/lambda_sparse/data/pick_and_hold_480/` | 独立传输。保留 `pick_hold_480/` 和 `pick_hold_480_bundle/` 两个同级目录，避免多套一层。后者是训练切分清单和归一化统计 |
+| `pick_hold_t2_assets.zip` 及其 `.sha256` | 服务器家目录 | 在原 T2 资产基础上增加苹果、罐、牛奶盒的 15 项文件，附两份 HuScale 许可与声明。瓶子、手、控制器和场景复用 T2 |
+| `pick_hold_render_linux_x64.tar.gz` 及其 `.sha256` | 服务器家目录，可选 | Linux x86-64 的 Node.js、Chrome Headless Shell、Playwright Core 及 Three.js。已有可用渲染环境时可跳过 |
+
+## 服务器操作
+
+在原 T2 服务器上更新两份代码，并检查资产。先确认两个分支分别跟踪 `cxr0726/partymimic_sparse` 的 `remote_deploy` 和 `cxr0726/lambda_sparse` 的 `dev`。快进失败时保留现有工作，先核对分支。
 
 ```bash
-source_pm="$HOME/workspace/PartyMimic"
-python3 tools/eval/package_pick_hold_server.py \
-    --data-root "$source_pm/data_vla/pick_and_hold_480" \
-    --openlambda-root "$HOME/workspace/openlambda" \
-    --chrome-dir "$source_pm/results/pick_hold_server/browser/chromium_headless_shell-1208/chrome-headless-shell-linux64" \
-    --out "$source_pm/results/pick_hold_server/pick_hold_480.tar"
+(
+set -euo pipefail
+cd "$HOME/Workspace/partymimic_sparse"
+git switch remote_deploy
+git pull --ff-only
+git -C ../lambda_sparse switch dev
+git -C ../lambda_sparse pull --ff-only
+(cd "$HOME" && sha256sum -c pick_hold_t2_assets.zip.sha256)
+unzip -nq "$HOME/pick_hold_t2_assets.zip"
+sha256sum --quiet -c manifests/pick_hold_assets.sha256
+)
 ```
 
-打包机使用 Linux x86-64、官方发行的 Node.js 及同一安装前缀下的 `LICENSE`。命令打印两个分支的提交号并生成 `pick_hold_480.tar` 和 `pick_hold_480.tar.sha256`，若文件已存在则停止。将这两个文件一起放到服务器的家目录。
+[资产清单](../manifests/pick_hold_assets.sha256)覆盖 39 项运行资产。解压保留同名旧文件，任何校验失败都应先定位路径或版本差异。缺少原始 T2 资产时，用下文制作的完整 `pick_hold_runtime_assets.zip` 代替增量 ZIP。
 
-## 在服务器校验、解压与更新
-
-在已有两个 Git 仓库的服务器执行。先确认当前工作区可以安全切换分支。命令保留同名旧文件，再用包内校验清单检查内容。一旦发现不一致，先核对报错文件，避免覆盖已有数据或在错误版本上启动。
+服务器没有浏览器环境时，按以下命令装入可选的离线渲染依赖。该包只写入 `tools/deploy/pick_hold_480/` 和 `tools/pick_hold_render/node_modules/`。系统仍需提供 Chrome 依赖的动态库。可用 `ldd tools/deploy/pick_hold_480/runtime/chrome/chrome-headless-shell` 排查缺失项。
 
 ```bash
 (
 set -euo pipefail
 cd "$HOME"
-sha256sum -c pick_hold_480.tar.sha256
-cd "$HOME/Workspace"
-tar --skip-old-files -xf "$HOME/pick_hold_480.tar"
-pkg="$PWD/partymimic_sparse/tools/deploy/pick_hold_480"
-sha256sum --quiet -c "$pkg/files.sha256"
-
-git -C partymimic_sparse bundle verify "$pkg/partymimic.bundle"
-git -C lambda_sparse bundle verify "$pkg/openlambda.bundle"
-git -C partymimic_sparse switch remote_deploy
-git -C partymimic_sparse pull --ff-only "$pkg/partymimic.bundle" remote_deploy
-git -C lambda_sparse switch dev
-git -C lambda_sparse pull --ff-only "$pkg/openlambda.bundle" dev
-git -C partymimic_sparse rev-parse HEAD
-git -C lambda_sparse rev-parse HEAD
+sha256sum -c pick_hold_render_linux_x64.tar.gz.sha256
+cd "$HOME/Workspace/partymimic_sparse"
+tar --skip-old-files -xzf "$HOME/pick_hold_render_linux_x64.tar.gz"
+sha256sum --quiet -c tools/deploy/pick_hold_480/files.sha256
 )
 ```
 
-将两行提交号与打包时记录的提交号对照。快进更新遇到分支分叉会停止。清单路径均相对 `~/Workspace`，包含两个 Git bundle 与全部单独部署的普通文件。已提交的源码与桌面贴图随 Git 更新。两份数据目录在 `lambda_sparse/data/pick_and_hold_480/` 下并排存放。
+如果自行安装依赖，请准备 Node.js 18 或更高版本、Chrome 或 Chromium，并从 PartyMimic 根目录执行 `npm ci --prefix tools/pick_hold_render --ignore-scripts --no-audit --no-fund`。浏览器可执行路径可用 `CHROME_BIN` 指定。参见[在线相机说明](../tools/pick_hold_render/README.md)。
 
-| 目录 | 内容 |
-| --- | --- |
-| `pick_hold_480/` | 480 条物理轨迹，每条三种外观，共 1,440 个视频、1,440 份 Parquet 和元数据，其中 `meta/eval/` 提供 24 个验证布局的入口状态。 |
-| `pick_hold_480_bundle/` | 按物理轨迹划分的 456 条训练集和 24 条验证集，以及统一归一化统计。 |
-
-## 使用现有环境预检
-
-在服务器新终端执行。Node.js 和浏览器直接使用解压后的版本，无需联网安装 npm 依赖。Three.js 的 SwiftShader 后端不需要 X11。Chrome 仍需系统动态库，若启动失败可用 `ldd "$CHROME_BIN"` 检查缺失依赖。建议用普通用户运行。
+确认训练数据已解压后运行预检。该命令仅核对配置、训练与验证数据、程序前缀和相机，不启动训练。
 
 ```bash
-(
-set -euo pipefail
 cd "$HOME/Workspace/lambda_sparse"
-pm="$HOME/Workspace/partymimic_sparse"
-runtime="$pm/tools/deploy/pick_hold_480/runtime"
-export PATH="$runtime:$PATH"
-export CHROME_BIN="$runtime/chrome/chrome-headless-shell"
-export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false MUJOCO_GL=egl
-export PICK_HOLD_PARTYMIMIC_ROOT="$pm" PICK_HOLD_RUNTIME_ROOT="$pm"
-export PICK_HOLD_PARTYMIMIC_PYTHON="$pm/.venv/bin/python"
-export PICK_HOLD_OPENLAMBDA_PYTHON="$PWD/.venv/bin/python"
-export PICK_HOLD_DATA_ROOT="$PWD/data/pick_and_hold_480"
-node --version
-"$CHROME_BIN" --version
 bash scripts/pick_hold/run.sh check
-)
 ```
 
-`check` 只做训练配置、数据与评测入口预检，不启动训练。这里的环境变量在子 shell 退出后失效。独立测试相机时可参照 [在线相机说明](../tools/pick_hold_render/README.md)。
+应看到 456 个训练源、24 个验证源和 24 个成功加载的评测入口。每个物理源的三种视觉外观都属于同一划分。
+
+## 本机生成独立部署资源
+
+在具备完整资产的 PartyMimic `remote_deploy` 根目录执行。输出目录中使用新文件名，避免覆盖旧版本。去掉 `--from-t2` 即可生成完整 39 项资产包。渲染运行环境可以独立制作，需要已有 npm 缓存、Node 发行包及匹配的 Chrome Headless Shell。
+
+```bash
+out=results/pick_hold_server
+python3 tools/eval/package_pick_hold_assets.py --from-t2
+(cd "$out" && sha256sum pick_hold_t2_assets.zip > pick_hold_t2_assets.zip.sha256)
+
+python3 tools/eval/package_pick_hold_renderer.py \
+  --chrome-dir "$out/browser/chromium_headless_shell-1208/chrome-headless-shell-linux64" \
+  --out "$out/pick_hold_render_linux_x64.tar.gz"
+```
 
 ## 自动评测的范围
 

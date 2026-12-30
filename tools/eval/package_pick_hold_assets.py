@@ -10,8 +10,14 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+if __package__:
+    from .package_t2_assets import FILES as T2_FILES
+else:
+    from package_t2_assets import FILES as T2_FILES
+
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_OUT = Path("results/pick_hold/pick_hold_runtime_assets.zip")
+DEFAULT_OUT = Path("results/pick_hold_server/pick_hold_runtime_assets.zip")
+DELTA_OUT = DEFAULT_OUT.with_name("pick_hold_t2_assets.zip")
 HUSCALE = Path("data/huscale/release-08b3c35")
 CAN = HUSCALE / "scene/scene/task10/g1/assets/task_assets"
 L9 = Path("data/humano_l9/resources")
@@ -63,8 +69,14 @@ FILES = (
 )
 
 
-def package(out, *, source_root=ROOT):
+# The T2 release already contains the HuScale license and third-party
+# notices. Redistribute both alongside the additional HuScale can.
+EXTRA_FILES = tuple(p for p in FILES if p not in T2_FILES or p.suffix == ".md")
+
+
+def package(out, *, source_root=ROOT, from_t2=False):
     source_root = Path(source_root)
+    entries = EXTRA_FILES if from_t2 else FILES
     out = Path(out)
     if out.exists():
         raise FileExistsError(f"Choose a new output path: {out}")
@@ -73,13 +85,16 @@ def package(out, *, source_root=ROOT):
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         path = Path(tmp) / "assets.zip"
         with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-            for entry in FILES:
+            for entry in entries:
                 source = source_root / entry
                 if not source.is_file() or not source.stat().st_size:
                     raise FileNotFoundError(source)
                 archive.write(source, entry.as_posix())
         with zipfile.ZipFile(path) as archive:
-            if archive.namelist() != [p.as_posix() for p in FILES] or archive.testzip():
+            if (
+                archive.namelist() != [p.as_posix() for p in entries]
+                or archive.testzip()
+            ):
                 raise ValueError("Incomplete or corrupt Pick-and-Hold runtime archive")
         with path.open("rb") as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -91,11 +106,17 @@ def package(out, *, source_root=ROOT):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path, default=ROOT)
-    parser.add_argument("--out", type=Path, help=f"New ZIP (default {DEFAULT_OUT})")
+    parser.add_argument(
+        "--from-t2",
+        action="store_true",
+        help="Pack only the additions to T2 and their notices",
+    )
+    parser.add_argument("--out", type=Path, help="New ZIP destination")
     args = parser.parse_args()
-    out = args.out or args.source_root / DEFAULT_OUT
-    digest = package(out, source_root=args.source_root)
-    print(f"{out} ({len(FILES)} files, {out.stat().st_size} bytes)")
+    out = args.out or args.source_root / (DELTA_OUT if args.from_t2 else DEFAULT_OUT)
+    digest = package(out, source_root=args.source_root, from_t2=args.from_t2)
+    count = len(EXTRA_FILES if args.from_t2 else FILES)
+    print(f"{out} ({count} files, {out.stat().st_size} bytes)")
     print(f"SHA256 {digest}")
 
 

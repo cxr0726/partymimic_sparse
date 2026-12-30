@@ -12,10 +12,44 @@ from unittest.mock import patch
 import numpy as np
 
 from tools.eval.package_pick_hold_assets import FILES, HUSCALE, ROOT, package
+from tools.eval.package_t2_assets import FILES as T2_FILES
 from tools.pick_hold_render.online import OnlineRenderer
 
 
 class TestPickHoldRuntime(unittest.TestCase):
+    def test_incremental_assets_extend_existing_t2(self):
+        required = set(FILES)
+        prior = set(T2_FILES)
+        names = [
+            Path(line.split("  ", 1)[1])
+            for line in (ROOT / "manifests/pick_hold_assets.sha256")
+            .read_text()
+            .splitlines()
+        ]
+        self.assertCountEqual(names, FILES)
+        self.assertEqual(len(required & prior), 24)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in required:
+                path = root / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_text("asset")
+            out = root / "delta.zip"
+            package(out, source_root=root, from_t2=True)
+            with zipfile.ZipFile(out) as archive:
+                delta = set(map(Path, archive.namelist()))
+                self.assertEqual(len(delta - prior), 15)
+                self.assertEqual(
+                    delta & prior, {p for p in required if p.suffix == ".md"}
+                )
+                self.assertTrue(required <= delta | prior)
+                self.assertFalse(
+                    any(
+                        p.suffix in (".onnx", ".bundle", ".mp4", ".parquet")
+                        for p in delta
+                    )
+                )
+
     def test_closed_asset_list_and_failed_publication(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
