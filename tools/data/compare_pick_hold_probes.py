@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from partymimic.evokeypoint.pick_hold import replay
-from partymimic.evokeypoint.pick_hold.plan import Plan
+from partymimic.evokeypoint.pick_hold.plan import Layout, Plan
 from partymimic.evokeypoint.pick_hold.scene import ASSETS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,8 +40,9 @@ def run(case):
         case["source_npz_sha256"] == report["source_npz_sha256"] == checksum(path),
         f"Mismatched archive {path}",
     )
+    layout = Layout(**case["layout"])
     scene = replay.SingleScene(
-        case["asset"], case["height"], case["object_xy"], case["yaw"]
+        case["asset"], layout.height, layout.object_xy(), layout.yaw
     )
     ctrl = replay.Sparse5Controller(CONTROLLER, scene)
     require(
@@ -146,8 +147,15 @@ def main():
         and checksum(CONTROLLER.with_suffix(".yaml")) == cfg["yaml"],
         "Wrong CPU model or YAML",
     )
-    panel = ROOT / "data_vla/pick_and_hold_480/pick_hold_480/meta/eval/manifest.json"
-    cases = json.loads(panel.read_text())["cases"]
+    panel = (
+        ROOT
+        / "data_vla/pick_and_hold_480/pick_hold_480_bundle/validation/pick_and_hold_sparse5.json"
+    )
+    cases = [
+        r
+        for r in json.loads(panel.read_text())["datalist"]
+        if r["episode_index"] % 3 == 0
+    ]
     require(
         len(cases) == 24 and len({case["case"] for case in cases}) == 24,
         "Expected 24 held-out entries",

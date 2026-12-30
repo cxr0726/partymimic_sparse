@@ -52,9 +52,9 @@ tail -n 10 "$root"/collection/{physics,render}.log
 | `collection/` | 参数、模型摘要、拒收诊断、日志和整批汇总 |
 | `sparse5/` | [导出器](../tools/data/export_pick_hold.py)生成 Parquet、视频相对软链接、时间掩码、划分、统计与 `bundle/manifest.json` |
 
-保留完整物理时间轴。训练只监督区间 `[walk_ticks + 20, ready + 50)`，预测起点至少剩 5 拍。接近阶段开始于 `walk_ticks + 48`，因此在伸手前仍保留 28 拍。这里以事件切点作为初版交接假设，尚未用在线交接器验证。按物理源分组，每物体近远各留 3 条作验证，分别覆盖初始右偏的三个区间，远组再尽量覆盖三个距离区间。合计 456 条训练、24 条验证。归一化只用训练源，每种外观的相同动作只统计一次。服务器仅需下文发布的两个独立子目录。复核见 [OpenLambda 读回脚本](../tools/data/verify_pick_hold.py)。
+保留完整物理时间轴。正式训练监督区间为 `[0, ready + 50)`，预测起点至少剩 5 拍。每物体近远各留 3 条离线验证，分别覆盖右偏三个区间，远组再尽量覆盖三个距离区间。合计 456 条训练、24 条验证。三种外观共享切分，拟合统计时每条物理源只计算一次。原始归档保留最早的 `walk_ticks + 20` 掩码以供复算。[发布器](../tools/data/publish_pick_hold.py)同步更新采样索引、监督区间和 Parquet 每拍的 50 位掩码，[读回脚本](../tools/data/verify_pick_hold.py)核对归档中的所有其他列及视频。
 
-**为何保留起势但屏蔽前 20 拍的监督。** [原地](../src/partymimic/evokeypoint/pick_hold/plan.py)和[补步后](../src/partymimic/evokeypoint/pick_hold/approach.py)分别用 15、20 拍做 IK 接缝混合。取本批八个分组的 `_00` 号物理源，临时作为训练示例。24 段视频共 9,231 帧。若从 `walk_ticks` 开始监督，左踝参考起始倾角约 0.57°，后续几乎水平，极窄的分位区间将动作第 41 维的绝对峰值放大到 832.01，左手本体第 25 维到 25.77。按新的起点重新拟合 q01/q99 后，同批全部动作与本体通道的最大绝对值分别为 1.72、1.70。两次均保留全程视频、物理状态和指令。新切点下按物理源去重后有 1,949 个合法起点和 89,170 行有效动作，已用 OpenLambda 读回。该小样本仅用于初期排查，整批三库统计见下文。
+**历史小样本 · 当时采用到站后 20 拍再监督。**  [原地](../src/partymimic/evokeypoint/pick_hold/plan.py)和[补步后](../src/partymimic/evokeypoint/pick_hold/approach.py)分别用 15、20 拍做 IK 接缝混合。取本批八个分组的 `_00` 号物理源，临时作为训练示例。24 段视频共 9,231 帧。若从 `walk_ticks` 开始监督，左踝参考起始倾角约 0.57°，后续几乎水平，极窄的分位区间将动作第 41 维的绝对峰值放大到 832.01，左手本体第 25 维到 25.77。按新的起点重新拟合 q01/q99 后，同批全部动作与本体通道的最大绝对值分别为 1.72、1.70。两次均保留全程视频、物理状态和指令。新切点下按物理源去重后有 1,949 个合法起点和 89,170 行有效动作，已用 OpenLambda 读回。该小样本仅用于初期排查，整批三库统计见下文。
 
 ```bash
 ../openlambda/.venv/bin/python tools/data/verify_pick_hold.py \
@@ -67,7 +67,7 @@ tail -n 10 "$root"/collection/{physics,render}.log
 
 [采集入口](../tools/data/collect_pick_hold.py)和[物理采集器](../src/partymimic/evokeypoint/pick_hold/batch.py)新增可选参数 `--level-near-reset`，仅用于新批次。该模式在[复位](../src/partymimic/evokeypoint/pick_hold/plan.py)时以原先的站姿为种子，令双脚保持各自的平面位置与偏航，以 35 mm 踝高做双支撑全身 IK，再把骨盆平面位置和偏航配准到采样值。复位实际关节并重算整段教师、扰动和独立验收。远距补步沿用原来的物理复位。模式写入 `collection/settings.json`，禁止用不同配置续写同一目录。
 
-程序负责走停衔接和首段稳定，局部策略在双脚承重且动作预览衔接一致后接管。训练切点使用事件偏移 20 拍。这个数值掩码只决定哪些时间窗进入监督，不能替代部署时的驻稳和交接判据。
+本版程序为离线教师生成步态。第 0 拍接管的模型连续负责起步、站稳和抓持。实际 S2 长距离接近后若要交接给该模型，仍需单独验证到站分布和 S0 历史衔接。
 
 ## 复核首试和训练尺度
 
@@ -78,12 +78,13 @@ out=results/pick_and_hold_480_review
 python3 tools/data/monitor_pick_hold.py --root results/pick_and_hold_480_source --out "$out" --interval 15
 ```
 
-[归一化审计](../tools/data/audit_pick_hold_normalization.py)需要本机保留 L9、T2、Pick 原始数据和对应的切分及统计文件。完成导出后可分别运行以下两种起点。输出写入独立目录，已有同名文件时拒绝覆盖。脚本不会替换训练包中的统计文件。每次使用数 GB 的临时列文件，退出时自动回收。
+[归一化审计](../tools/data/audit_pick_hold_normalization.py)使用归档中原始的 +20 掩码及旧版统计作为核对基准。下面最后一条命令生成本版使用的统计，前两条保留历史对照。只读训练源拟合，之后才在留出源验算。输出路径须为空闲，退出后清理临时列文件。
 
 ```bash
 out=results/pick_and_hold_480_review
 PYTHONPATH=src .venv/bin/python -m tools.data.audit_pick_hold_normalization --pick-source results/pick_and_hold_480_source --output "$out/normalization_audit.json"
 PYTHONPATH=src .venv/bin/python -m tools.data.audit_pick_hold_normalization --pick-source results/pick_and_hold_480_source --include-entry --output "$out/normalization_entry.json"
+PYTHONPATH=src .venv/bin/python -m tools.data.audit_pick_hold_normalization --pick-source results/pick_and_hold_480_source --from-reset --output "$out/normalization_reset.json"
 ```
 
 各策略都使用同一批训练和留出物理源。联合 q01/q99 从原始合法行重新计算。旧 L9 完整 99 条、P1-A 98 条、T2 118 条，加本批 456 条。以行数加权，三种外观的命令和状态只算一次。`--include-entry` 在同一条轨迹上额外纳入 `[walk_ticks, walk_ticks + 20)` 的起点，同步改变拟合和验证。按各组的最大绝对值、发生通道、控制拍及超界行数比较，并检查同一归一化误差还原后的物理量。采用新统计时训练与部署必须共用同一变换。
@@ -118,9 +119,40 @@ PYTHONPATH=src .venv/bin/python -m tools.data.audit_pick_hold_normalization --pi
 
 **快照对照。** 取 6 个留出苹果布局的最终命令，比较从复位偏移和在 `reach − 10` 的标称快照偏移。两者都运行到保持结束，统一使用本批 `retained` 条件，只改变施加偏移的时刻。各 24/24 通过。抓前机器人位置、速度与控制历史逐值相同，苹果位置最多相差 0.188 mm，姿态差 0.239°，线速度差 16.753 mm/s。末帧位置差最大 1.236 mm，滑移 P90 配对差最大 1.229 mm。抓前移位可以作为快速预筛的备选方法。由于样本经过筛选，临界候选的误判率仍未知。本批的最终判据保持从初态验证。
 
-## 三库统计与交接选择
+## 共享 S1 的起步时序和动作尺度
 
-正式训练包使用 **到站后 20 拍起、三库全部通道联合标定**。合并训练切分的 411,849 行本体和 19,734,615 行有效动作，再按通道计算 q01、q99。三外观仅增加图像多样性。训练只抽取本批示范。未将 L9 和 T2 的动作作为本轮监督样本。
+**当前训练从机器人复位的第 0 拍开始。** 所有 480 条物理轨迹的三种外观都用同一个时间区间。近距学原地起势和抓持，远距还要学短距离补步与停稳。以 50 Hz 运行，以下均为从 0 开始的拍号。复算入口见[起步审计](../tools/data/analyze_pick_hold_start.py)。
+
+| 事件 | 近距 240 条 | 远距 240 条 |
+|---|---|---|
+| 复位姿态到第一段 IK 过渡 | 15 拍 | 12 拍 |
+| 步态时长 | 0 拍 | 100、164、248 拍，分别 78、134、28 条 |
+| 开始伸手 | 第 48 拍 | 第 148、212、296 拍 |
+| 合指 | 第 130–163 拍 | 第 230–407 拍 |
+| 提起完成 | 第 195–240 拍 | 第 297–481 拍 |
+
+远距第一只摆动脚左脚 103 条、右脚 137 条。第 20 拍，参考骨盆已平移 34.7–38.0 mm，执行后实测平移 20.1–35.5 mm。首次参考踝高超过 40 mm 在第 26 拍，实测在第 27–28 拍，首脚平均法向载荷低于 1 N 在第 30–34 拍。S0 预读 10 拍，若先用程序执行第 0–19 拍，第 26 拍的参考已送入控制器。第 0 拍直接调用模型可以同时检验重心转移与首步选择。
+
+脚部 IK 以水平足为目标。过渡首帧权重为 0，仍保留取整的 READY 关节姿态。右踝参考旋转矩阵的 R[2,0] 约为 0.010018。进入步态后多为接近水平的参考，分位区间很窄。首帧在重叠动作窗中只出现一次，极值落在 q99 以外。远距从第 20 拍到到站，脚部参考倾角最大约 0.067°，S0 执行后的实测值可到 12.165°。两者用途不同，拟合动作使用教师参考。46 维本体使用执行前的传感器状态。
+
+**重新标定。** 三库只取训练数据，Pick 456 条、T2 118 条、L9 P0 99 条和 P1-A 98 条。物理源去除三外观重复，按有效动作窗计数，共 455,893 行本体、21,936,815 行动作。训练只抽取 Pick 的 1,368 个视频，按源去重后有 154,163 个起点和 7,236,190 行目标动作。与原版相比，增加 44,044 个起点、2,202,200 行目标动作。
+
+以原始联合拟合的中心和半宽为基准，仅检查以下四个倾斜分量。每个通道用 Pick 训练峰值除以 2.5，向上取整且不小于 1，得到半宽倍率。2.5 是本版为抑制极值选取的工程阈值，不代表关节运动极限。验证集不参与选倍率。
+
+| 零基动作维度 | 原训练绝对峰值 | 半宽倍率 | 发布后训练绝对峰值 | 发布后验证绝对峰值 |
+|---|---:|---:|---:|---:|
+| 40 · 左踝 R[2,0] | 0.645 | 1 | 0.645 | 0.603 |
+| 41 · 左踝 R[2,1] | 2.415 | 1 | 2.415 | 2.415 |
+| 49 · 右踝 R[2,0] | 9.925 | 4 | 2.481 | 2.481 |
+| 50 · 右踝 R[2,1] | 1.015 | 1 | 1.015 | 1.015 |
+
+第 49 维原始 q01 和 q99 分别为 −0.001435953 和 0.000659862，半宽从 0.001048407 增至 0.004193629。发布时保持中心，向两侧各扩 3 个原半宽，实际端点供现有归一化和逆变换共用。统计文件的 `calibration.ankle_scale_policy.raw` 另存经验分位数。标签不裁剪。代价是该通道相同的归一化误差对应 4 倍的实际旋转分量误差，需在闭环查看足姿、前进量、跌倒与抓持。重新拟合后的本体绝对峰值在训练、验证分别为 2.042、1.502。
+
+## 历史对照 · 到站后才开始监督
+
+以下各项都来自原来以到站为基准的消融，远距的起步与行走未计入。原到站后 20 拍方案合并了 411,849 行本体和 19,734,615 行有效动作。下表中“到站首拍”是 `walk_ticks`，远距与现在的第 0 拍不同。
+
+下表的旧版诊断保留用于比较不同监督起点。
 
 | 监督入口及统计 | 训练动作绝对峰值 | 验证动作绝对峰值 | 验证本体绝对峰值 | 验证动作超过 3 的物理源 |
 |---|---:|---:|---:|---:|
@@ -139,7 +171,7 @@ PYTHONPATH=src .venv/bin/python -m tools.data.audit_pick_hold_normalization --pi
 
 ## 发布与服务器训练
 
-本机训练目录只保留 `data_vla/pick_and_hold_480/pick_hold_480/{data,meta,videos}` 和同级的 `pick_hold_480_bundle/{manifest.json,train,validation,stats}`。视频与标签都是独立文件。`meta/eval/` 只含 24 条验证源的程序入口、S0 已消费前瞻和用于比对的入口姿态。归档和采集诊断留在本机。
+本机训练根目录为 `data_vla/pick_and_hold_480/`。已有旧版时只更新 `pick_hold_480/data/`、`pick_hold_480/meta/{info.json,episodes.jsonl,normalization_audit.json}`、`pick_hold_480_bundle/`。视频及任务文本不变，旧版 `meta/eval/` 前缀已弃用。服务器部署另见 `remote_deploy` 的 `docs/pick_hold_server.md`。
 
 从已验收的归档重新构建该版本，使用新的输出目录。发布脚本核对本批审计和历史统计的摘要，默认拒绝覆盖。
 
@@ -153,11 +185,11 @@ PYTHONPATH=src .venv/bin/python -m tools.data.prepare_pick_hold_eval --root "$ou
 
 OpenLambda 的 `dev` 分支在 `configs/lambda0/posttrain/partymimic_pick_hold/` 和 `scripts/pick_hold/` 提供配置及入口。服务器直接拉取 PartyMimic 的 `remote_deploy` 和 OpenLambda 的 `dev`。数据单独复制到 `~/Workspace/lambda_sparse/data/pick_and_hold_480/`，同时保留两个同级子目录。训练用的 `pick_hold_480_bundle` 包含切分清单和统计，必须和数据一起传输。
 
-评测资产由 `remote_deploy` 下的 `tools/eval/package_pick_hold_assets.py --from-t2` 单独打包，沿用 T2 的 24 项资产，补充另外 15 项。可离线提供浏览器和 Node.js 运行依赖。部署流程详见该分支 `docs/pick_hold_server.md`。先在 `lambda_sparse` 执行 `bash scripts/pick_hold/run.sh check` 验证配置、抽帧和 24 个入口，预检不启动训练。
+评测资产沿用原部署包。在 `lambda_sparse` 执行 `bash scripts/pick_hold/run.sh check` 验证配置、抽帧和 50 个独立初态，预检不启动训练。新布局由上面的 `prepare_pick_hold_eval` 生成，已随 `remote_deploy` 的 `manifests/pick_hold_eval.json` 提交。
 
-首版从 midtrain 100k 的原始权重启动。四类物体共享 LoRA 秩 32 和一个 Sparse5 动作专家。沿用 T2 的每卡 8、全局批量 32、主学习率 5e−5、500 步预热、BF16 前向与 FP32 可训练参数。关闭 RTC 和额外空间图像增强，先在同一训练配方下评估任务分解的效果。30,000 步是训练预算，每 1,000 步离线验证，每 5,000 步保存并在基准外观的 24 个物理源上闭环评测。每组仅 3 个布局，选模型时同时查看总成功数、近远差、各物体失败原因、左手峰值和跌倒。最后再用新布局和新外观做独立测试，避免把反复参与选择的验证集当成泛化结果。
+首版从 midtrain 100k 的原始权重启动。四类物体共享 LoRA 秩 32 和一个 Sparse5 动作专家。沿用 T2 的每卡 8、全局批量 32、主学习率 5e−5、500 步预热、BF16 前向与 FP32 可训练参数。关闭 RTC 和额外空间图像增强。计划训练 30,000 步，每 1,000 步离线验证，每 5,000 步保存并运行闭环评测。使用独立的 reset0 输出目录。
 
-在线评测保留已执行的程序前缀和 10 拍前瞻，之后每次使用实时 Three.js 头部图像、46 维实测本体和文字指令。50 拍预测执行 25 拍，最多 400 拍。末段连续持稳 100 拍才判成功。原教师正对照 24/24 通过，首次达到判据在接管后 250–286 拍，比监督末端晚 9–26 拍。原示范这部分为相同的静态保持指令。评测期间仍由模型滚动预测持稳动作，不读取教师抓取段。
+在线评测使用与原 480 条不同的 50 个固定初始布局，近远各 25 条，每组每种物体 6 或 7 条。复位后从第 0 拍读取实时 Three.js 头部 RGB、46 维本体和文字指令，S0 历史及前瞻为空。模型预测 50 拍，执行 25 拍后重规划。每例最多 650 拍，包含补步、抓取及连续持稳 100 拍。按组记录前进量、抓起时刻、碰桌、摔倒和持稳。反复用于选模型的 50 个布局属于开发评测，最终泛化结论仍需新的测试集。
 
 ## 四物体的物移与腕移交叉复核
 

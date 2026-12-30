@@ -7,6 +7,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 from tools.data import publish_pick_hold as release
 
 
@@ -14,12 +17,26 @@ class PickHoldPublishTest(unittest.TestCase):
     def test_stats_keep_split_and_use_one_appearance_per_layout(self):
         ids = [0, 1, 2, 6, 7, 8]
         train = [
-            {"episode_index": i, "walk_ticks": 50, "training_start": 70} for i in ids
+            {"episode_index": i, "walk_ticks": 50, "training_start": 0} for i in ids
         ]
         prior = {name: [1] for name in (release.T2, release.P0, release.P1A)}
         legacy = {"training_episodes": prior, "proprio": [1], "action": [2]}
         pick = {"training_episodes": {release.ID: ids}, "proprio": [3], "action": [4]}
+        raw = {
+            "q01": [-1.0] * 53,
+            "q99": [1.0] * 53,
+            "location": [0.0] * 53,
+            "scale": [1.0] * 53,
+        }
+        bounds = {"min": [-1.0] * 53, "max": [1.0] * 53}
+        bounds["max"][49] = 9.925
         audit = {
+            "from_reset": True,
+            "pick_start_tick": 0,
+            "pick_train_bounds_by_dim": {"action": bounds},
+            "published_max_abs_difference": {
+                "published_pick_plus20": {"action": 0.0, "proprio": 0.0}
+            },
             "training_counts": {
                 name: {
                     "episodes": 2 if name == release.ID else 1,
@@ -31,10 +48,8 @@ class PickHoldPublishTest(unittest.TestCase):
             "transforms": {
                 "legacy": legacy,
                 "pick_only": pick,
-                "pooled": {"proprio": [7], "action": [8]},
+                "pooled": {"proprio": [7], "action": raw},
             },
-            "pick_start_offset_from_walk_ticks": 20,
-            "include_entry": False,
             "fit_rule": "raw rows",
         }
         stats = release.calibration(pick, train, audit, legacy)
@@ -44,10 +59,16 @@ class PickHoldPublishTest(unittest.TestCase):
             stats["calibration"]["pooled_rows"], {"proprio": 20, "action": 240}
         )
         self.assertEqual(stats["proprio"], [7])
-        self.assertEqual(stats["action"], [8])
+        self.assertEqual(
+            stats["calibration"]["ankle_scale_policy"]["factors"], [1, 1, 4, 1]
+        )
+        self.assertEqual(stats["action"]["scale"][49], 4.0)
+        self.assertEqual(stats["action"]["q01"][49], -4.0)
+        self.assertEqual(stats["action"]["q99"][49], 4.0)
+        self.assertEqual(raw["scale"][49], 1.0)
         self.assertEqual(pick["action"], [4])
         with self.assertRaises(ValueError):
-            release.calibration(pick, train, {**audit, "include_entry": True}, legacy)
+            release.calibration(pick, train, {**audit, "from_reset": False}, legacy)
         with self.assertRaises(ValueError):
             release.calibration(pick, train, audit, {**legacy, "proprio": [0]})
         with self.assertRaises(ValueError):
@@ -65,7 +86,23 @@ class PickHoldPublishTest(unittest.TestCase):
             for rel in row.values():
                 (old / rel).parent.mkdir(parents=True)
             (old / row["video"]).symlink_to("../../videos/ego.mp4")
-            (old / row["parquet"]).write_bytes(b"labels")
+            row.update(
+                length=175,
+                walk_ticks=50,
+                reach=98,
+                close=110,
+                ready=120,
+                training_length=170,
+                training_start=70,
+            )
+            _, starts, mask, stages = release.supervision(175, 50, 98, 110, 120)
+            table = pa.table(
+                {"meta.stage_id": stages, "meta.valid_mask": [[False] * 50] * 175}
+            )
+            pq.write_table(table, old / row["parquet"])
+            row["parquet_sha256"] = hashlib.sha256(
+                (old / row["parquet"]).read_bytes()
+            ).hexdigest()
             release.copy_rows(archive, dataset, [row])
             self.assertFalse((dataset / row["video"]).is_symlink())
             self.assertFalse(clip.samefile(dataset / row["video"]))
@@ -73,7 +110,13 @@ class PickHoldPublishTest(unittest.TestCase):
                 release.copy_rows(archive, dataset, [{**row, "parquet": "../outside"}])
             archive.rename(root / "moved")
             self.assertEqual((dataset / row["video"]).read_bytes(), b"video")
-            self.assertEqual((dataset / row["parquet"]).read_bytes(), b"labels")
+            self.assertEqual(row["training_start"], 0)
+            self.assertEqual(row["repair_spans"], [[0, 170]])
+            self.assertEqual(row["valid_sample_indices"], starts)
+            self.assertEqual(
+                pq.read_table(dataset / row["parquet"])["meta.valid_mask"].to_pylist(),
+                mask.tolist(),
+            )
 
     def test_bad_fingerprint_and_failed_verification_never_publish(self):
         with TemporaryDirectory() as tmp:

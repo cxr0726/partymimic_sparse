@@ -121,6 +121,11 @@ class JointNormalizationTest(unittest.TestCase):
             entry = audit.episode(Path(tmp), meta, row, audit.entry_starts(row))
             self.assertEqual(entry["action"].shape, (7, 53))
             self.assertEqual(entry["proprio"].shape, (1, 46))
+            starts = audit.entry_starts(row, from_reset=True)
+            self.assertEqual(starts + row["valid_sample_indices"], [0, 1, 2, 3])
+            reset = audit.episode(Path(tmp), meta, row, starts)
+            self.assertEqual(reset["action"].shape, (15, 53))
+            np.testing.assert_array_equal(reset["proprio"][:, 22], fingers[:2, 3])
             row["valid_sample_indices"] = [1, 2, 3]
             with self.assertRaisesRegex(ValueError, "Published Pick mask mismatch"):
                 audit.episode(Path(tmp), meta, row, audit.entry_starts(row))
@@ -255,6 +260,81 @@ class JointNormalizationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Cannot reproduce archived legacy"):
                 audit.audit(root, Path(tmp) / "bad.json")
             self.assertEqual(set(Path(tmp).iterdir()), {output, second})
+
+    def test_from_reset_counts_walk_once_and_excludes_validation(self):
+        def data(starts, value):
+            n = sum(min(50, 85 - t) for t in starts)
+            return {
+                "proprio": np.full((len(starts), 46), value, dtype="f4"),
+                "action": np.full((n, 53), value, dtype="f4"),
+            }
+
+        def source(i):
+            row = {
+                "case": str(i),
+                "walk_ticks": 40,
+                "training_start": 60,
+                "training_length": 85,
+                "valid_sample_indices": list(range(60, 81)),
+            }
+            return None, None, [row]
+
+        published = [data(range(60, 81), i) for i in range(4)]
+        added = data(range(60), -2)
+        refs = {
+            "t2": reference(published[:1]),
+            "l9": reference(published[1:3]),
+            "legacy": reference(published[:3]),
+            "pick_only": reference(published[3:]),
+        }
+        training = {
+            k: source(i)
+            for i, k in enumerate((audit.T2, audit.P0, audit.P1A, audit.PICK))
+        }
+
+        def episode(root, meta, row, starts):
+            i = int(row["case"])
+            if starts is None:
+                return published[i]
+            if i == 3:
+                self.assertEqual(starts, list(range(60)))
+                return added
+            self.assertEqual(i, 4)
+            self.assertEqual(starts, list(range(81)))
+            return data(starts, 1e5)
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(
+                audit, "load_sources", return_value=(training, source(4), refs)
+            ),
+            patch.object(audit, "episode", side_effect=episode),
+        ):
+            root = Path(tmp) / "data_vla"
+            output = Path(tmp) / "report.json"
+            with self.assertRaisesRegex(ValueError, "Choose either"):
+                audit.audit(root, output, from_reset=True, include_entry=True)
+            audit.audit(root, output, from_reset=True)
+            result = json.loads(output.read_text())
+            self.assertTrue(result["from_reset"])
+            self.assertEqual(result["pick_start_tick"], 0)
+            self.assertIsNone(result["pick_start_offset_from_walk_ticks"])
+            counts = result["training_counts"][audit.PICK]
+            self.assertEqual(counts["episodes"], 1)
+            self.assertEqual(counts["proprio"], 81)
+            self.assertEqual(counts["action"], 36 * 50 + sum(range(5, 50)))
+            for key, width in audit.WIDTH.items():
+                self.assertEqual(
+                    result["transforms"]["pooled"][key],
+                    reference([*published, added])[key],
+                )
+                self.assertEqual(
+                    result["pick_train_bounds_by_dim"][key],
+                    {"min": [-2.0] * width, "max": [3.0] * width},
+                )
+            validation = result["diagnostics"]["pooled"]["pick_validation"]
+            self.assertEqual(validation["action"]["source_tick"], 0)
+            self.assertEqual(validation["action"]["tick_after_walk"], -40)
 
 
 if __name__ == "__main__":

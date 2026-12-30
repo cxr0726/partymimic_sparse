@@ -8,6 +8,8 @@ Temporary column files use about 4.5 GB next to the report. The fit reads only
 training rows. Validation is evaluated afterwards, once per physical source.
 Use --include-entry with a second output path to start at walk_ticks. This
 counterfactual also verifies the published +20 mask and training transform.
+Use --from-reset to include every start from tick 0, including program walking.
+The stop stays at ready + 50 with at least five unpadded targets per start.
 After publishing, pass --pick-source results/pick_and_hold_480_source to
 refit from the preserved original Parquet and Pick-only training transform.
 """
@@ -204,8 +206,9 @@ def load_sources(root, pick_source=None):
     return training, (pick, val, selections["validation"]), references
 
 
-def entry_starts(row):
-    return list(range(row["walk_ticks"], row["training_start"]))
+def entry_starts(row, *, from_reset=False):
+    """Additional disjoint starts before the original local policy window."""
+    return list(range(0 if from_reset else row["walk_ticks"], row["training_start"]))
 
 
 def episode(root, meta, row, starts=None):
@@ -260,11 +263,11 @@ def episode(root, meta, row, starts=None):
     return {"proprio": compose_humano46_proprio(raw, fingers)[starts], "action": action}
 
 
-def spool(training, scratch, include_entry):
+def spool(training, scratch, include_entry, *, from_reset=False):
     """Use column files so quantile computation never copies a full action matrix."""
     # Append only the added windows, keeping the published rows contiguous for
     # exact verification, without ever counting the same prediction start twice.
-    if include_entry:
+    if include_entry or from_reset:
         training = {**training, ENTRY: training[PICK]}
     counts = {}
     with ExitStack() as stack:
@@ -275,7 +278,9 @@ def spool(training, scratch, include_entry):
         for name, (root, meta, rows) in training.items():
             count = counts[name] = {"episodes": len(rows), "proprio": 0, "action": 0}
             for row in rows:
-                starts = entry_starts(row) if name == ENTRY else None
+                starts = (
+                    entry_starts(row, from_reset=from_reset) if name == ENTRY else None
+                )
                 for key, values in episode(root, meta, row, starts).items():
                     count[key] += len(values)
                     for f, col in zip(files[key], values.T.copy(), strict=True):
@@ -389,7 +394,7 @@ def update_group(item, matrix, indices, row, starts, boundaries, by_dim):
         )
 
 
-def diagnostics(methods, bounds, validation, include_entry):
+def diagnostics(methods, bounds, validation, include_entry, *, from_reset=False):
     """A fixed normalized increment is a sensitivity probe, not model accuracy."""
     report = {}
     for name, stats in methods.items():
@@ -417,8 +422,8 @@ def diagnostics(methods, bounds, validation, include_entry):
     root, meta, rows = validation
     for row in rows:
         starts = row["valid_sample_indices"]
-        if include_entry:
-            starts = entry_starts(row) + starts
+        if include_entry or from_reset:
+            starts = entry_starts(row, from_reset=from_reset) + starts
         data = episode(root, meta, row, starts)
         sizes = np.minimum(CHUNK_FRAMES, row["training_length"] - np.asarray(starts))
         boundaries = {
@@ -443,7 +448,9 @@ def diagnostics(methods, bounds, validation, include_entry):
     return report
 
 
-def audit(root, output, *, include_entry=False, pick_source=None):
+def audit(root, output, *, include_entry=False, from_reset=False, pick_source=None):
+    if include_entry and from_reset:
+        raise ValueError("Choose either --include-entry or --from-reset")
     root, output = root.resolve(), output.absolute()
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
@@ -459,7 +466,7 @@ def audit(root, output, *, include_entry=False, pick_source=None):
     training, validation, refs = load_sources(root, pick_source)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".norm-", dir=output.parent) as temp:
-        counts = spool(training, Path(temp), include_entry)
+        counts = spool(training, Path(temp), include_entry, from_reset=from_reset)
         for key in WIDTH:
             if counts[PICK][key] != refs["pick_only"][f"valid_{key}_rows"]:
                 raise ValueError(f"Pick {key} count differs from release")
@@ -483,8 +490,20 @@ def audit(root, output, *, include_entry=False, pick_source=None):
                 "action_right_wrist_xyz": WRIST,
             },
             "transforms": methods,
-            "diagnostics": diagnostics(methods, bounds, validation, include_entry),
+            "diagnostics": diagnostics(
+                methods, bounds, validation, include_entry, from_reset=from_reset
+            ),
         }
+        if from_reset:
+            result.update(
+                from_reset=True,
+                pick_start_tick=0,
+                pick_start_offset_from_walk_ticks=None,
+                pick_train_bounds_by_dim={
+                    key: {"min": low.tolist(), "max": high.tolist()}
+                    for key, (low, high) in bounds.items()
+                },
+            )
         path = Path(temp) / "report.json"
         path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
         output.hardlink_to(path)  # Atomic publish without replacing an existing file.
@@ -500,16 +519,25 @@ def main():
         help="Original collection root containing sparse5/bundle",
     )
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--include-entry",
         action="store_true",
         help="Refit and probe with the first 20 post-walk starts restored in memory",
     )
+    mode.add_argument(
+        "--from-reset",
+        action="store_true",
+        help="Refit and probe from tick 0, including the walk and entry transition",
+    )
     args = parser.parse_args()
+    if args.from_reset and args.pick_source is None:
+        args.pick_source = Path("results/pick_and_hold_480_source")
     audit(
         args.data_root,
         args.output,
         include_entry=args.include_entry,
+        from_reset=args.from_reset,
         pick_source=args.pick_source,
     )
 

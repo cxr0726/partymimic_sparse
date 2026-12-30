@@ -48,15 +48,15 @@ class PickHoldExportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             exporter.split_cases(proposals, 480, 3, 297)
 
-    def test_full_clock_and_local_loss(self):
+    def test_full_clock_and_reset_loss(self):
         for walk in (0, 100, 164, 248):
             n = walk + 331
             end, starts, mask, stage = exporter.supervision(
                 n, walk, walk + 48, walk + 137, walk + 230
             )
             self.assertEqual(end, walk + 280)
-            self.assertEqual(starts, list(range(walk + 20, walk + 276)))
-            self.assertFalse(mask[: walk + 20].any())
+            self.assertEqual(starts, list(range(walk + 276)))
+            self.assertTrue(mask[: walk + 20].all())
             self.assertFalse(mask[end - 4 :].any())
             self.assertTrue(mask[walk + 20 : walk + 231].all())
             np.testing.assert_array_equal(mask[end - 5], np.arange(50) < 5)
@@ -82,15 +82,15 @@ class PickHoldExportTest(unittest.TestCase):
         np.testing.assert_array_equal(proprio[0, 36:43], [39, 40, 41, 42, 36, 37, 38])
         np.testing.assert_array_equal(proprio[1, :43], 0)
 
-    def test_statistics_exclude_walking_hold_padding_and_replica_weight(self):
+    def test_statistics_include_walking_exclude_padding_and_replica_weight(self):
         n = 320
         end, starts, mask, _ = exporter.supervision(n, 100, 148, 189, 230)
         cmd = np.zeros((n, 6, 7), dtype=np.float32)
         cmd[..., 3] = 1
-        cmd[:120, :, 2] = 100
+        cmd[:120, :, 2] = 10
         cmd[end:, :, 2] = 100
         state = np.zeros((n, 46), dtype=np.float32)
-        state[:120, :] = 100
+        state[:120, :] = 10
         state[end - 4 :, :] = 100
         data = state, cmd, np.zeros((n, 2)), cmd[:, 0]
         fields = {
@@ -121,8 +121,8 @@ class PickHoldExportTest(unittest.TestCase):
         self.assertEqual(audit["action"]["rows"], int(mask.sum()))
         self.assertEqual(info["training_starts"], len(starts))
         self.assertEqual(stats["valid_action_rows"], int(mask.sum()))
-        self.assertEqual(stats["proprio"]["q99"], [0.0] * 46)
-        self.assertEqual(stats["action"]["q99"][2], 0)
+        self.assertEqual(stats["proprio"]["q99"], [10.0] * 46)
+        self.assertEqual(stats["action"]["q99"][2], 10)
         self.assertEqual(stats["training_episodes"][exporter.DATASET], [0, 1, 2])
         self.assertEqual(
             manifest["datasets"][exporter.DATASET]["validation"], [3, 4, 5]

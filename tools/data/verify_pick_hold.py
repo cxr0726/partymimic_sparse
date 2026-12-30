@@ -46,7 +46,7 @@ def pixels(image):
     return torch.from_numpy(np.array(image, copy=True)).permute(2, 0, 1)
 
 
-def check_original(root, item, table, video):
+def check_original(root, item, table, video, from_reset):
     """Check archived simulator labels if the source collection is available."""
     src = root / "episodes" / item["case"]
     npz = src / "pick_hold.npz"
@@ -61,6 +61,16 @@ def check_original(root, item, table, video):
         and digest(original) == item["video_sha256"],
         f"Changed source or appearance at {video}",
     )
+    if from_reset:
+        original_table = pq.read_table(
+            root / "sparse5" / item["parquet"], use_threads=False
+        )
+        require(
+            table.drop(["meta.valid_mask"]).equals(
+                original_table.drop(["meta.valid_mask"])
+            ),
+            f"Unexpected change to archived labels {npz}",
+        )
     with np.load(npz, allow_pickle=False) as data:
         for key, col in (("cmd", "cmd.ref_kp_pose_w"), ("hand", "cmd.hand_action")):
             np.testing.assert_array_equal(
@@ -69,7 +79,7 @@ def check_original(root, item, table, video):
                 err_msg=str(npz),
             )
         walk = record["logs"][-1]["station"]["walk_ticks"]
-        first = walk + 20
+        first = 0 if from_reset else walk + 20
         end = int(data["ready"]) + 50
         close = int(data["close"])
     require(
@@ -81,7 +91,7 @@ def check_original(root, item, table, video):
     )
 
 
-def check_episode(root, handler, index, item):
+def check_episode(root, handler, index, item, from_reset):
     i = item["episode_index"]
     n = item["length"]
     parquet = handler.root / item["parquet"]
@@ -103,10 +113,13 @@ def check_episode(root, handler, index, item):
             table[key].to_numpy(), expected, err_msg=str(parquet)
         )
     if root is not None:
-        check_original(root, item, table, video)
+        check_original(root, item, table, video, from_reset)
     first, end, close = item["training_start"], item["training_length"], item["close"]
     require(
-        0 <= item["walk_ticks"] == first - 20
+        0 <= item["walk_ticks"] < item["reach"]
+        and first == (0 if from_reset else item["walk_ticks"] + 20)
+        and item["repair_spans"] == [[first, end]]
+        and item["valid_sample_indices"] == list(range(first, end - 4))
         and first < item["reach"] < close < item["ready"]
         and item["ready"] + 50 == end <= n,
         f"Changed teacher interval at {parquet}",
@@ -191,12 +204,17 @@ def verify(root, source=None):
         require(
             digest(stats_file)
             == header["normalization_sha256"]
-            == "68e692a701b15655b941b6bb63dd944eac1d5674d3b3641c29da090163209776"
+            == "cbd2c21015dcec6f29dd1000803a0281681878a4e1a47343c04de7bebd7629df"
+            and header["training_start"] == 0
             and stats["normalization_group"]
             == manifest["datasets"][name]["normalization_group"]
             == header["normalization_group"]
             and calibration["transform"] == "pooled"
-            and calibration["pick_start_offset_from_walk_ticks"] == 20
+            and stats["normalization_group"]
+            == "pick_hold_480_reset0_t2_v1_l9_v2_p0_p1a"
+            and calibration["pick_training_start"] == 0
+            and calibration["ankle_scale_policy"]["indices"] == [40, 41, 49, 50]
+            and calibration["ankle_scale_policy"]["factors"] == [1, 1, 4, 1]
             and calibration["pick_representative_episodes"]
             == [i for i in manifest["datasets"][name]["train"] if i % 3 == 0],
             "Unexpected pooled transformation or calibration provenance",
@@ -227,7 +245,9 @@ def verify(root, source=None):
                     handler.root == dataset and handler.normalizer.path == stats_file,
                     "Unexpected data or statistics path",
                 )
-            starts, targets = check_episode(source, handler, i, item)
+            starts, targets = check_episode(
+                source, handler, i, item, portable or header.get("training_start") == 0
+            )
             sources[item["states_sha256"]].append(item)
             counters["videos_read"] += 1
             counters["frames"] += item["length"]

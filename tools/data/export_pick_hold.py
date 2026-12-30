@@ -2,7 +2,7 @@
 
 Run from PartyMimic using its Python environment, after physics and rendering.
 The output keeps the original frame clock. SelectiveTimeline limits supervision
-to the planted segment, without copying, seeking forward or recoding any video.
+to [0, ready + 50) including the entire approach, without copying, seeking forward or recoding any video.
 
     PYTHONPATH=src .venv/bin/python -m tools.data.export_pick_hold --root ROOT
     ../openlambda/.venv/bin/python tools/data/verify_pick_hold.py --root ROOT
@@ -53,13 +53,11 @@ from partymimic.g1.g1_constants import G1_JOINT_NAMES
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from tools.data.pick_hold_clock import HOLD, MIN_TARGET, supervision
 from tools.pick_hold_render.batch import check_manifest, episode, sha
 
 DATASET = "pick_and_hold_sparse5"
 CONTRACT = "lambda0_velocity_v1"
-HOLD = 50
-ENTRY_SETTLE = 20  # Planted IK blends for 15 ticks, walk-to-station IK for 20.
-MIN_TARGET = 5  # OpenLambda SelectiveTimeline's minimum teacher suffix
 NOUN = {"apple": "apple", "bottle": "bottle", "can": "can", "milk": "milk carton"}
 STAGES = ["walk", "settle", "reach", "close_and_lift", "hold"]
 DATA_PATH = "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
@@ -134,19 +132,6 @@ def _thirds(rows, group):
 
     _, indices = min(map(best, permutations(range(3))))
     return [tier[i] for tier, i in zip(tiers, indices, strict=True)]
-
-
-def supervision(n, walk, reach, close, ready):
-    """Source tick t remains video and Parquet row t. Intervals are half-open."""
-    stop = ready + HOLD
-    first = walk + ENTRY_SETTLE
-    if not (0 <= walk < first < reach < close < ready < stop <= n):
-        raise ValueError("Unordered events or incomplete hold")
-    starts = np.arange(n)
-    active = (starts >= first) & (starts <= stop - MIN_TARGET)
-    mask = active[:, None] & (starts[:, None] + np.arange(CHUNK_FRAMES) < stop)
-    stages = np.searchsorted([walk, reach, close, ready], starts, side="right")
-    return stop, np.flatnonzero(active).tolist(), mask, stages.astype(np.int32)
 
 
 @lru_cache(maxsize=len(ASSETS))
@@ -307,7 +292,7 @@ def _audit(values, stats, names, samples, *, actions):
 
 
 def _stats(samples, train):
-    """Fit each physical training source once. Never include walking or padding."""
+    """Fit each physical training source once. Include the walk and exclude padding."""
     count = sum(
         sum(
             min(CHUNK_FRAMES, row["training_length"] - a)
@@ -431,7 +416,8 @@ def _metadata(dest, rows, tasks, samples, seed):
         validation_sources=len(split["validation"]) // 3,
         total_tasks=len(tasks),
         hold_ticks=HOLD,
-        entry_settle_ticks=ENTRY_SETTLE,
+        entry_settle_ticks=0,
+        training_start=0,
         stage_names=STAGES,
         video=ego_video_feature(),
         training_starts=stats["valid_proprio_rows"],
@@ -451,7 +437,7 @@ def _metadata(dest, rows, tasks, samples, seed):
 物理源 {info["physical_sources"]} 条，训练 {info["training_sources"]}、验证 {info["validation_sources"]}。每条有 3 种外观，按同一物理源分组。验证按物体和近远组分别留出布局。每组留 3 条时按右偏三档各选 1 条，远组优先覆盖近、中、远三个距离区间。
 
 - 时间轴从 0 起，50 Hz。第 t 帧和本体均取自 pre[t]，对应手指与参考命令 t。meta/episodes.jsonl 记录动作事件与视频摘要。
-- 保留完整补步和持稳过程。walk_ticks 为程序补步时长，原地示范取 0。原地起势的 IK 过渡为 15 拍，补步后为 20 拍。统一取 training_start = walk_ticks + {ENTRY_SETTLE}，距伸手事件仍有 28 拍。训练教师段为 [training_start, ready+{HOLD})。程序步行、起势混合与多余保持段不参与监督和统计。这里使用离线事件切点，部署时仍需确认驻稳和可交接状态。
+- 保留完整补步和持稳过程。walk_ticks 为程序补步时长，原地示范取 0。原地起势的 IK 过渡为 15 拍，补步后为 20 拍。从第 0 拍开始监督，保留完整起势、补步、抓取、提起与保持。训练区间为 [0, ready+{HOLD})，末尾多余静止段不参与监督及统计。
 - repair_spans 用于复用 SelectiveTimeline 的教师区间逻辑。没有混入失败恢复轨迹。剩余至少 {MIN_TARGET} 拍才可采样。Parquet 的 meta.valid_mask 是每个起点对应的 {CHUNK_FRAMES} 拍掩码，加载器按区间生成相同的目标掩码。
 - stats 仅用训练物理源的合法起点和未填充标签拟合，每种外观的动作相同，每个物理源只计一次。验证集复用训练统计。
 - 训练前检查 meta/normalization_audit.json。它单独列出归一化后各通道的最大绝对值、超过 5 的行数和峰值来源。动作按每个合法预测窗逐行统计，重叠窗中的同一时刻可重复计入。window_start 和 offset 从 0 开始，二者之和对应原控制拍。窄量程可能放大踝姿和手指通道，审计不修改分位数或原始值。
