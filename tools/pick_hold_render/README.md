@@ -47,6 +47,22 @@ PYTHONPATH=../openlambda/src ../openlambda/.venv/bin/python \
   tools/pick_hold_render/verify_video.py "$work/train" --samples 32
 ```
 
+## 批量渲染和断点续作
+
+物理批采器验收一条后，将 `report.json` 和 `pick_hold.npz` 一起发布到 `episodes/<ID>/`。下面的命令在本机 Linux、NVIDIA 和相邻 OpenLambda 环境下边采边渲染。若只需处理已经完成的物理数据，去掉 `--watch`。若只处理一部分，用实际轨迹数替换 480。
+
+```bash
+root="$PWD/results/pick_and_hold_480_source"
+.venv/bin/python tools/pick_hold_render/batch.py \
+  --source "$root/episodes" --out "$root/videos" \
+  --workers 2 --watch --expected 480
+```
+
+- 只处理已验收的轨迹，核对四向扰动、独立重放、两种分块和动作时序。每条沿用其 `proposal` 中的 `appearance_a/b/c`，包括基准外观 0 和两套随机外观。采用 NVIDIA、原始 RGB 批读与 H.264 medium CRF 18、GOP 15、yuv420p。每条三份视频，均包含完整轨迹。
+- `videos/<ID>/` 在三份视频全部通过 FFmpeg 时间戳与格式检查、OpenLambda 顺序读取和随机寻址检查后才出现。每份视频抽取 18 个随机索引，并检查首末帧与首个 GOP 边界，重叠索引只查一次。目录内只保留 `manifest.json` 和三个 `<seed>/ego.mp4`。清单记录物理归档、状态、原始 RGB 与视频摘要。
+- 再次执行同一命令会校验已发布结果并跳过完整条目。源文件、视频摘要或验收记录异常时停止，不覆盖原数据。临时浏览器和编码错误会在同一物理输入上重试至多两次。`--watch` 在物理采集提前停止后仍会等待尚缺的数量，可用 Ctrl+C 停止，正在渲染的条目完成或超时后释放临时目录。
+- 使用 `--openlambda` 指定含 `.venv/bin/python` 和 `src/openlambda` 的工作区。默认使用相邻的 `../openlambda`。临时 RGB 和浏览器文件默认写入 `/dev/shm` 的独立临时目录，三种外观每 500 拍约需 0.97 GiB 原始帧空间，另需浏览器及场景内存。可用 `--scratch` 指向其他有足够空间的目录。可用内存低于 4 GiB 时，监视模式暂缓开启下一条。
+
 ## 离线抓取参数
 
 原地抓取支持 `--approach-range 0.9 1.15` 或 `--approach-scale 1.10`。前者按 seed 和 index 复现采样，后者固定为原时长的 1.10 倍。只调整到预抓位的第一段时长，重新求 IK 和复验，保留各自贴合、手指闭合和提起的节奏。

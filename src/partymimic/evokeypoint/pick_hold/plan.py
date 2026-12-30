@@ -88,7 +88,7 @@ class Layout:
         )[:2]
 
 
-def reset_station(scene, layout):
+def reset_station(scene, layout, *, level_reset=False):
     root = np.r_[
         layout.pelvis_xy(),
         0.758,
@@ -97,6 +97,37 @@ def reset_station(scene, layout):
     scene.reset(root, READY, [0, 0])
     root[2] += 0.035 - scene.keypoints()[4:, 2].min()
     scene.reset(root, READY, [0, 0])
+    if level_reset:
+        # READY is a rounded joint seed. A root-height correction alone leaves
+        # the feet at different heights and the right sole slightly pitched.
+        # Solve a stationary double-support target before starting physics.
+        # These IK iterations are never recorded as observations or actions.
+        ik = WalkingIK(scene.model)
+        targets = level_feet(scene.keypoints(), ankle_height=0.035)
+        _, q = ik.solve(
+            np.repeat(targets[None], 20, axis=0),
+            np.ones((20, 2), dtype=bool),
+            scene.data.qpos.copy(),
+            passive_left_in_pelvis=True,
+        )
+        # Retain the sampled pelvis XY and heading. Re-register the free root
+        # rigidly so the reset, rather than just the labels, has level feet.
+        pose = q[-1, :7].copy()
+        pose[:2] = layout.pelvis_xy()
+        attitude = rotation(pose[3:])
+        yaw = attitude.as_euler("ZYX")[0]
+        pose[3:] = (R.from_euler("z", layout.heading - yaw) * attitude).as_quat(
+            scalar_first=True
+        )
+        scene.reset(pose, q[-1, 7:], [0, 0])
+        feet = scene.keypoints()[4:]
+        if not (
+            np.all(np.abs(feet[:, 2] - 0.035) < 0.0001)
+            and np.all(
+                rotation(feet[:, 3:]).as_matrix()[:, 2, 2] > np.cos(np.deg2rad(0.1))
+            )
+        ):
+            raise ValueError("Level reset did not converge in double support")
 
 
 APPLE_SOURCE = DATA / "humano_l9/skills/episode_000002.json"

@@ -302,9 +302,9 @@ def metrics(scene, plan, trial, *, closure=None, nominal_close=None):
     return r
 
 
-def setup(layout, model):
+def setup(layout, model, *, level_reset=False):
     s = SingleScene(layout.asset, layout.height, layout.object_xy(), layout.yaw)
-    reset_station(s, layout)
+    reset_station(s, layout, level_reset=level_reset)
     return s, Sparse5Controller(model, s)
 
 
@@ -343,15 +343,28 @@ def wrist_probes(sim, plan, trial, directions, radius):
     return checks
 
 
-def apple_probes(sim, plan):
+def apple_probes(sim, plan, branches=None):
     """As in L9, move the physical apple, keeping the entire command fixed."""
     scene, controller = sim.cache.scene, sim.cache.controller
     checks = {}
     states = apple_probe_states(scene, sim.cache.initial_state)
     for offset, state in states:
-        branch = FrozenTrials(scene, controller, state, sim.measure_loads, sim.observe)
-        observed = branch.run(plan.cmd, plan.hand)
+        # Each shifted apple has its own initial physical history. Never move
+        # the apple in an already simulated nominal state. A first candidate
+        # for this offset still executes the entire walk.
+        key = tuple(offset)
+        branch = branches.get(key) if branches is not None else None
+        if branch is None or not branch.cache.compatible(scene, controller, state):
+            branch = FrozenTrials(
+                scene, controller, state, sim.measure_loads, sim.observe
+            )
+            if branches is not None:
+                branches[key] = branch
+        points = (plan.reach - controller.future,) if branches is not None else ()
+        observed = branch.run(plan.cmd, plan.hand, checkpoints=points)
         result = _probe_report(metrics(scene, plan, observed))
+        if branches is not None:
+            result["resumed_at"] = observed.resumed_at
         checks[str(offset)] = dict(table_xy_m=offset, **result)
     return checks
 
@@ -400,6 +413,36 @@ def balanced_rank(report, asset):
     )
 
 
+def _probe(sim, plan, trial, report, *, balanced, branches=None):
+    """Apply the same four perturbations during search and CPU remeasurement."""
+    asset = sim.cache.scene.asset
+    if asset == "apple":
+        probes = apple_probes(sim, plan, branches)
+    else:
+        probes = wrist_probes(
+            sim,
+            plan,
+            trial,
+            {a: AXES[a] for a in ("front", "back", "left", "right")},
+            0.02,
+        )
+    if len(probes) != ALL_PROBES:
+        raise ValueError("Expected four independent grasp probes")
+    count = sum(p["retained"] for p in probes.values())
+    report.update(
+        probe_kind="apple_xy" if asset == "apple" else "wrist_xy",
+        probes_2cm=probes,
+        passed_2cm=count,
+        worst_preclose_shift_m=max(
+            report["preclose_shift_m"],
+            *(p["preclose_shift_m"] for p in probes.values()),
+        ),
+    )
+    if balanced:
+        report["worst_limit_fraction"] = balanced_rank(report, asset)[1]
+    return count
+
+
 def _select(
     sim,
     base,
@@ -412,6 +455,7 @@ def _select(
     heading=0.0,
     closure=None,
     close_window=0,
+    reuse_apple_prefix=False,
 ):
     if robust and balanced:
         raise ValueError("Choose either push-priority or balanced scoring")
@@ -423,6 +467,12 @@ def _select(
     checkpoints = tuple(
         base.close - window - sim.cache.controller.future for window in (44, 38, 25)
     )
+    branches = None
+    if apple and reuse_apple_prefix:
+        # Smooth wrist corrections may diverge at reach, earlier than the
+        # closure snapshots. FrozenPrefixes checks every consumed packet.
+        checkpoints += (base.reach - sim.cache.controller.future,)
+        branches = {}
 
     if close_window:
         checkpoints += (base.close - close_window,)
@@ -470,36 +520,12 @@ def _select(
                 if alt is not None:
                     evaluate(f"{report['name']}_close{alt.close - base.close:+d}", alt)
 
-    def probe(plan, trial, r):
-        if apple:
-            probes = apple_probes(sim, plan)
-        else:
-            probes = wrist_probes(
-                sim,
-                plan,
-                trial,
-                {a: AXES[a] for a in ("front", "back", "left", "right")},
-                0.02,
-            )
-        count = sum(p["retained"] for p in probes.values())
-        r.update(
-            probe_kind="apple_xy" if apple else "wrist_xy",
-            probes_2cm=probes,
-            passed_2cm=count,
-            worst_preclose_shift_m=max(
-                r["preclose_shift_m"], *(p["preclose_shift_m"] for p in probes.values())
-            ),
-        )
-        return count
-
     ranked = sorted(
         (item for item in trials if item[2]["nominal_ok"]), key=lambda c: rank(c[2])
     )
     if ranked and (robust or balanced):
         for item in ranked:
-            probe(*item)
-            if balanced:
-                item[2]["worst_limit_fraction"] = balanced_rank(item[2], scene.asset)[1]
+            _probe(sim, *item, balanced=balanced, branches=branches)
         selected = min(
             ranked,
             key=lambda c: (
@@ -507,9 +533,10 @@ def _select(
             ),
         )
     elif ranked:
-        selected = ranked[
-            best_probe_index((probe(*item) for item in ranked), ALL_PROBES)
-        ]
+        counts = (
+            _probe(sim, *item, balanced=False, branches=branches) for item in ranked
+        )
+        selected = ranked[best_probe_index(counts, ALL_PROBES)]
     else:
         selected = min(
             trials, key=lambda c: (not c[2]["retained"], -c[2]["hold"], c[2]["palm_m"])
@@ -533,9 +560,7 @@ def _select(
             check["adjustment"] = {"translation_mm": delta, "tilt_deg": tilt}
             if not check["nominal_ok"]:
                 continue
-            count = probe(*candidate)
-            if balanced:
-                check["worst_limit_fraction"] = balanced_rank(check, scene.asset)[1]
+            count = _probe(sim, *candidate, balanced=balanced)
             if count > selected[2]["passed_2cm"]:
                 selected = candidate
             if count == ALL_PROBES:
@@ -554,6 +579,37 @@ def _select(
     return plan, trial, logs
 
 
+def _remeasure(sim, plan, selected, *, closure, nominal_close, balanced):
+    """Replay a frozen winner without repeating IK, apple detours or retiming."""
+    scene = sim.cache.scene
+    # The fresh CPU cache is shared only with its own wrist perturbations.
+    trial = sim.run(
+        plan.cmd,
+        plan.hand,
+        checkpoints=(plan.close - 25 - sim.cache.controller.future,),
+    )
+    if trial.resumed_at:
+        raise RuntimeError("CPU verification must start at the layout reset")
+    result = metrics(scene, plan, trial, closure=closure, nominal_close=nominal_close)
+    result.update(
+        name=selected["name"],
+        trial_index=selected["trial_index"],
+        selected=True,
+        resumed_at=0,
+        search_result=selected,
+        nominal_ok=result["ok"],
+        probe_minimum=selected["probe_minimum"],
+    )
+    if "adjustment" in selected:
+        result["adjustment"] = selected["adjustment"]
+    if "early_contact" in selected:
+        result["early_contact"] = early_contact(plan, trial.loads)
+    if result["nominal_ok"]:
+        count = _probe(sim, plan, trial, result, balanced=balanced)
+        result["ok"] = bool(count >= result["probe_minimum"])
+    return trial, result
+
+
 def search(
     s,
     c,
@@ -564,7 +620,10 @@ def search(
     tempo=1.0,
     approach_scale=1.0,
     station=None,
+    level_reset=False,
+    reuse_apple_prefix=False,
     certify=True,
+    certifier=None,
     robust=False,
     balanced=False,
     require_all=False,
@@ -572,9 +631,26 @@ def search(
     closure: ClosureLimits | None = None,
     close_window=0,
 ):
-    """Fit a planted pick or a walk followed by a pick. Final checks always start from the original reset."""
+    """Fit a planted pick or walk and pick. Certify from reset using CPU ONNX.
+
+    With a separate certifier, keep the search winner's commands fixed and
+    return the CPU measurements for every candidate that enters certification.
+    A rejected search returns its diagnostic trial only. Never export failures.
+    """
     if rounds < 0:
         raise ValueError("Expected a nonnegative number of refinement rounds")
+    if certifier is not None and not certify:
+        raise ValueError("A certifier requires certify=True")
+    if certifier is None:
+        certifier = c
+    if c.scene is not s or certifier.scene is not s:
+        raise ValueError("Both controllers must use the search scene")
+    if certify:
+        session = getattr(certifier, "session", None)
+        if session is None or session.get_providers() != ["CPUExecutionProvider"]:
+            raise ValueError("Certification requires a CPU ONNX controller")
+        if certifier.future != 10 or c.future != certifier.future:
+            raise ValueError("Both controllers must use the same 10-tick preview")
     yaw = rotation(s.initial_anchors[s.asset][3:]).as_euler("xyz")[2]
     if (
         not np.isclose(np.cos(yaw - layout.yaw), 1.0, atol=1e-10, rtol=0)
@@ -583,7 +659,9 @@ def search(
         or not np.allclose(s.initial_anchors[s.asset][:2], layout.object_xy())
     ):
         raise ValueError("Scene target or table does not match the requested layout")
-    reset_station(s, layout)
+    if level_reset and station is not None:
+        raise ValueError("Level reset is only defined for a planted start")
+    reset_station(s, layout, level_reset=level_reset)
     initial = s.snapshot()
     callbacks = monitor(s)
     sim = FrozenTrials(s, c, initial, *callbacks)
@@ -612,8 +690,32 @@ def search(
         heading=layout.heading,
         closure=closure,
         close_window=close_window,
+        reuse_apple_prefix=reuse_apple_prefix,
     )
     r = logs[-1]
+    summary = {
+        "candidates": len(logs),
+        "nominal_ok": sum(row["nominal_ok"] for row in logs),
+        "resumed_candidates": sum(row["resumed_at"] > 0 for row in logs),
+        "reused_ticks": sum(row["resumed_at"] for row in logs),
+        "accepted": r["ok"],
+    }
+    # Even on CPU-only searches with this optimization, remeasure all five
+    # frozen commands from their own reset, outside the search caches.
+    recheck = r["ok"] and (
+        certifier is not c or (certify and reuse_apple_prefix and s.asset == "apple")
+    )
+    if recheck:
+        trial, r = _remeasure(
+            FrozenTrials(s, certifier, initial, *callbacks),
+            plan,
+            r,
+            closure=closure,
+            nominal_close=base.close,
+            balanced=balanced,
+        )
+        logs[-1] = r
+    r["search_summary"] = summary
     r["station"] = station_info
     # Independent physical replay and both known-label VLA chunk clocks.
     if certify and r["ok"]:
@@ -643,7 +745,7 @@ def search(
 
         checks = certify_replay(
             s,
-            c,
+            certifier,
             initial,
             plan.cmd,
             plan.hand,
@@ -653,4 +755,5 @@ def search(
         )
         r["certificates"] = checks
         r["ok"] = bool(r["ok"] and checks["accepted"])
+    r["cpu_recheck"] = r["ok"] if recheck else None
     return plan, trial, logs

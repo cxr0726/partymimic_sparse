@@ -108,6 +108,28 @@ class TestProposal(unittest.TestCase):
     "requires L9, T2 and A3 local assets",
 )
 class TestPickup(unittest.TestCase):
+    def test_level_reset_preserves_layout_and_original_default(self):
+        layout = Layout("apple", heading=-0.041, gap=0.224, pelvis_y=0.032)
+        scene = SingleScene(layout.asset, layout.height, layout.object_xy())
+        reset_station(scene, layout)
+        original = scene.data.qpos.copy()
+        target = scene.anchors()[layout.asset].copy()
+        reset_station(scene, layout, level_reset=True)
+        calibrated = scene.data.qpos.copy()
+        poses = scene.keypoints()
+        np.testing.assert_allclose(poses[0, :2], layout.pelvis_xy(), atol=1e-12)
+        self.assertAlmostEqual(
+            rotation(poses[0, 3:]).as_euler("ZYX")[0], layout.heading
+        )
+        np.testing.assert_allclose(poses[4:, 2], 0.035, atol=1e-4)
+        tilt = rotation(poses[4:, 3:]).as_matrix()[:, 2, :2]
+        self.assertLess(np.abs(tilt).max(), np.sin(np.deg2rad(0.1)))
+        np.testing.assert_array_equal(scene.anchors()[layout.asset], target)
+        reset_station(scene, layout, level_reset=True)
+        np.testing.assert_array_equal(scene.data.qpos, calibrated)
+        reset_station(scene, layout)
+        np.testing.assert_array_equal(scene.data.qpos, original)
+
     def test_approach_scale_preserves_contact_timing(self):
         for asset in ("apple", "can"):
             with self.subTest(asset=asset):
