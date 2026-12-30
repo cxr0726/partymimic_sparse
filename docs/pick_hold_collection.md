@@ -131,6 +131,8 @@ PYTHONPATH=src .venv/bin/python -m tools.data.audit_pick_hold_normalization --pi
 
 **右踝的峰值来源。** `level_feet` 给 IK 设定 34 mm 的水平踝目标。[过渡函数](../src/partymimic/evokeypoint/station.py)从原先的关节状态开始混合，首拍新解的权重为 0。正式采集采用旧复位，保留了初始倾角。逐条读取实际入库的指令，使用包含起势的三库统计检查到站后头 20 拍，第 49 维在全部 240 条近距的第 0–9 拍超过 3，全部 240 条远距的到站段都未超过 3。远距在第 0 拍复位后还要补步，到站首拍已离开复位过渡。
 
+这里的原始关节角同时用于近距机器人复位和 IK 过渡的第一帧。46 维输入包含实测关节角和投影重力，53 维动作则由参考关节解做正向运动学，编码为身体关键点位姿和手指闭合量。右踝参考旋转包含骨盆和整条腿的影响，不能和单个踝关节角直接比较。首拍方案的验证状态最大值 1.4884 来自 `bottle_near_16` 第 74 拍的右肩俯仰，和首拍右踝旋转峰值出现的时间、通道都不同。
+
 该旋转矩阵分量在首拍为 0.010018，三库联合 q01、q99 分别为 −0.001533 和 0.000675。用 `(x − q01) / scale − 1` 换算，得到 9.46。分位区间不会包含所有极值。起点处的第一拍只进入一个动作窗，中后段单拍可进入 50 个重叠窗。大量水平脚部参考使分位区间进一步收窄。该数值用于诊断标定尺度，不等同于物理关节超速。+20 屏蔽这段接缝，同时留下 28 拍伸手前的监督，不需要重采。
 
 左手输入方面，重用旧 T2 未见组的 1,593 次固定本体观测，按本批独立统计换算，左手 7 维最大绝对值为 14,121.88，三库全联合后为 1.712。联合尺度可降低静止手指微小变化造成的输入放大，同时也会改变右腕同等预测误差对应的毫米数。是否减少跌倒仍需实际新模型的闭环验证。
@@ -149,7 +151,9 @@ PYTHONPATH=src .venv/bin/python -m tools.data.prepare_pick_hold_eval --root "$ou
   --source results/pick_and_hold_480_source
 ```
 
-OpenLambda 的 `dev` 分支在 `configs/lambda0/posttrain/partymimic_pick_hold/` 和 `scripts/pick_hold/` 提供配置及入口。PartyMimic 的 `remote_deploy` 分支在 `docs/pick_hold_server.md` 提供部署步骤，在 `tools/eval/package_pick_hold_server.py` 提供离线打包器。服务器有原 T2 的两个虚拟环境和 `lambda0-midtrain-100k/` 时，只需传输 `pick_hold_480.tar` 与 `pick_hold_480.tar.sha256`。解压后可先在 `lambda_sparse` 执行 `bash scripts/pick_hold/run.sh check`，该命令不会训练。
+OpenLambda 的 `dev` 分支在 `configs/lambda0/posttrain/partymimic_pick_hold/` 和 `scripts/pick_hold/` 提供配置及入口。服务器直接拉取 PartyMimic 的 `remote_deploy` 和 OpenLambda 的 `dev`。数据单独复制到 `~/Workspace/lambda_sparse/data/pick_and_hold_480/`，同时保留两个同级子目录。训练用的 `pick_hold_480_bundle` 包含切分清单和统计，必须和数据一起传输。
+
+评测资产由 `remote_deploy` 下的 `tools/eval/package_pick_hold_assets.py --from-t2` 单独打包，沿用 T2 的 24 项资产，补充另外 15 项。可离线提供浏览器和 Node.js 运行依赖。部署流程详见该分支 `docs/pick_hold_server.md`。先在 `lambda_sparse` 执行 `bash scripts/pick_hold/run.sh check` 验证配置、抽帧和 24 个入口，预检不启动训练。
 
 首版从 midtrain 100k 的原始权重启动。四类物体共享 LoRA 秩 32 和一个 Sparse5 动作专家。沿用 T2 的每卡 8、全局批量 32、主学习率 5e−5、500 步预热、BF16 前向与 FP32 可训练参数。关闭 RTC 和额外空间图像增强，先在同一训练配方下评估任务分解的效果。30,000 步是训练预算，每 1,000 步离线验证，每 5,000 步保存并在基准外观的 24 个物理源上闭环评测。每组仅 3 个布局，选模型时同时查看总成功数、近远差、各物体失败原因、左手峰值和跌倒。最后再用新布局和新外观做独立测试，避免把反复参与选择的验证集当成泛化结果。
 
