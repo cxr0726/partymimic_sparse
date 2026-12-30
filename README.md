@@ -36,6 +36,8 @@ The [module 1 handoff](docs/module1_handoff.md) includes a reproducible A-3 roll
 
 The [HuScale T2 guide](docs/huscale_t2.md) covers retargeting a pick-and-place demonstration to Sparse5, checking physical replay and exporting synchronized OpenLambda data.
 
+The [S2–S1–S0 blueprint and progress report](docs/s2_s1_s0_unified_blueprint_v3.md) (中文) covers the proposed skill interface, programmatic walking, the four-object Pick-and-Hold teacher, and the 47-layout regression. See the [rendering guide](tools/pick_hold_render/README.md) for synchronized RGB and H.264 export.
+
 ## Results on held-out motions
 
 Body position error (mm, lower is better), scored by the

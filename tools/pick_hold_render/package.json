@@ -1,0 +1,1 @@
+{"name":"pick-hold-render","private":true,"type":"module","dependencies":{"three":"0.188.0","playwright-core":"1.58.2"}}
