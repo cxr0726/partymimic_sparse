@@ -1,4 +1,4 @@
-"""Evaluate a saved Pick-and-Hold checkpoint online or check the 24 entry scenes."""
+"""Evaluate a saved Pick-and-Hold checkpoint online or check the 50 cold-start scenes."""
 
 import argparse
 import fcntl
@@ -21,7 +21,7 @@ from partymimic.evokeypoint.pick_hold.checkpoint_eval import (
 )
 from partymimic.evokeypoint.pick_hold.entries import (
     DATASET,
-    ENTRY,
+    PANEL,
     digest,
     load_panel,
     read,
@@ -73,7 +73,7 @@ def inputs(args, cases, stats, onnx, info):
     ]
     return {
         "task": DATASET,
-        "policy_after_entry": True,
+        "direct_vla_from_reset": True,
         "protocol": args.protocol,
         "ode_steps": 10,
         "max_steps": args.max_steps,
@@ -81,7 +81,7 @@ def inputs(args, cases, stats, onnx, info):
         "mujoco": mj.__version__,
         "camera": info,
         "cases": [c["case"] for c in cases],
-        "panel": digest(args.data_root / ENTRY / "manifest.json"),
+        "panel": digest(PANEL),
         "stats": digest(stats),
         "weights": {p.name: digest(p) for p in weights},
         "config": digest(args.model / "config.json"),
@@ -127,8 +127,9 @@ def evaluate(args, cases, stats, onnx, renderer):
                 row = read(target)
                 require(
                     row["case"] == key
-                    and row["split"] == "val"
-                    and row["source_episode_index"] == case["source_episode_index"],
+                    and row["split"] == "eval"
+                    and row["policy_start_tick"] == 0
+                    and row["seed_base"] == case["seed_base"],
                     f"Invalid cached result {key}",
                 )
                 results[key] = row
@@ -201,17 +202,17 @@ def main():
         default=os.environ.get("PICK_HOLD_RENDERER", "swiftshader"),
     )
     parser.add_argument(
-        "--limit", type=int, default=0, help="0 selects all 24 validation cases"
+        "--limit", type=int, default=0, help="0 selects all 50 evaluation cases"
     )
-    parser.add_argument("--max-steps", type=int, default=400)
+    parser.add_argument("--max-steps", type=int, default=650)
     args = parser.parse_args()
     if (
-        not 0 <= args.limit <= 24
+        not 0 <= args.limit <= 50
         or args.max_steps < 1
         or (args.model and not args.output)
     ):
         parser.error(
-            "Expected a positive horizon, limit in [0,24], and --output for --model"
+            "Expected a positive horizon, limit in [0,50], and --output for --model"
         )
     if args.model:
         args.model = args.model.resolve()

@@ -1,4 +1,4 @@
-"""Live Three.js closed-loop pick evaluation, with the same locked queue as T2."""
+"""Evaluate the full approach, pickup and hold with the VLA in control from tick 0."""
 
 from collections import Counter
 from time import monotonic
@@ -11,8 +11,8 @@ from ..l9.strict_eval.rollout import project_queue
 from ..l9.strict_eval.stream import EXECUTE, LOOKAHEAD, predict
 from ..l9.vla_eval import extract_live_proprio46
 from ..l9.vla_export import EGO_HEIGHT, EGO_WIDTH
-from ..t2.checkpoint_eval import AuditPolicy
-from .entries import enter, require
+from ..t2.checkpoint_eval import AuditPolicy, History
+from .entries import EDGE, require
 from .scene import SingleScene
 
 
@@ -180,18 +180,32 @@ class Policy(AuditPolicy):
         return result
 
 
-def prepare(root, onnx, case, renderer):
+def gap(scene):
+    """Signed pelvis distance to the front edge along the table normal."""
+    return float(EDGE - scene.data.xpos[scene.body_ids[0], 0])
+
+
+def prepare(onnx, case, renderer):
     scene = SingleScene(case["asset"], case["height"], case["object_xy"], case["yaw"])
+    scene.reset(np.asarray(case["spawn"]), np.asarray(case["ready_joints"]), [0, 0])
     ctrl = Sparse5Controller(onnx, scene)
-    history, err = enter(scene, ctrl, root, case)
+    ctrl.reset()
+    require(
+        ctrl.future == LOOKAHEAD
+        and np.isclose(scene.model.opt.timestep, 0.005)
+        and scene.data.time == 0
+        and np.isclose(gap(scene), case["gap"], atol=1e-8, rtol=0),
+        f"Unexpected reset or control clock for {case['case']}",
+    )
     renderer.reset(scene, seed=0)
-    return scene, ctrl, history, err
+    return scene, ctrl, History()
 
 
 def preflight(root, onnx, cases, renderer):
-    errors = []
+    """Render the first observation before any physics step or policy call."""
+    starts = []
     for case in cases:
-        scene, _, _, err = prepare(root, onnx, case, renderer)
+        scene, _, _ = prepare(onnx, case, renderer)
         rgb = renderer.render(scene.data.qpos)
         proprio = extract_live_proprio46(scene)
         require(
@@ -203,33 +217,43 @@ def preflight(root, onnx, cases, renderer):
         require(
             proprio.shape == (46,) and np.isfinite(proprio).all(), "Invalid live state"
         )
-        errors.append(err)
+        starts.append(
+            {"case": case["case"], "group": case["group"], "initial_gap_m": gap(scene)}
+        )
     return {
-        "entries": len(errors),
-        "max_entry_error": max(errors),
+        "entries": len(starts),
+        "policy_start_tick": 0,
+        "resets": starts,
         "renderer": renderer.info,
     }
 
 
 def rollout(root, onnx, case, renderer, client, stats, max_steps):
     start = monotonic()
-    scene, ctrl, history, err = prepare(root, onnx, case, renderer)
+    scene, ctrl, history = prepare(onnx, case, renderer)
+    initial_gap = minimum_gap = gap(scene)
+    first_lift = None
     monitor = HoldMonitor(scene)
     policy = Policy(client, stats)
     ego = Ego(renderer)
     for tick in range(0, max_steps, EXECUTE):
         count = min(EXECUTE, max_steps - tick)
-        seed = int(case["source_episode_index"]) * 10000 + tick // EXECUTE
+        seed = case["seed_base"] + tick // EXECUTE
         new = predict(
             scene, ego, policy, seed, history.tail, instruction=case["instruction"]
         )
+        policy.queries[-1].update(start_frame=tick, pelvis_gap_m=gap(scene))
         queue, q = project_queue(scene, history, new, count)
         steps = (
             (queue.pose[i : i + LOOKAHEAD + 1], queue.hands[i]) for i in range(count)
         )
         for window, hands in policy.track_executed(steps):
             scene.step(ctrl.act(window), hands, substep_observer=monitor.observe)
-            if monitor.tick(scene):
+            minimum_gap = min(minimum_gap, gap(scene))
+            done = monitor.tick(scene)
+            if first_lift is None and monitor.lift:
+                first_lift = monitor.steps - 1
+            if done:
                 break
         else:
             history.tail = queue.tail(count)
@@ -239,16 +263,15 @@ def rollout(root, onnx, case, renderer, client, stats, max_steps):
     return {
         **{
             k: case[k]
-            for k in (
-                "case",
-                "asset",
-                "group",
-                "training_start",
-                "source_episode_index",
-            )
+            for k in ("case", "asset", "group", "training_start", "seed_base")
         },
-        "split": "val",
-        "entry_error": err,
+        "split": "eval",
+        "policy_start_tick": 0,
+        "initial_gap_m": initial_gap,
+        "min_gap_m": minimum_gap,
+        "final_gap_m": gap(scene),
+        "max_forward_m": initial_gap - minimum_gap,
+        "first_lift_tick": first_lift,
         "queries": policy.queries,
         "renderer": renderer.info,
         "seconds": monotonic() - start,
